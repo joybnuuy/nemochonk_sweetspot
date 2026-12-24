@@ -256,8 +256,64 @@ enum Command {
     },
 }
 
+#[cfg(windows)]
+fn boost_windows_process_qos() {
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetPriorityClass(h_process: *mut std::ffi::c_void, dw_priority_class: u32) -> i32;
+        fn SetProcessInformation(
+            h_process: *mut std::ffi::c_void,
+            process_information_class: i32,
+            process_information: *const std::ffi::c_void,
+            process_information_size: u32,
+        ) -> i32;
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+
+    unsafe {
+        let h = GetCurrentProcess();
+        let prio_ok = SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS) != 0;
+        let ppts = ProcessPowerThrottlingState {
+            version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            state_mask: 0, // Explicitly disable Windows 11 EcoQoS background throttling!
+        };
+        let qos_ok = SetProcessInformation(
+            h,
+            PROCESS_POWER_THROTTLING,
+            &ppts as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        ) != 0;
+        let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        if prio_ok || qos_ok {
+            println!(
+                "[nemochonk-rs] Windows QoS: ABOVE_NORMAL={} | EcoQoS-disabled={} (prevents background GPU/CPU throttling)",
+                prio_ok, qos_ok
+            );
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(windows)]
+    if !matches!(cli.cmd, Command::Verify { .. }) {
+        boost_windows_process_qos();
+    }
     match cli.cmd {
         Command::Verify { model_dir } => {
             let pack = SweetSpotPack::open(&model_dir)?;

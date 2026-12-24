@@ -32,6 +32,7 @@ const VOCAB_SIZE: usize = 262144;
 const MAX_PREFILL_CHUNK: usize = 128;
 const MAX_SPEC_VERIFY: usize = 4; // 1 + max 3 MTP draft tokens
 const MAX_VERIFY_EXPERTS: usize = 40; // max unique experts across 4 tokens (4 * 10)
+const MAX_PREFIX_CKPTS: usize = 3; // Rolling multi-turn GDP+KV prefix checkpoints (~83 MB max RAM)
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -849,7 +850,7 @@ pub struct NemoChonkEngine {
     cur_pos: usize,
     kv_tokens: Vec<u32>,
     kv_img_sigs: Vec<(usize, u64)>,
-    prefill_ckpt: Option<PrefixCheckpoint>,
+    prefill_ckpts: Vec<PrefixCheckpoint>,
     host_streams_tmp: Vec<f32>,
     host_emb_bf16_tmp: Vec<u16>,
     host_logits_bf16: Vec<u16>,
@@ -868,10 +869,11 @@ impl NemoChonkEngine {
         let ctx = CudaContext::new(0, KERNEL_CU_SRC, &cache_dir)?;
         if verbose {
             println!(
-                "[nemochonk-rs] GPU: {} (SM {}.{}) | Kernels ready in {:.2}s",
+                "[nemochonk-rs] GPU: {} (SM {}.{}, stream prio {}) | Kernels ready in {:.2}s",
                 ctx.device_name,
                 ctx.cc_major,
                 ctx.cc_minor,
+                ctx.stream_priority,
                 t0.elapsed().as_secs_f64()
             );
         }
@@ -1287,7 +1289,7 @@ impl NemoChonkEngine {
             cur_pos: 0,
             kv_tokens: Vec::new(),
             kv_img_sigs: Vec::new(),
-            prefill_ckpt: None,
+            prefill_ckpts: Vec::with_capacity(MAX_PREFIX_CKPTS),
             host_streams_tmp: Vec::new(),
             host_emb_bf16_tmp: Vec::new(),
             host_logits_bf16: vec![0u16; MAX_SPEC_VERIFY * VOCAB_SIZE],
@@ -1330,8 +1332,9 @@ impl NemoChonkEngine {
         self.graphs.ver_router.clear();
         self.graphs.ver_body.clear();
         self.graphs.ver_moe_epi.clear();
-        self.prefill_ckpt = None;
+        self.prefill_ckpts.clear();
         self.kv_tokens.clear();
+        self.kv_img_sigs.clear();
         Ok(())
     }
 
@@ -1351,8 +1354,9 @@ impl NemoChonkEngine {
         let changed = (cv.scale - old_s).abs() > 1e-6 || cv.layer_start != old_lo || cv.layer_end != old_hi;
         if changed {
             // Invalidate cached KV/GDP prefix so subsequent prompts reflect the new steering knob cleanly
-            self.prefill_ckpt = None;
+            self.prefill_ckpts.clear();
             self.kv_tokens.clear();
+            self.kv_img_sigs.clear();
         }
         Ok(true)
     }
@@ -1365,8 +1369,9 @@ impl NemoChonkEngine {
             self.graphs.ver_router.clear();
             self.graphs.ver_body.clear();
             self.graphs.ver_moe_epi.clear();
-            self.prefill_ckpt = None;
+            self.prefill_ckpts.clear();
             self.kv_tokens.clear();
+            self.kv_img_sigs.clear();
         }
     }
 
@@ -1456,7 +1461,7 @@ impl NemoChonkEngine {
         self.cur_pos = 0;
         self.kv_tokens.clear();
         self.kv_img_sigs.clear();
-        self.prefill_ckpt = None;
+        self.prefill_ckpts.clear();
         Ok(())
     }
 
@@ -1486,6 +1491,24 @@ impl NemoChonkEngine {
         }
     }
 
+    /// Find the longest rolling turn checkpoint matching `prompt_ids` & `img_sigs`.
+    fn find_best_checkpoint(
+        &self,
+        prompt_ids: &[u32],
+        img_sigs: &[(usize, u64)],
+    ) -> Option<usize> {
+        // Checkpoints are kept sorted ascending by `tokens.len()`; scan newest/longest first.
+        for (idx, ck) in self.prefill_ckpts.iter().enumerate().rev() {
+            if prompt_ids.len() > ck.tokens.len()
+                && prompt_ids.starts_with(&ck.tokens)
+                && Self::img_sigs_match_prefix(&ck.img_sigs, img_sigs, ck.tokens.len())
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     /// Preview how many leading tokens of `prompt_ids` can be reused from KV/checkpoint cache
     /// (allowing `server.rs` to skip re-running the vision encoder for already-cached Turn-1 images!).
     pub fn preview_reusable_prefix_len(
@@ -1500,13 +1523,8 @@ impl NemoChonkEngine {
         {
             return self.kv_tokens.len();
         }
-        if let Some(ck) = self.prefill_ckpt.as_ref() {
-            if prompt_ids.len() > ck.tokens.len()
-                && prompt_ids.starts_with(&ck.tokens)
-                && Self::img_sigs_match_prefix(&ck.img_sigs, img_sigs, ck.tokens.len())
-            {
-                return ck.tokens.len();
-            }
+        if let Some(idx) = self.find_best_checkpoint(prompt_ids, img_sigs) {
+            return self.prefill_ckpts[idx].tokens.len();
         }
         0
     }
@@ -1532,23 +1550,30 @@ impl NemoChonkEngine {
         } else {
             (Vec::new(), 0)
         };
-        self.prefill_ckpt = Some(PrefixCheckpoint {
+        let ckpt = PrefixCheckpoint {
             tokens: self.kv_tokens.clone(),
             img_sigs: self.kv_img_sigs.clone(),
             gdp_states,
             gdp_convs,
             mtp_h_prev,
             mtp_pos,
-        });
+        };
+        let new_len = ckpt.tokens.len();
+        // Drop any stale checkpoints at >= new_len (e.g. from a superseded branch), then push & cap ring.
+        self.prefill_ckpts.retain(|c| c.tokens.len() < new_len);
+        self.prefill_ckpts.push(ckpt);
+        while self.prefill_ckpts.len() > MAX_PREFIX_CKPTS {
+            self.prefill_ckpts.remove(0);
+        }
         Ok(())
     }
 
-    fn restore_prefix_checkpoint(&mut self) -> Result<usize> {
+    fn restore_prefix_checkpoint(&mut self, ckpt_idx: usize) -> Result<usize> {
         let ckpt_len = {
             let ckpt = self
-                .prefill_ckpt
-                .as_ref()
-                .ok_or_else(|| anyhow!("No prefix checkpoint available"))?;
+                .prefill_ckpts
+                .get(ckpt_idx)
+                .ok_or_else(|| anyhow!("Prefix checkpoint index {} out of range", ckpt_idx))?;
             let mut gi = 0usize;
             for b in &self.blocks {
                 if let MixerKind::Gdp(g) = &b.mixer {
@@ -1568,6 +1593,8 @@ impl NemoChonkEngine {
             self.kv_img_sigs = ckpt.img_sigs.clone();
             self.cur_pos
         };
+        // Preserve this checkpoint and any earlier turns; drop only superseded deeper checkpoints.
+        self.prefill_ckpts.truncate(ckpt_idx + 1);
         for b in &mut self.blocks {
             if let MixerKind::Mqa(m) = &mut b.mixer {
                 m.kv.rewind_to(ckpt_len)?;
@@ -4916,12 +4943,8 @@ impl NemoChonkEngine {
                 {
                     let c = self.kv_tokens.len();
                     (c, &prompt_ids[c..])
-                } else if self.prefill_ckpt.as_ref().map_or(false, |ck| {
-                    prompt_ids.len() > ck.tokens.len()
-                        && prompt_ids.starts_with(&ck.tokens)
-                        && Self::img_sigs_match_prefix(&ck.img_sigs, img_sigs, ck.tokens.len())
-                }) {
-                    let c = self.restore_prefix_checkpoint()?;
+                } else if let Some(ck_idx) = self.find_best_checkpoint(prompt_ids, img_sigs) {
+                    let c = self.restore_prefix_checkpoint(ck_idx)?;
                     (c, &prompt_ids[c..])
                 } else {
                     self.reset_state()?;
@@ -4957,16 +4980,15 @@ impl NemoChonkEngine {
         };
 
         // 1. Exact Prefill (Layer-Major for >128 tok -> 10-15x faster 4K-8K TTFT + O(1) MTP KV sync!)
-        // When `AutoReuse` ends with a primed `[THINK]` token, checkpoint right BEFORE `[THINK]`
-        // (at the `[/INST]` / `[/TOOL_RESULTS]` boundary) so follow-up turns that omit prior
-        // `reasoning_content` still achieve 100% prefix KV reuse!
+        // In `AutoReuse` mode, split off the final prompt token (`[THINK]` or `[/INST]`) and save a
+        // rolling turn checkpoint (up to `MAX_PREFIX_CKPTS = 3` turns in RAM) right before it — so
+        // follow-up turns, Regenerate clicks (with or without thinking), AND editing/undoing up to
+        // 2-3 turns back all rewind in ~4 ms without starting from scratch!
         let t_start = Instant::now();
-        let split_trailing_think = mode == PrefixMode::AutoReuse
-            && prefill_slice.len() >= 2
-            && prefill_slice.last() == Some(&TekkenTokenizer::THINK_START_ID);
-        if split_trailing_think {
+        let split_trailing_ckpt = mode == PrefixMode::AutoReuse && prefill_slice.len() >= 2;
+        if split_trailing_ckpt {
             let head = &prefill_slice[..prefill_slice.len() - 1];
-            let tail_think = &prefill_slice[prefill_slice.len() - 1..];
+            let tail_last = &prefill_slice[prefill_slice.len() - 1..];
             self.prefill_prompt_with_imgs(head, true, cached_tokens, img_embeds)?;
             self.ctx.sync_compute()?;
             self.kv_tokens.extend_from_slice(head);
@@ -4978,9 +5000,9 @@ impl NemoChonkEngine {
             if self.kv_tokens.len() >= 16 {
                 let _ = self.save_prefix_checkpoint();
             }
-            self.prefill_prompt_with_imgs(tail_think, true, cached_tokens + head.len(), img_embeds)?;
+            self.prefill_prompt_with_imgs(tail_last, true, cached_tokens + head.len(), img_embeds)?;
             self.ctx.sync_compute()?;
-            self.kv_tokens.extend_from_slice(tail_think);
+            self.kv_tokens.extend_from_slice(tail_last);
         } else {
             self.prefill_prompt_with_imgs(prefill_slice, true, cached_tokens, img_embeds)?;
             self.ctx.sync_compute()?;
@@ -5567,7 +5589,8 @@ impl NemoChonkEngine {
         };
         let _ = self.generate_stream_tokens(&[cont_tok], &sp, PrefixMode::AppendDelta, false, |_, _| true)?;
         // Restore exact post-seed state
-        let _ = self.restore_prefix_checkpoint()?;
+        let last_ck = self.prefill_ckpts.len().saturating_sub(1);
+        let _ = self.restore_prefix_checkpoint(last_ck)?;
 
         // Capture genuine NemoChonk seed pages across all 8 MQA layers & measure real SplitZip-BF16 K ratio!
         let mut seeds: Vec<SeedKvPages> = Vec::with_capacity(8);
@@ -5591,9 +5614,10 @@ impl NemoChonkEngine {
         );
 
         // Save GDP + MTP post-seed checkpoint so every context length starts from identical coherent hidden state
-        let gdp_ckpt_states: Vec<Vec<u8>> = self.prefill_ckpt.as_ref().unwrap().gdp_states.clone();
-        let gdp_ckpt_convs: Vec<Vec<u8>> = self.prefill_ckpt.as_ref().unwrap().gdp_convs.clone();
-        let mtp_ckpt_h: Vec<u8> = self.prefill_ckpt.as_ref().unwrap().mtp_h_prev.clone();
+        let seed_ck = self.prefill_ckpts.last().unwrap();
+        let gdp_ckpt_states: Vec<Vec<u8>> = seed_ck.gdp_states.clone();
+        let gdp_ckpt_convs: Vec<Vec<u8>> = seed_ck.gdp_convs.clone();
+        let mtp_ckpt_h: Vec<u8> = seed_ck.mtp_h_prev.clone();
 
         let mut rows: Vec<serde_json::Value> = Vec::new();
         let mut built_len = seed_len;

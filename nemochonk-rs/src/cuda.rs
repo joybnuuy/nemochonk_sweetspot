@@ -55,6 +55,7 @@ pub struct CudaDriverApi {
     pub cu_ctx_create: unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUresult,
     pub cu_ctx_set_current: unsafe extern "C" fn(CUcontext) -> CUresult,
     pub cu_ctx_synchronize: unsafe extern "C" fn() -> CUresult,
+    pub cu_ctx_get_stream_priority_range: Option<unsafe extern "C" fn(*mut c_int, *mut c_int) -> CUresult>,
     pub cu_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> CUresult,
     pub cu_mem_alloc: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult,
     pub cu_mem_free: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
@@ -67,6 +68,7 @@ pub struct CudaDriverApi {
     pub cu_memcpy_dtoh_async: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
     pub cu_memcpy_dtod_async: unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult,
     pub cu_stream_create: unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult,
+    pub cu_stream_create_with_priority: Option<unsafe extern "C" fn(*mut CUstream, c_uint, c_int) -> CUresult>,
     pub cu_stream_destroy: unsafe extern "C" fn(CUstream) -> CUresult,
     pub cu_stream_synchronize: unsafe extern "C" fn(CUstream) -> CUresult,
     pub cu_stream_wait_event: unsafe extern "C" fn(CUstream, CUevent, c_uint) -> CUresult,
@@ -114,6 +116,14 @@ impl CudaDriverApi {
                 }};
             }
 
+            macro_rules! opt_sym {
+                ($name:expr) => {{
+                    lib.get::<*const c_void>($name)
+                        .ok()
+                        .map(|s| std::mem::transmute(*s))
+                }};
+            }
+
             let api = Self {
                 cu_init: sym!(b"cuInit\0"),
                 cu_device_get: sym!(b"cuDeviceGet\0"),
@@ -122,6 +132,7 @@ impl CudaDriverApi {
                 cu_ctx_create: sym!(b"cuCtxCreate_v2\0"),
                 cu_ctx_set_current: sym!(b"cuCtxSetCurrent\0"),
                 cu_ctx_synchronize: sym!(b"cuCtxSynchronize\0"),
+                cu_ctx_get_stream_priority_range: opt_sym!(b"cuCtxGetStreamPriorityRange\0"),
                 cu_mem_get_info: sym!(b"cuMemGetInfo_v2\0"),
                 cu_mem_alloc: sym!(b"cuMemAlloc_v2\0"),
                 cu_mem_free: sym!(b"cuMemFree_v2\0"),
@@ -134,6 +145,7 @@ impl CudaDriverApi {
                 cu_memcpy_dtoh_async: sym!(b"cuMemcpyDtoHAsync_v2\0"),
                 cu_memcpy_dtod_async: sym!(b"cuMemcpyDtoDAsync_v2\0"),
                 cu_stream_create: sym!(b"cuStreamCreate\0"),
+                cu_stream_create_with_priority: opt_sym!(b"cuStreamCreateWithPriority\0"),
                 cu_stream_destroy: sym!(b"cuStreamDestroy_v2\0"),
                 cu_stream_synchronize: sym!(b"cuStreamSynchronize\0"),
                 cu_stream_wait_event: sym!(b"cuStreamWaitEvent\0"),
@@ -166,6 +178,7 @@ pub struct CudaContext {
     pub device_name: String,
     pub cc_major: i32,
     pub cc_minor: i32,
+    pub stream_priority: i32,
     pub compute_stream: CUstream,
     pub transfer_stream: CUstream,
     pub d2h_stream: CUstream,
@@ -278,12 +291,32 @@ impl CudaContext {
             let mut ctx: CUcontext = std::ptr::null_mut();
             cu_check((api.cu_ctx_create)(&mut ctx, CU_CTX_SCHED_SPIN, device), "cuCtxCreate")?;
 
+            let mut stream_priority: c_int = 0;
             let mut compute_stream: CUstream = std::ptr::null_mut();
             let mut transfer_stream: CUstream = std::ptr::null_mut();
             let mut d2h_stream: CUstream = std::ptr::null_mut();
-            cu_check((api.cu_stream_create)(&mut compute_stream, CU_STREAM_NON_BLOCKING), "compute_stream")?;
-            cu_check((api.cu_stream_create)(&mut transfer_stream, CU_STREAM_NON_BLOCKING), "transfer_stream")?;
-            cu_check((api.cu_stream_create)(&mut d2h_stream, CU_STREAM_NON_BLOCKING), "d2h_stream")?;
+            let mut used_high_prio = false;
+            if let (Some(get_range), Some(create_prio)) = (
+                api.cu_ctx_get_stream_priority_range,
+                api.cu_stream_create_with_priority,
+            ) {
+                let mut least: c_int = 0;
+                let mut greatest: c_int = 0;
+                if get_range(&mut least, &mut greatest) == 0 && greatest < least {
+                    if create_prio(&mut compute_stream, CU_STREAM_NON_BLOCKING, greatest) == 0
+                        && create_prio(&mut transfer_stream, CU_STREAM_NON_BLOCKING, greatest) == 0
+                        && create_prio(&mut d2h_stream, CU_STREAM_NON_BLOCKING, greatest) == 0
+                    {
+                        stream_priority = greatest;
+                        used_high_prio = true;
+                    }
+                }
+            }
+            if !used_high_prio {
+                cu_check((api.cu_stream_create)(&mut compute_stream, CU_STREAM_NON_BLOCKING), "compute_stream")?;
+                cu_check((api.cu_stream_create)(&mut transfer_stream, CU_STREAM_NON_BLOCKING), "transfer_stream")?;
+                cu_check((api.cu_stream_create)(&mut d2h_stream, CU_STREAM_NON_BLOCKING), "d2h_stream")?;
+            }
 
             let ptx_or_cubin = compile_or_load_kernels(kernel_cu_src, cc_major, cc_minor, cache_dir)?;
             let mut module: CUmodule = std::ptr::null_mut();
@@ -462,6 +495,7 @@ impl CudaContext {
                 device_name,
                 cc_major,
                 cc_minor,
+                stream_priority,
                 compute_stream,
                 transfer_stream,
                 d2h_stream,
