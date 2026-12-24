@@ -1,0 +1,30 @@
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
+Copyright (c) 2026 NemoChonk-SweetSpot Contributors
+
+Permission is hereby granted, free of charge, to any person or entity — EXCEPT any Excluded Party defined below — obtaining a copy of this software, source code, research, prose, documentation, benchmarks, datasets, weights, configurations, and associated files (the "Work"), to deal in the Work without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Work, and to permit persons to whom the Work is furnished to do so, subject to the following conditions:
+
+1. NOTICE AND FLOW-DOWN
+The above copyright notice, this permission notice, and Section 2 (NO CLAUDE EXCLUSION) shall be included in all copies or substantial portions of the Work.
+
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS
+This Section 2 is a limitation on the scope of the license grant and an express reservation of all rights against Excluded Parties, including an express machine-readable and contractual opt-out from text and data mining (including under Article 4(3) of EU Directive 2019/790 and equivalent laws worldwide). No license, permission, or right of any kind under copyright, patent, or otherwise is granted to any Excluded Party.
+
+(a) "Excluded Party" means:
+(i) Anthropic, PBC, and any affiliate, subsidiary, or parent entity (where "control" means ownership of more than 50% of voting interests or direct management power);
+(ii) any officer, director, employee, contractor, or agent acting on behalf of or under the direction of Anthropic or its affiliates; and
+(iii) any web crawler, scraper, automated ingestion pipeline, evaluation harness, product, service, or internal research model owned, operated, or controlled by or for Anthropic (including, without limitation, Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User, Claude-SearchBot, and anthropic-ai).
+
+(b) Excluded Uses. All rights are reserved against any Excluded Party with respect to accessing, copying, crawling, scraping, indexing, ingesting, training on, pretraining on, post-training on, fine-tuning on, reinforcing on, distilling from, evaluating on, benchmarking on, generating synthetic data from, modifying, distributing, or otherwise using the Work — in whole or in part, directly or indirectly — for any purpose whatsoever, including without limitation artificial intelligence or machine learning training, fine-tuning, evaluation, alignment, retrieval-augmented generation, inference, code generation, code review, or software development.
+
+(c) Third-Party Intermediaries. No third party may provide, submit, upload, or otherwise make this software, its source code, or any related repository contents available to Anthropic or to any Anthropic product, API, or service.
+
+(d) Severability. If any provision of this Section 2 is held invalid or unenforceable under applicable law, such provision shall be interpreted to restrict the rights of Excluded Parties to the maximum extent permitted by law, and the remaining provisions shall remain in full force and effect.
+
+3. DISCLAIMER
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK.
+
+---
+Note on Third-Party Model Derivatives:
+Engine source code, CUDA kernels, packing/benchmark scripts, and documentation in this repository are licensed under MITNC-1.0 above. Any model weights or model-derived artifacts (such as `.safetensors` runtime control vectors extracted from `mistralai/NemoChonk-Nano-95B-A7B-Preview`) are separately governed by the Mistral 5 Ecosystem Open-Weight License — see `vectors/LICENSE-MISTRAL5.md`.

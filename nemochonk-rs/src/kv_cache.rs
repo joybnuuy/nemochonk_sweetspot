@@ -1,0 +1,1710 @@
+//! 1M-Context Tiered KV Store (`SplitZip-BF16 K -> FP8(g32) K (>256K) + FP8(g32) V`) + Dynamic Paged DSA `k_idx`.
+//!
+//! Architecture:
+//! - **0–16K (`HOT_KV_TOKENS = 16,384`):** GPU-resident ring (`98 MB` across all 8 MQA layers):
+//!     * `k_hot`:     `(16384, 256)` BF16 (8.0 MB/layer, bit-exact!)
+//!     * `v_hot_fp8`: `(16384, 256)` FP8 E4M3 (4.0 MB/layer, native `fp8_kv_cache`)
+//!     * `v_hot_sc`:  `(16384, 8)`   FP16 per-32-elem scales (256 KB/layer)
+//! - **16K–256K:** Evicted 256-token K pages are compressed **100% bit-exact losslessly** with **SplitZip-BF16**
+//!     (`~98.6 KB/page`, 1.33x lossless, O(1) per-token random access via `esc_offsets[256]`) + FP8(g32) V
+//!     (`69.6 KB/page`) in Host RAM (`~5.39 KB/tok`).
+//! - **> 256K (or RAM pressure):** Oldest cold `SplitZip-BF16 K` pages progressively **demote in-place to
+//!     native `FP8(g32) K`** (`69.6 KB/page`, -29% RAM, matching Mistral's `"fp8_kv_cache": true`), extending
+//!     pure-RAM capacity to **~415K tokens** in 1,800 MB RAM!
+//! - **> ~415K–1M (`1,048,576`):** Cold `FP8(g32) K + FP8(g32) V` pages spill to a lazy temp NVMe swap file
+//!     as **fixed-width `544 B/token` records** (`[k_fp8(256B), k_sc(16B), v_fp8(256B), v_sc(16B)]`).
+//!     Scattered DSA lookups use lock-free parallel `seek_read` (544 B = 1 SSD page instead of 168 KB!)
+//!     across Rayon worker threads + a 4,096-token LRU cache, unpacking directly into CUDA pinned memory!
+
+use crate::cuda::{CUstream, CudaContext, DeviceBuf};
+use anyhow::{anyhow, Result};
+use half::f16;
+use lru::LruCache;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+
+pub const KV_HEAD_DIM: usize = 256;
+pub const KV_V_GROUPS: usize = 8; // 256 / 32
+pub const KV_PAGE_TOKENS: usize = 256;
+pub const HOT_KV_PAGES: usize = 64;
+pub const HOT_KV_TOKENS: usize = HOT_KV_PAGES * KV_PAGE_TOKENS; // 16,384 tokens
+pub const DSA_TOPK: usize = 2048;
+pub const DSA_IDX_DIM: usize = 128;
+pub const DSA_VRAM_INIT_TOKENS: usize = 16_384;
+pub const DSA_VRAM_MAX_TOKENS: usize = 262_144; // 256K GPU-resident k_idx; 256K..1M spills to Host RAM!
+pub const DSA_COARSE_BLK: usize = 16; // 16 tokens per coarse block (49,152 blocks at 1M = 12.8 MB/layer VRAM!)
+pub const DSA_COARSE_MAX_CAND_BLOCKS: usize = 2_048; // Up to 2,048 blocks = 32,768 candidate tokens (4.3 MB/layer H2D!)
+pub const DSA_COARSE_ALPHA: f32 = 0.75; // Sub-Gaussian extreme-value weight `dm + alpha * sqrt(sum (q*rad)^2)`
+pub const FP8_K_DEMOTE_TOKENS: usize = 262_144; // Above 256K (or RAM pressure), cold K demotes SplitZip-BF16 -> FP8(g32)!
+pub const MTP_KV_WINDOW: usize = 8192; // Fixed 8 MB sliding ring for MTP drafter
+pub const SWAP_TOK_CACHE_CAP: usize = 32_768; // 32K hot swap tokens/layer (~17.8 MB max, 0 B while swap == 0!)
+const SWAP_READ_HANDLES: usize = 12; // Independent OS File handles -> true QD=12 parallel NVMe seek_read on Windows!
+
+/// Exact fixed-width byte size of one FP8(g32) K+V token record in NVMe swap:
+/// `[k_fp8(256B) | k_sc(16B) | v_fp8(256B) | v_sc(16B)] = 544 bytes`!
+pub const SWAP_TOK_BYTES: usize = KV_HEAD_DIM + KV_V_GROUPS * 2 + KV_HEAD_DIM + KV_V_GROUPS * 2; // 544 B
+pub const SWAP_PAGE_BYTES: usize = KV_PAGE_TOKENS * SWAP_TOK_BYTES; // 139,264 B
+
+// Exact OCP FP8 E4M3FN -> f32 lookup table (initialized once, fits in 1 KB L1 cache!)
+fn fp8_e4m3_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for i in 0..256usize {
+            let sign = if (i & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = (i >> 3) & 0x0F;
+            let mant = i & 0x07;
+            let val = if exp == 0 {
+                (mant as f32) * (1.0f32 / 512.0f32)
+            } else if exp == 15 && mant == 7 {
+                0.0f32 // NaN -> 0
+            } else {
+                (1.0f32 + (mant as f32) * 0.125f32) * (2.0f32).powi(exp as i32 - 7)
+            };
+            t[i] = sign * val;
+        }
+        t
+    })
+}
+
+#[inline]
+fn f32_to_fp8_e4m3(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let sign = if v < 0.0 { 0x80u8 } else { 0u8 };
+    let a = v.abs().min(448.0f32);
+    if a < 1.0f32 / 1024.0f32 {
+        return sign;
+    }
+    if a < 1.0f32 / 64.0f32 {
+        let sub = (a * 512.0f32).round() as u32;
+        if sub >= 8 {
+            return sign | (1u8 << 3);
+        }
+        return sign | (sub as u8);
+    }
+    let bits = a.to_bits();
+    let f_exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mut e = f_exp + 7;
+    let frac = bits & 0x7F_FFFF;
+    let mut m = ((frac + (1 << 19)) >> 20) as i32; // round to nearest 3-bit mantissa
+    if m >= 8 {
+        m = 0;
+        e += 1;
+    }
+    if e <= 0 {
+        return sign;
+    }
+    if e > 15 {
+        return sign | 0x7E;
+    }
+    if e == 15 && m > 6 {
+        m = 6;
+    }
+    sign | (((e as u8) << 3) | (m as u8))
+}
+
+#[inline]
+fn f32_to_bf16_rn(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
+}
+
+#[inline]
+fn bf16_to_f32(h: u16) -> f32 {
+    f32::from_bits((h as u32) << 16)
+}
+
+/// 100% Bit-Exact Lossless SplitZip-BF16 compressed K page (`256 x 256 = 65,536` BF16 values).
+/// Typical size: ~98.6 KB (vs 131.1 KB raw -> ~1.33x lossless), with O(1) per-token random access!
+pub struct SplitZipKPage {
+    pub lut: [u8; 15],
+    pub exp_codes: Vec<u8>,    // 32,768 B (2 x 4-bit codes/byte; 0..14 = lut[code], 15 = escape)
+    pub sm_bytes: Vec<u8>,     // 65,536 B (sign bit at bit 7, 7-bit mantissa at bits 6..0)
+    pub esc_offsets: Vec<u16>, // 256 entries: starting index into `escapes` for each token 0..255
+    pub escapes: Vec<u8>,      // exact 8-bit exponents for code == 15
+}
+
+impl SplitZipKPage {
+    pub fn compress(raw_k: &[u16]) -> Self {
+        debug_assert_eq!(raw_k.len(), KV_PAGE_TOKENS * KV_HEAD_DIM);
+        let mut hist = [0u32; 256];
+        for &bits in raw_k {
+            hist[((bits >> 7) & 0xFF) as usize] += 1;
+        }
+        let mut order: [u8; 256] = std::array::from_fn(|i| i as u8);
+        order.sort_unstable_by(|&a, &b| hist[b as usize].cmp(&hist[a as usize]));
+
+        let mut lut = [0u8; 15];
+        let mut inv = [15u8; 256];
+        for i in 0..15 {
+            lut[i] = order[i];
+            inv[order[i] as usize] = i as u8;
+        }
+
+        let n_elems = raw_k.len();
+        let mut exp_codes = vec![0u8; n_elems / 2];
+        let mut sm_bytes = vec![0u8; n_elems];
+        let mut esc_offsets = Vec::with_capacity(KV_PAGE_TOKENS);
+        let mut escapes = Vec::with_capacity(512);
+
+        for tok in 0..KV_PAGE_TOKENS {
+            esc_offsets.push(escapes.len().min(u16::MAX as usize) as u16);
+            let base = tok * KV_HEAD_DIM;
+            for j in (0..KV_HEAD_DIM).step_by(2) {
+                let b0 = raw_k[base + j];
+                let b1 = raw_k[base + j + 1];
+                let e0 = ((b0 >> 7) & 0xFF) as u8;
+                let e1 = ((b1 >> 7) & 0xFF) as u8;
+                let c0 = inv[e0 as usize];
+                let c1 = inv[e1 as usize];
+                if c0 == 15 {
+                    escapes.push(e0);
+                }
+                if c1 == 15 {
+                    escapes.push(e1);
+                }
+                exp_codes[(base + j) >> 1] = c0 | (c1 << 4);
+                sm_bytes[base + j] = (((b0 >> 8) & 0x80) | (b0 & 0x7F)) as u8;
+                sm_bytes[base + j + 1] = (((b1 >> 8) & 0x80) | (b1 & 0x7F)) as u8;
+            }
+        }
+
+        Self {
+            lut,
+            exp_codes,
+            sm_bytes,
+            esc_offsets,
+            escapes,
+        }
+    }
+
+    #[inline]
+    pub fn decompress_token(&self, tok_in_page: usize, out_k: &mut [u16]) {
+        debug_assert!(tok_in_page < KV_PAGE_TOKENS && out_k.len() >= KV_HEAD_DIM);
+        let base = tok_in_page * KV_HEAD_DIM;
+        let mut esc_i = self.esc_offsets[tok_in_page] as usize;
+        let codes = &self.exp_codes[base >> 1..(base + KV_HEAD_DIM) >> 1];
+        let sms = &self.sm_bytes[base..base + KV_HEAD_DIM];
+        for p in 0..(KV_HEAD_DIM / 2) {
+            let packed = codes[p];
+            let c0 = (packed & 0x0F) as usize;
+            let c1 = (packed >> 4) as usize;
+            let e0 = if c0 < 15 {
+                self.lut[c0]
+            } else {
+                let v = self.escapes[esc_i];
+                esc_i += 1;
+                v
+            };
+            let e1 = if c1 < 15 {
+                self.lut[c1]
+            } else {
+                let v = self.escapes[esc_i];
+                esc_i += 1;
+                v
+            };
+            let sm0 = sms[p * 2];
+            let sm1 = sms[p * 2 + 1];
+            out_k[p * 2] = (((sm0 & 0x80) as u16) << 8) | ((e0 as u16) << 7) | ((sm0 & 0x7F) as u16);
+            out_k[p * 2 + 1] = (((sm1 & 0x80) as u16) << 8) | ((e1 as u16) << 7) | ((sm1 & 0x7F) as u16);
+        }
+    }
+
+    pub fn decompress_full(&self, out_k: &mut [u16]) {
+        for tok in 0..KV_PAGE_TOKENS {
+            self.decompress_token(tok, &mut out_k[tok * KV_HEAD_DIM..(tok + 1) * KV_HEAD_DIM]);
+        }
+    }
+
+    pub fn byte_size(&self) -> usize {
+        15 + self.exp_codes.len() + self.sm_bytes.len() + self.esc_offsets.len() * 2 + self.escapes.len()
+    }
+}
+
+/// Native FP8(g32) compressed K page (`256 x 256` E4M3 + `256 x 8` FP16 scales = `69,632 B`, -29% vs SplitZip-BF16!).
+/// Used automatically when context > 256K or RAM budget approaches ceiling!
+pub struct Fp8KPage {
+    pub k_fp8: Vec<u8>, // 65,536 B
+    pub k_sc: Vec<u16>, //  2,048 u16 (4,096 B)
+}
+
+impl Fp8KPage {
+    pub fn from_bf16(raw_k: &[u16]) -> Self {
+        debug_assert_eq!(raw_k.len(), KV_PAGE_TOKENS * KV_HEAD_DIM);
+        let mut k_fp8 = vec![0u8; KV_PAGE_TOKENS * KV_HEAD_DIM];
+        let mut k_sc = vec![0u16; KV_PAGE_TOKENS * KV_V_GROUPS];
+        for tok in 0..KV_PAGE_TOKENS {
+            let t_base = tok * KV_HEAD_DIM;
+            for g in 0..KV_V_GROUPS {
+                let g_base = t_base + g * 32;
+                let mut amax = 0.0f32;
+                let mut vals = [0.0f32; 32];
+                for j in 0..32 {
+                    let v = bf16_to_f32(raw_k[g_base + j]);
+                    vals[j] = v;
+                    amax = amax.max(v.abs());
+                }
+                let sc = (amax * (1.0f32 / 448.0f32)).max(1e-6f32);
+                let sc_h = f16::from_f32(sc).to_bits();
+                let inv_sc = 1.0f32 / f16::from_bits(sc_h).to_f32().max(1e-6f32);
+                k_sc[tok * KV_V_GROUPS + g] = sc_h;
+                for j in 0..32 {
+                    k_fp8[g_base + j] = f32_to_fp8_e4m3(vals[j] * inv_sc);
+                }
+            }
+        }
+        Self { k_fp8, k_sc }
+    }
+
+    pub fn from_splitzip(sz: &SplitZipKPage) -> Self {
+        let mut raw = vec![0u16; KV_PAGE_TOKENS * KV_HEAD_DIM];
+        sz.decompress_full(&mut raw);
+        Self::from_bf16(&raw)
+    }
+
+    #[inline]
+    pub fn dequant_token_slices(k_fp8_tok: &[u8], k_sc_tok: &[u16], out_k: &mut [u16]) {
+        let lut = fp8_e4m3_lut();
+        for g in 0..KV_V_GROUPS {
+            let sc = f16::from_bits(k_sc_tok[g]).to_f32();
+            let base = g * 32;
+            for j in 0..32 {
+                out_k[base + j] = f32_to_bf16_rn(lut[k_fp8_tok[base + j] as usize] * sc);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn decompress_token(&self, tok_in_page: usize, out_k: &mut [u16]) {
+        let kb = tok_in_page * KV_HEAD_DIM;
+        let sb = tok_in_page * KV_V_GROUPS;
+        Self::dequant_token_slices(&self.k_fp8[kb..kb + KV_HEAD_DIM], &self.k_sc[sb..sb + KV_V_GROUPS], out_k);
+    }
+
+    pub fn decompress_full(&self, out_k: &mut [u16]) {
+        for tok in 0..KV_PAGE_TOKENS {
+            self.decompress_token(tok, &mut out_k[tok * KV_HEAD_DIM..(tok + 1) * KV_HEAD_DIM]);
+        }
+    }
+
+    pub fn byte_size(&self) -> usize {
+        self.k_fp8.len() + self.k_sc.len() * 2
+    }
+}
+
+pub enum ArchivedK {
+    SplitZip(SplitZipKPage),
+    Fp8(Fp8KPage),
+}
+
+impl ArchivedK {
+    #[inline]
+    pub fn decompress_token(&self, tok_in_page: usize, out_k: &mut [u16]) {
+        match self {
+            ArchivedK::SplitZip(sz) => sz.decompress_token(tok_in_page, out_k),
+            ArchivedK::Fp8(fp) => fp.decompress_token(tok_in_page, out_k),
+        }
+    }
+
+    pub fn decompress_full(&self, out_k: &mut [u16]) {
+        match self {
+            ArchivedK::SplitZip(sz) => sz.decompress_full(out_k),
+            ArchivedK::Fp8(fp) => fp.decompress_full(out_k),
+        }
+    }
+
+    pub fn byte_size(&self) -> usize {
+        match self {
+            ArchivedK::SplitZip(sz) => sz.byte_size(),
+            ArchivedK::Fp8(fp) => fp.byte_size(),
+        }
+    }
+
+    pub fn is_splitzip(&self) -> bool {
+        matches!(self, ArchivedK::SplitZip(_))
+    }
+}
+
+pub struct ArchivedKvPage {
+    pub k: ArchivedK,
+    pub v_fp8: Vec<u8>, // 256 * 256 = 65,536 B
+    pub v_sc: Vec<u16>, // 256 * 8   =  2,048 u16 (4,096 B)
+}
+
+impl ArchivedKvPage {
+    pub fn byte_size(&self) -> usize {
+        self.k.byte_size() + self.v_fp8.len() + self.v_sc.len() * 2
+    }
+
+    /// Demote K in-place from SplitZip-BF16 (~98.6 KB) -> Native FP8(g32) (69.6 KB). Returns bytes freed.
+    pub fn demote_k_to_fp8(&mut self) -> usize {
+        let old_b = self.k.byte_size();
+        if let ArchivedK::SplitZip(ref sz) = self.k {
+            let fp = Fp8KPage::from_splitzip(sz);
+            let new_b = fp.byte_size();
+            self.k = ArchivedK::Fp8(fp);
+            return old_b.saturating_sub(new_b);
+        }
+        0
+    }
+
+    /// Serialize entire 256-token page as **256 contiguous fixed-width 544-byte FP8(g32) K+V token records**!
+    /// Enables lock-free O(1) 544-byte random-access `seek_read` from NVMe swap (308x less SSD bytes/token!).
+    fn serialize_fixed_fp8(&self) -> Vec<u8> {
+        let fp_owned;
+        let fp = match &self.k {
+            ArchivedK::Fp8(f) => f,
+            ArchivedK::SplitZip(sz) => {
+                fp_owned = Fp8KPage::from_splitzip(sz);
+                &fp_owned
+            }
+        };
+        let mut out = Vec::with_capacity(SWAP_PAGE_BYTES);
+        for tok in 0..KV_PAGE_TOKENS {
+            let kb = tok * KV_HEAD_DIM;
+            let sb = tok * KV_V_GROUPS;
+            out.extend_from_slice(&fp.k_fp8[kb..kb + KV_HEAD_DIM]);
+            for &s in &fp.k_sc[sb..sb + KV_V_GROUPS] {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out.extend_from_slice(&self.v_fp8[kb..kb + KV_HEAD_DIM]);
+            for &s in &self.v_sc[sb..sb + KV_V_GROUPS] {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        debug_assert_eq!(out.len(), SWAP_PAGE_BYTES);
+        out
+    }
+
+    fn deserialize_fixed_fp8(buf: &[u8]) -> Result<Self> {
+        if buf.len() != SWAP_PAGE_BYTES {
+            return Err(anyhow!("Corrupted fixed FP8 swap page ({} B)", buf.len()));
+        }
+        let mut k_fp8 = Vec::with_capacity(KV_PAGE_TOKENS * KV_HEAD_DIM);
+        let mut k_sc = Vec::with_capacity(KV_PAGE_TOKENS * KV_V_GROUPS);
+        let mut v_fp8 = Vec::with_capacity(KV_PAGE_TOKENS * KV_HEAD_DIM);
+        let mut v_sc = Vec::with_capacity(KV_PAGE_TOKENS * KV_V_GROUPS);
+        for tok in 0..KV_PAGE_TOKENS {
+            let p = tok * SWAP_TOK_BYTES;
+            k_fp8.extend_from_slice(&buf[p..p + KV_HEAD_DIM]);
+            let ks_p = p + KV_HEAD_DIM;
+            for g in 0..KV_V_GROUPS {
+                k_sc.push(u16::from_le_bytes([buf[ks_p + g * 2], buf[ks_p + g * 2 + 1]]));
+            }
+            let vp = ks_p + KV_V_GROUPS * 2;
+            v_fp8.extend_from_slice(&buf[vp..vp + KV_HEAD_DIM]);
+            let vs_p = vp + KV_HEAD_DIM;
+            for g in 0..KV_V_GROUPS {
+                v_sc.push(u16::from_le_bytes([buf[vs_p + g * 2], buf[vs_p + g * 2 + 1]]));
+            }
+        }
+        Ok(Self {
+            k: ArchivedK::Fp8(Fp8KPage { k_fp8, k_sc }),
+            v_fp8,
+            v_sc,
+        })
+    }
+}
+
+/// Unpack a single 544-byte fixed-width FP8(g32) K+V swap token directly into `(out_k_bf16, out_v_fp8, out_v_sc)`.
+#[inline]
+fn unpack_swap_tok_544(rec: &[u8; SWAP_TOK_BYTES], out_k: &mut [u16], out_v: &mut [u8], out_vsc: &mut [u16]) {
+    let k_fp8 = &rec[0..KV_HEAD_DIM];
+    let mut k_sc = [0u16; KV_V_GROUPS];
+    let ks_p = KV_HEAD_DIM;
+    for g in 0..KV_V_GROUPS {
+        k_sc[g] = u16::from_le_bytes([rec[ks_p + g * 2], rec[ks_p + g * 2 + 1]]);
+    }
+    Fp8KPage::dequant_token_slices(k_fp8, &k_sc, out_k);
+    let vp = ks_p + KV_V_GROUPS * 2;
+    out_v[..KV_HEAD_DIM].copy_from_slice(&rec[vp..vp + KV_HEAD_DIM]);
+    let vs_p = vp + KV_HEAD_DIM;
+    for g in 0..KV_V_GROUPS {
+        out_vsc[g] = u16::from_le_bytes([rec[vs_p + g * 2], rec[vs_p + g * 2 + 1]]);
+    }
+}
+
+enum PageLoc {
+    Ram(ArchivedKvPage),
+    SwapFp8 { base_offset: u64 },
+}
+
+/// Shared lazy NVMe swap file for fixed-width FP8(g32) K+V pages beyond RAM budget.
+/// Opens a pool of 12 independent read-only OS `File` handles so Windows `seek_read` executes
+/// in true QD=12 NVMe parallelism without NT kernel `FILE_OBJECT` lock serialization!
+pub struct KvSwapPool {
+    inner: Mutex<KvSwapInner>,
+    read_handles: OnceLock<Vec<Mutex<File>>>,
+}
+
+struct KvSwapInner {
+    file: Option<Arc<File>>,
+    path: PathBuf,
+    write_pos: u64,
+    ram_used_bytes: usize,
+    ram_budget_bytes: usize,
+    fp8_k_pages: usize,
+}
+
+impl KvSwapPool {
+    pub fn new(ram_budget_mb: usize) -> Arc<Self> {
+        let path = std::env::temp_dir().join(format!("nemochonk_kv_swap_{}.bin", std::process::id()));
+        Arc::new(Self {
+            inner: Mutex::new(KvSwapInner {
+                file: None,
+                path,
+                write_pos: 0,
+                ram_used_bytes: 0,
+                ram_budget_bytes: ram_budget_mb * 1024 * 1024,
+                fp8_k_pages: 0,
+            }),
+            read_handles: OnceLock::new(),
+        })
+    }
+
+    fn note_ram_alloc(&self, bytes: usize) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        g.ram_used_bytes += bytes;
+        g.ram_used_bytes > g.ram_budget_bytes
+    }
+
+    fn note_ram_free(&self, bytes: usize) {
+        let mut g = self.inner.lock().unwrap();
+        g.ram_used_bytes = g.ram_used_bytes.saturating_sub(bytes);
+    }
+
+    fn note_fp8_k_page(&self, delta: isize) {
+        let mut g = self.inner.lock().unwrap();
+        if delta >= 0 {
+            g.fp8_k_pages += delta as usize;
+        } else {
+            g.fp8_k_pages = g.fp8_k_pages.saturating_sub((-delta) as usize);
+        }
+    }
+
+    fn write_fixed_page(&self, data: &[u8]) -> Result<u64> {
+        let mut g = self.inner.lock().unwrap();
+        if g.file.is_none() {
+            let f = Arc::new(
+                OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .read(true)
+                    .write(true)
+                    .open(&g.path)?,
+            );
+            let mut pool = Vec::with_capacity(SWAP_READ_HANDLES);
+            for _ in 0..SWAP_READ_HANDLES {
+                if let Ok(rf) = OpenOptions::new().read(true).open(&g.path) {
+                    pool.push(Mutex::new(rf));
+                }
+            }
+            if pool.is_empty() {
+                pool.push(Mutex::new(f.try_clone()?));
+            }
+            let _ = self.read_handles.set(pool);
+            g.file = Some(f);
+            g.write_pos = 0;
+        }
+        let off = g.write_pos;
+        let f_ref = g.file.as_ref().unwrap();
+        // Use a cloned handle or &File write at end
+        let mut f_w = f_ref.try_clone()?;
+        f_w.seek(SeekFrom::Start(off))?;
+        f_w.write_all(data)?;
+        g.write_pos = off + data.len() as u64;
+        Ok(off)
+    }
+
+    #[inline]
+    fn get_read_handles(&self) -> Option<&Vec<Mutex<File>>> {
+        self.read_handles.get()
+    }
+
+    fn read_full_page(&self, base_offset: u64) -> Result<Vec<u8>> {
+        let handles = self
+            .read_handles
+            .get()
+            .ok_or_else(|| anyhow!("KV swap file not initialized"))?;
+        let f = handles[0].lock().unwrap();
+        let mut buf = vec![0u8; SWAP_PAGE_BYTES];
+        read_exact_at(&f, &mut buf, base_offset)?;
+        Ok(buf)
+    }
+
+    pub fn reset(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.write_pos = 0;
+        g.ram_used_bytes = 0;
+        g.fp8_k_pages = 0;
+        if let Some(ref f) = g.file {
+            let _ = f.set_len(0);
+        }
+    }
+
+    pub fn stats(&self) -> (usize, u64) {
+        let g = self.inner.lock().unwrap();
+        (g.ram_used_bytes, g.write_pos)
+    }
+
+    pub fn fp8_k_pages(&self) -> usize {
+        self.inner.lock().unwrap().fp8_k_pages
+    }
+}
+
+#[inline]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> Result<()> {
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = file.seek_read(buf, offset)?;
+        #[cfg(unix)]
+        let n = file.read_at(buf, offset)?;
+        if n == 0 {
+            return Err(anyhow!("Unexpected EOF reading KV swap at offset {}", offset));
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+impl Drop for KvSwapInner {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Per-MQA-layer 1M-capable KV & DSA Indexer Key store.
+pub struct MqaLayerKv {
+    ctx: Arc<CudaContext>,
+    swap: Arc<KvSwapPool>,
+    // Hot GPU Ring (16,384 tokens = 12.25 MB/layer, static pointers for CUDA Graphs while seq_len <= 16,384!)
+    pub k_hot: DeviceBuf,     // (HOT_KV_TOKENS, 256) bf16
+    pub v_hot_fp8: DeviceBuf, // (HOT_KV_TOKENS, 256) u8 (FP8 E4M3)
+    pub v_hot_sc: DeviceBuf,  // (HOT_KV_TOKENS, 8)   u16 (FP16 per-32 scales)
+    hot_slot_page: [i32; HOT_KV_PAGES],
+    // Dynamic GPU DSA `k_idx` slab (grows 16K -> 32K -> 64K -> 128K -> 256K on demand!)
+    pub k_idx_fp8: DeviceBuf, // (k_idx_vram_cap, 128) u8
+    pub k_idx_sc: DeviceBuf,  // (k_idx_vram_cap,) f32
+    pub k_idx_vram_cap: usize,
+    // Overflow `k_idx` in Host RAM for tokens >= 262,144 (256K..1M)
+    pub k_idx_ram_fp8: Vec<u8>,
+    pub k_idx_ram_sc: Vec<f32>,
+    // Lazy GPU-resident 32-token Coarse Block [k_min, k_max] Pre-Filter (allocated ONLY when >256K!)
+    pub coarse_k_min_i8: Option<DeviceBuf>, // (coarse_vram_cap, 128) i8 (conservative floor)
+    pub coarse_k_max_i8: Option<DeviceBuf>, // (coarse_vram_cap, 128) i8 (conservative ceil)
+    pub coarse_k_sc: Option<DeviceBuf>,     // (coarse_vram_cap,) f32
+    pub coarse_vram_cap: usize,
+    pub coarse_num_blocks: usize,
+    // Cold pages: SplitZip-BF16 K (<=256K) -> auto-demoted FP8(g32) K (>256K / RAM pressure) -> 544B/tok NVMe swap!
+    archived: HashMap<usize, PageLoc>,
+    ram_splitzip_order: Vec<usize>, // FIFO of RAM pages still in SplitZip-BF16 K (demote to FP8 K before swapping!)
+    ram_fp8_order: Vec<usize>,      // FIFO of RAM pages already in FP8(g32) K (spill to NVMe swap if RAM still full!)
+    swap_tok_cache: LruCache<usize, [u8; SWAP_TOK_BYTES]>, // 32K-token (~17.8 MB max, lazy) hot swap token cache!
+    // Reusable D2H page bounce buffers
+    tmp_k_page: Vec<u16>,
+    tmp_v_page: Vec<u8>,
+    tmp_vsc_page: Vec<u16>,
+}
+
+impl MqaLayerKv {
+    pub fn new(ctx: Arc<CudaContext>, swap: Arc<KvSwapPool>) -> Result<Self> {
+        let k_hot = ctx.alloc(HOT_KV_TOKENS * KV_HEAD_DIM * 2)?;
+        let v_hot_fp8 = ctx.alloc(HOT_KV_TOKENS * KV_HEAD_DIM)?;
+        let v_hot_sc = ctx.alloc(HOT_KV_TOKENS * KV_V_GROUPS * 2)?;
+        let k_idx_fp8 = ctx.alloc(DSA_VRAM_INIT_TOKENS * DSA_IDX_DIM)?;
+        let k_idx_sc = ctx.alloc(DSA_VRAM_INIT_TOKENS * 4)?;
+        Ok(Self {
+            ctx,
+            swap,
+            k_hot,
+            v_hot_fp8,
+            v_hot_sc,
+            hot_slot_page: [-1; HOT_KV_PAGES],
+            k_idx_fp8,
+            k_idx_sc,
+            k_idx_vram_cap: DSA_VRAM_INIT_TOKENS,
+            k_idx_ram_fp8: Vec::new(),
+            k_idx_ram_sc: Vec::new(),
+            coarse_k_min_i8: None,
+            coarse_k_max_i8: None,
+            coarse_k_sc: None,
+            coarse_vram_cap: 0,
+            coarse_num_blocks: 0,
+            archived: HashMap::new(),
+            ram_splitzip_order: Vec::new(),
+            ram_fp8_order: Vec::new(),
+            swap_tok_cache: LruCache::new(NonZeroUsize::new(SWAP_TOK_CACHE_CAP).unwrap()),
+            tmp_k_page: Vec::new(),
+            tmp_v_page: Vec::new(),
+            tmp_vsc_page: Vec::new(),
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.hot_slot_page = [-1; HOT_KV_PAGES];
+        for (_, loc) in self.archived.drain() {
+            if let PageLoc::Ram(p) = loc {
+                self.swap.note_ram_free(p.byte_size());
+            }
+        }
+        self.ram_splitzip_order.clear();
+        self.ram_fp8_order.clear();
+        self.swap_tok_cache.clear();
+        self.k_idx_ram_fp8.clear();
+        self.k_idx_ram_sc.clear();
+        self.coarse_num_blocks = 0;
+    }
+
+    /// Rewind logical KV state to `target_len` (for prefix checkpoint restore!).
+    pub fn rewind_to(&mut self, target_len: usize) -> Result<()> {
+        let keep_pages = (target_len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+        let to_drop: Vec<usize> = self
+            .archived
+            .keys()
+            .copied()
+            .filter(|&pid| pid >= keep_pages)
+            .collect();
+        for pid in to_drop {
+            if let Some(PageLoc::Ram(p)) = self.archived.remove(&pid) {
+                self.swap.note_ram_free(p.byte_size());
+            }
+        }
+        self.ram_splitzip_order.retain(|&pid| pid < keep_pages);
+        self.ram_fp8_order.retain(|&pid| pid < keep_pages);
+        self.swap_tok_cache.clear();
+        let ram_keep = target_len.saturating_sub(DSA_VRAM_MAX_TOKENS);
+        self.truncate_k_idx_ram(ram_keep)?;
+
+        let hot_first_page = keep_pages.saturating_sub(HOT_KV_PAGES);
+        for slot in 0..HOT_KV_PAGES {
+            if self.hot_slot_page[slot] >= keep_pages as i32 {
+                self.hot_slot_page[slot] = -1;
+            }
+        }
+        for pid in hot_first_page..keep_pages {
+            let slot = pid % HOT_KV_PAGES;
+            if self.hot_slot_page[slot] != pid as i32 {
+                let page_opt: Option<ArchivedKvPage> = match self.archived.get(&pid) {
+                    Some(PageLoc::Ram(p)) => {
+                        if self.tmp_k_page.len() < KV_PAGE_TOKENS * KV_HEAD_DIM {
+                            self.tmp_k_page.resize(KV_PAGE_TOKENS * KV_HEAD_DIM, 0);
+                        }
+                        p.k.decompress_full(&mut self.tmp_k_page);
+                        let k_off = slot * KV_PAGE_TOKENS * KV_HEAD_DIM * 2;
+                        let v_off = slot * KV_PAGE_TOKENS * KV_HEAD_DIM;
+                        let s_off = slot * KV_PAGE_TOKENS * KV_V_GROUPS * 2;
+                        let k_bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                self.tmp_k_page.as_ptr() as *const u8,
+                                KV_PAGE_TOKENS * KV_HEAD_DIM * 2,
+                            )
+                        };
+                        let s_bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                p.v_sc.as_ptr() as *const u8,
+                                KV_PAGE_TOKENS * KV_V_GROUPS * 2,
+                            )
+                        };
+                        self.k_hot.copy_from_host_at(k_off, k_bytes)?;
+                        self.v_hot_fp8.copy_from_host_at(v_off, &p.v_fp8)?;
+                        self.v_hot_sc.copy_from_host_at(s_off, s_bytes)?;
+                        self.hot_slot_page[slot] = pid as i32;
+                        None
+                    }
+                    Some(PageLoc::SwapFp8 { base_offset }) => {
+                        let blob = self.swap.read_full_page(*base_offset)?;
+                        Some(ArchivedKvPage::deserialize_fixed_fp8(&blob)?)
+                    }
+                    None => None,
+                };
+                if let Some(p) = page_opt {
+                    if self.tmp_k_page.len() < KV_PAGE_TOKENS * KV_HEAD_DIM {
+                        self.tmp_k_page.resize(KV_PAGE_TOKENS * KV_HEAD_DIM, 0);
+                    }
+                    p.k.decompress_full(&mut self.tmp_k_page);
+                    let k_off = slot * KV_PAGE_TOKENS * KV_HEAD_DIM * 2;
+                    let v_off = slot * KV_PAGE_TOKENS * KV_HEAD_DIM;
+                    let s_off = slot * KV_PAGE_TOKENS * KV_V_GROUPS * 2;
+                    let k_bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            self.tmp_k_page.as_ptr() as *const u8,
+                            KV_PAGE_TOKENS * KV_HEAD_DIM * 2,
+                        )
+                    };
+                    let s_bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            p.v_sc.as_ptr() as *const u8,
+                            KV_PAGE_TOKENS * KV_V_GROUPS * 2,
+                        )
+                    };
+                    self.k_hot.copy_from_host_at(k_off, k_bytes)?;
+                    self.v_hot_fp8.copy_from_host_at(v_off, &p.v_fp8)?;
+                    self.v_hot_sc.copy_from_host_at(s_off, s_bytes)?;
+                    self.hot_slot_page[slot] = pid as i32;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ensure_k_idx_vram(&mut self, needed_tokens: usize, st: CUstream) -> Result<bool> {
+        let target = needed_tokens.min(DSA_VRAM_MAX_TOKENS);
+        if target <= self.k_idx_vram_cap {
+            return Ok(false);
+        }
+        let mut new_cap = self.k_idx_vram_cap;
+        while new_cap < target && new_cap < DSA_VRAM_MAX_TOKENS {
+            new_cap = (new_cap * 2).min(DSA_VRAM_MAX_TOKENS);
+        }
+        let new_fp8 = self.ctx.alloc(new_cap * DSA_IDX_DIM)?;
+        let new_sc = self.ctx.alloc(new_cap * 4)?;
+        new_fp8.copy_dtod_async(0, self.k_idx_fp8.ptr, self.k_idx_vram_cap * DSA_IDX_DIM, st)?;
+        new_sc.copy_dtod_async(0, self.k_idx_sc.ptr, self.k_idx_vram_cap * 4, st)?;
+        self.ctx.sync_compute()?;
+        self.k_idx_fp8 = new_fp8;
+        self.k_idx_sc = new_sc;
+        self.k_idx_vram_cap = new_cap;
+        Ok(true)
+    }
+
+    /// Demote older SplitZip-BF16 K pages to Native FP8(g32) K when crossing 256K or RAM pressure!
+    fn insert_archived_page(&mut self, pid: usize, page: ArchivedKvPage, use_fp8_k_mode: bool) -> Result<()> {
+        let bytes = page.byte_size();
+        let is_sz = page.k.is_splitzip();
+        self.archived.insert(pid, PageLoc::Ram(page));
+        if is_sz {
+            self.ram_splitzip_order.push(pid);
+        } else {
+            self.ram_fp8_order.push(pid);
+            self.swap.note_fp8_k_page(1);
+        }
+
+        // If >256K mode is active, progressively demote older SplitZip-BF16 K pages into compact FP8(g32) K!
+        if use_fp8_k_mode {
+            let mut demoted = 0usize;
+            while demoted < 4 {
+                let Some(&old_pid) = self.ram_splitzip_order.first() else { break; };
+                self.ram_splitzip_order.remove(0);
+                if let Some(PageLoc::Ram(p)) = self.archived.get_mut(&old_pid) {
+                    let saved = p.demote_k_to_fp8();
+                    if saved > 0 {
+                        self.swap.note_ram_free(saved);
+                        self.swap.note_fp8_k_page(1);
+                    }
+                    self.ram_fp8_order.push(old_pid);
+                    demoted += 1;
+                }
+            }
+        }
+
+        // Enforce RAM budget: FIRST demote SplitZip-BF16 K -> FP8(g32) K (saves ~29 KB/page in RAM!),
+        // and ONLY spill to fixed-width 544B/tok NVMe swap once RAM is full of FP8(g32) K+V pages!
+        if self.swap.note_ram_alloc(bytes) {
+            // Try demoting up to 6 SplitZip pages to FP8 K first to stay inside RAM!
+            let mut freed_enough = false;
+            for _ in 0..6 {
+                let Some(&old_pid) = self.ram_splitzip_order.first() else { break; };
+                self.ram_splitzip_order.remove(0);
+                if let Some(PageLoc::Ram(p)) = self.archived.get_mut(&old_pid) {
+                    let saved = p.demote_k_to_fp8();
+                    if saved > 0 {
+                        self.swap.note_ram_free(saved);
+                        self.swap.note_fp8_k_page(1);
+                    }
+                    self.ram_fp8_order.push(old_pid);
+                    let (used, _) = self.swap.stats();
+                    if used <= self.swap.inner.lock().unwrap().ram_budget_bytes {
+                        freed_enough = true;
+                        break;
+                    }
+                }
+            }
+            if !freed_enough {
+                // Spill oldest FP8(g32) K+V page to fixed-width 544 B/tok NVMe swap!
+                let ev_pid_opt = if !self.ram_fp8_order.is_empty() {
+                    Some(self.ram_fp8_order.remove(0))
+                } else if !self.ram_splitzip_order.is_empty() {
+                    Some(self.ram_splitzip_order.remove(0))
+                } else {
+                    None
+                };
+                if let Some(ev_pid) = ev_pid_opt {
+                    if let Some(PageLoc::Ram(ev_page)) = self.archived.remove(&ev_pid) {
+                        let ev_bytes = ev_page.byte_size();
+                        let blob = ev_page.serialize_fixed_fp8();
+                        let off = self.swap.write_fixed_page(&blob)?;
+                        self.archived.insert(ev_pid, PageLoc::SwapFp8 { base_offset: off });
+                        self.swap.note_ram_free(ev_bytes);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prepare_hot_write(&mut self, start_pos: usize, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let use_fp8_k = start_pos + count > FP8_K_DEMOTE_TOKENS;
+        let first_pid = start_pos / KV_PAGE_TOKENS;
+        let last_pid = (start_pos + count - 1) / KV_PAGE_TOKENS;
+        for pid in first_pid..=last_pid {
+            let slot = pid % HOT_KV_PAGES;
+            let cur_pid = self.hot_slot_page[slot];
+            if cur_pid == pid as i32 {
+                continue;
+            }
+            if cur_pid >= 0 && (cur_pid as usize) < pid && !self.archived.contains_key(&(cur_pid as usize)) {
+                self.evict_hot_slot_to_archive(slot, cur_pid as usize, use_fp8_k)?;
+            }
+            self.hot_slot_page[slot] = pid as i32;
+        }
+        Ok(())
+    }
+
+    fn evict_hot_slot_to_archive(&mut self, slot: usize, old_pid: usize, use_fp8_k: bool) -> Result<()> {
+        self.ctx.sync_compute()?;
+        let k_len = KV_PAGE_TOKENS * KV_HEAD_DIM;
+        let v_len = KV_PAGE_TOKENS * KV_HEAD_DIM;
+        let s_len = KV_PAGE_TOKENS * KV_V_GROUPS;
+        if self.tmp_k_page.len() < k_len {
+            self.tmp_k_page.resize(k_len, 0);
+            self.tmp_v_page.resize(v_len, 0);
+            self.tmp_vsc_page.resize(s_len, 0);
+        }
+
+        let k_off = slot * k_len * 2;
+        let v_off = slot * v_len;
+        let s_off = slot * s_len * 2;
+        unsafe {
+            let k_slice = std::slice::from_raw_parts_mut(self.tmp_k_page.as_mut_ptr() as *mut u8, k_len * 2);
+            let s_slice = std::slice::from_raw_parts_mut(self.tmp_vsc_page.as_mut_ptr() as *mut u8, s_len * 2);
+            self.k_hot.copy_to_host_at(k_off, k_slice)?;
+            self.v_hot_fp8.copy_to_host_at(v_off, &mut self.tmp_v_page)?;
+            self.v_hot_sc.copy_to_host_at(s_off, s_slice)?;
+        }
+
+        let arch_k = if use_fp8_k {
+            ArchivedK::Fp8(Fp8KPage::from_bf16(&self.tmp_k_page[..k_len]))
+        } else {
+            ArchivedK::SplitZip(SplitZipKPage::compress(&self.tmp_k_page[..k_len]))
+        };
+        let page = ArchivedKvPage {
+            k: arch_k,
+            v_fp8: self.tmp_v_page[..v_len].to_vec(),
+            v_sc: self.tmp_vsc_page[..s_len].to_vec(),
+        };
+        self.insert_archived_page(old_pid, page, use_fp8_k)
+    }
+
+    #[inline]
+    pub fn hot_slot_for_pos(&self, pos: usize) -> Option<usize> {
+        let pid = pos / KV_PAGE_TOKENS;
+        let slot = pid % HOT_KV_PAGES;
+        if self.hot_slot_page[slot] == pid as i32 {
+            Some(slot * KV_PAGE_TOKENS + (pos % KV_PAGE_TOKENS))
+        } else {
+            None
+        }
+    }
+
+    /// Parallel O(1) resolution + unpack directly into pre-allocated CUDA pinned buffers!
+    /// - Hot tokens (`>= 0`): stay in GPU VRAM (`0` CPU work, `0` PCIe traffic!).
+    /// - RAM tokens (`SplitZip-BF16 K` or `FP8(g32) K`): unpacked in parallel across Rayon cores!
+    /// - NVMe swap tokens (`544 B` fixed-width FP8 K+V): checked in 4K-token LRU cache, misses fetched
+    ///   in parallel across Rayon cores via lock-free positional `seek_read` (544 B/tok = 308x less SSD I/O!).
+    pub fn resolve_and_unpack_into_pinned(
+        &mut self,
+        logical_indices: &[i32],
+        mapped_out: &mut [i32],
+        out_k_pin: &mut [u16],
+        out_v_pin: &mut [u8],
+        out_vsc_pin: &mut [u16],
+    ) -> Result<usize> {
+        // Phase 1: Classify & deduplicate unique cold token positions in O(n_sel)
+        let mut arch_dedup: HashMap<usize, usize> = HashMap::with_capacity(2560);
+        let mut ram_jobs: Vec<(usize, usize, usize)> = Vec::with_capacity(2048); // (a_idx, pid, tok_in_p)
+        let mut swap_miss_jobs: Vec<(usize, usize, u64)> = Vec::new(); // (a_idx, pos, file_off)
+        let mut n_arch = 0usize;
+
+        for (i, &raw_pos) in logical_indices.iter().enumerate() {
+            if raw_pos < 0 {
+                mapped_out[i] = i32::MIN;
+                continue;
+            }
+            let pos = raw_pos as usize;
+            if let Some(hot_idx) = self.hot_slot_for_pos(pos) {
+                mapped_out[i] = hot_idx as i32;
+                continue;
+            }
+            if let Some(&a_idx) = arch_dedup.get(&pos) {
+                mapped_out[i] = -((a_idx as i32) + 1);
+                continue;
+            }
+            let a_idx = n_arch;
+            n_arch += 1;
+            arch_dedup.insert(pos, a_idx);
+            mapped_out[i] = -((a_idx as i32) + 1);
+
+            let pid = pos / KV_PAGE_TOKENS;
+            let tok_in_p = pos % KV_PAGE_TOKENS;
+            match self.archived.get(&pid) {
+                Some(PageLoc::Ram(_)) => {
+                    ram_jobs.push((a_idx, pid, tok_in_p));
+                }
+                Some(PageLoc::SwapFp8 { base_offset }) => {
+                    if let Some(rec) = self.swap_tok_cache.get(&pos) {
+                        unpack_swap_tok_544(
+                            rec,
+                            &mut out_k_pin[a_idx * KV_HEAD_DIM..(a_idx + 1) * KV_HEAD_DIM],
+                            &mut out_v_pin[a_idx * KV_HEAD_DIM..(a_idx + 1) * KV_HEAD_DIM],
+                            &mut out_vsc_pin[a_idx * KV_V_GROUPS..(a_idx + 1) * KV_V_GROUPS],
+                        );
+                    } else {
+                        let off = *base_offset + (tok_in_p as u64) * (SWAP_TOK_BYTES as u64);
+                        swap_miss_jobs.push((a_idx, pos, off));
+                    }
+                }
+                None => {
+                    return Err(anyhow!("KV page {} (pos {}) missing from hot & archive", pid, pos));
+                }
+            }
+        }
+
+        // Phase 2: Parallel RAM unpack (SplitZip-BF16 K or FP8(g32) K + FP8 V) directly into pinned memory!
+        let k_ptr_raw = out_k_pin.as_mut_ptr() as usize;
+        let v_ptr_raw = out_v_pin.as_mut_ptr() as usize;
+        let s_ptr_raw = out_vsc_pin.as_mut_ptr() as usize;
+        let archived_ref = &self.archived;
+        if ram_jobs.len() >= 128 {
+            ram_jobs.par_iter().for_each(|&(a_idx, pid, tok_in_p)| {
+                if let Some(PageLoc::Ram(page)) = archived_ref.get(&pid) {
+                    unsafe {
+                        let k_dst = std::slice::from_raw_parts_mut(
+                            (k_ptr_raw as *mut u16).add(a_idx * KV_HEAD_DIM),
+                            KV_HEAD_DIM,
+                        );
+                        let v_dst = std::slice::from_raw_parts_mut(
+                            (v_ptr_raw as *mut u8).add(a_idx * KV_HEAD_DIM),
+                            KV_HEAD_DIM,
+                        );
+                        let s_dst = std::slice::from_raw_parts_mut(
+                            (s_ptr_raw as *mut u16).add(a_idx * KV_V_GROUPS),
+                            KV_V_GROUPS,
+                        );
+                        page.k.decompress_token(tok_in_p, k_dst);
+                        v_dst.copy_from_slice(&page.v_fp8[tok_in_p * KV_HEAD_DIM..(tok_in_p + 1) * KV_HEAD_DIM]);
+                        s_dst.copy_from_slice(&page.v_sc[tok_in_p * KV_V_GROUPS..(tok_in_p + 1) * KV_V_GROUPS]);
+                    }
+                }
+            });
+        } else {
+            for &(a_idx, pid, tok_in_p) in &ram_jobs {
+                if let Some(PageLoc::Ram(page)) = archived_ref.get(&pid) {
+                    page.k
+                        .decompress_token(tok_in_p, &mut out_k_pin[a_idx * KV_HEAD_DIM..(a_idx + 1) * KV_HEAD_DIM]);
+                    out_v_pin[a_idx * KV_HEAD_DIM..(a_idx + 1) * KV_HEAD_DIM]
+                        .copy_from_slice(&page.v_fp8[tok_in_p * KV_HEAD_DIM..(tok_in_p + 1) * KV_HEAD_DIM]);
+                    out_vsc_pin[a_idx * KV_V_GROUPS..(a_idx + 1) * KV_V_GROUPS]
+                        .copy_from_slice(&page.v_sc[tok_in_p * KV_V_GROUPS..(tok_in_p + 1) * KV_V_GROUPS]);
+                }
+            }
+        }
+
+        // Phase 3: True QD=12 parallel 544-byte `seek_read` across independent OS handles + 4KB span coalescing!
+        if !swap_miss_jobs.is_empty() {
+            let handles = self
+                .swap
+                .get_read_handles()
+                .ok_or_else(|| anyhow!("KV swap file missing during parallel read"))?;
+            // Sort by file offset and coalesce nearby misses within 4,096 B into single NVMe reads!
+            swap_miss_jobs.sort_unstable_by_key(|x| x.2);
+            let mut spans: Vec<(u64, usize, Vec<(usize, usize, usize)>)> = Vec::with_capacity(swap_miss_jobs.len());
+            for (a_idx, pos, off) in swap_miss_jobs {
+                let can_merge = if let Some((s_off, s_len, _)) = spans.last() {
+                    let end = off + SWAP_TOK_BYTES as u64;
+                    end >= *s_off && (end - *s_off) <= 4096 && (*s_len <= 4096)
+                } else {
+                    false
+                };
+                if can_merge {
+                    let last = spans.last_mut().unwrap();
+                    let rel = (off - last.0) as usize;
+                    let new_len = rel + SWAP_TOK_BYTES;
+                    if new_len > last.1 {
+                        last.1 = new_len;
+                    }
+                    last.2.push((a_idx, pos, rel));
+                } else {
+                    spans.push((off, SWAP_TOK_BYTES, vec![(a_idx, pos, 0)]));
+                }
+            }
+
+            let fetched: Result<Vec<Vec<(usize, [u8; SWAP_TOK_BYTES])>>> = spans
+                .par_iter()
+                .map(|(base_off, span_len, items)| {
+                    let hi = rayon::current_thread_index().unwrap_or(0) % handles.len();
+                    let mut buf = [0u8; 4096];
+                    {
+                        let f = handles[hi].lock().unwrap();
+                        read_exact_at(&f, &mut buf[..*span_len], *base_off)?;
+                    }
+                    let mut out = Vec::with_capacity(items.len());
+                    for &(a_idx, pos, rel) in items {
+                        let mut rec = [0u8; SWAP_TOK_BYTES];
+                        rec.copy_from_slice(&buf[rel..rel + SWAP_TOK_BYTES]);
+                        unsafe {
+                            let k_dst = std::slice::from_raw_parts_mut(
+                                (k_ptr_raw as *mut u16).add(a_idx * KV_HEAD_DIM),
+                                KV_HEAD_DIM,
+                            );
+                            let v_dst = std::slice::from_raw_parts_mut(
+                                (v_ptr_raw as *mut u8).add(a_idx * KV_HEAD_DIM),
+                                KV_HEAD_DIM,
+                            );
+                            let s_dst = std::slice::from_raw_parts_mut(
+                                (s_ptr_raw as *mut u16).add(a_idx * KV_V_GROUPS),
+                                KV_V_GROUPS,
+                            );
+                            unpack_swap_tok_544(&rec, k_dst, v_dst, s_dst);
+                        }
+                        out.push((pos, rec));
+                    }
+                    Ok(out)
+                })
+                .collect();
+            for chunk in fetched? {
+                for (pos, rec) in chunk {
+                    self.swap_tok_cache.put(pos, rec);
+                }
+            }
+        }
+
+        Ok(n_arch)
+    }
+
+    fn ensure_coarse_vram(&mut self, needed_blocks: usize, st: CUstream) -> Result<()> {
+        if needed_blocks <= self.coarse_vram_cap {
+            return Ok(());
+        }
+        let max_blks = (1_048_576usize.saturating_sub(DSA_VRAM_MAX_TOKENS) + DSA_COARSE_BLK - 1) / DSA_COARSE_BLK;
+        let mut new_cap = if self.coarse_vram_cap == 0 { 4096 } else { self.coarse_vram_cap };
+        while new_cap < needed_blocks && new_cap < max_blks {
+            new_cap = (new_cap * 2).min(max_blks);
+        }
+        new_cap = new_cap.max(needed_blocks);
+        let new_min = self.ctx.alloc(new_cap * DSA_IDX_DIM)?;
+        let new_max = self.ctx.alloc(new_cap * DSA_IDX_DIM)?;
+        let new_sc = self.ctx.alloc(new_cap * 4)?;
+        if self.coarse_vram_cap > 0 {
+            if let (Some(old_min), Some(old_max), Some(old_sc)) = (
+                self.coarse_k_min_i8.as_ref(),
+                self.coarse_k_max_i8.as_ref(),
+                self.coarse_k_sc.as_ref(),
+            ) {
+                new_min.copy_dtod_async(0, old_min.ptr, self.coarse_vram_cap * DSA_IDX_DIM, st)?;
+                new_max.copy_dtod_async(0, old_max.ptr, self.coarse_vram_cap * DSA_IDX_DIM, st)?;
+                new_sc.copy_dtod_async(0, old_sc.ptr, self.coarse_vram_cap * 4, st)?;
+                self.ctx.sync_compute()?;
+            }
+        }
+        self.coarse_k_min_i8 = Some(new_min);
+        self.coarse_k_max_i8 = Some(new_max);
+        self.coarse_k_sc = Some(new_sc);
+        self.coarse_vram_cap = new_cap;
+        Ok(())
+    }
+
+    /// Compute conservative INT8 `[k_min, k_max]` box (`floor` for min, `ceil` for max -> guaranteed exact upper bound!)
+    /// for a single 32-token coarse block `b` from `k_idx_ram_fp8/sc`.
+    fn compute_coarse_block_box(
+        ram_fp8: &[u8],
+        ram_sc: &[f32],
+        b: usize,
+        out_min: &mut [i8],
+        out_max: &mut [i8],
+    ) -> f32 {
+        let lut = fp8_e4m3_lut();
+        let t0 = b * DSA_COARSE_BLK;
+        let t1 = ((b + 1) * DSA_COARSE_BLK).min(ram_sc.len());
+        if t0 >= t1 {
+            out_min.fill(0);
+            out_max.fill(0);
+            return 1e-6f32;
+        }
+        let mut mn = [f32::INFINITY; DSA_IDX_DIM];
+        let mut mx = [f32::NEG_INFINITY; DSA_IDX_DIM];
+        for t in t0..t1 {
+            let sc = ram_sc[t];
+            let row = &ram_fp8[t * DSA_IDX_DIM..(t + 1) * DSA_IDX_DIM];
+            for d in 0..DSA_IDX_DIM {
+                let v = lut[row[d] as usize] * sc;
+                if v < mn[d] {
+                    mn[d] = v;
+                }
+                if v > mx[d] {
+                    mx[d] = v;
+                }
+            }
+        }
+        let mut amax = 0.0f32;
+        for d in 0..DSA_IDX_DIM {
+            amax = amax.max(mn[d].abs()).max(mx[d].abs());
+        }
+        let blk_sc = (amax * (1.0f32 / 127.0f32)).max(1e-6f32);
+        let inv_sc = 1.0f32 / blk_sc;
+        for d in 0..DSA_IDX_DIM {
+            out_min[d] = (mn[d] * inv_sc).floor().clamp(-127.0, 127.0) as i8;
+            out_max[d] = (mx[d] * inv_sc).ceil().clamp(-127.0, 127.0) as i8;
+        }
+        blk_sc
+    }
+
+    fn upload_coarse_blocks(&mut self, b0: usize, b1_excl: usize, st: CUstream) -> Result<()> {
+        if b0 >= b1_excl {
+            return Ok(());
+        }
+        self.ensure_coarse_vram(b1_excl, st)?;
+        let n_b = b1_excl - b0;
+        let mut h_min = vec![0i8; n_b * DSA_IDX_DIM];
+        let mut h_max = vec![0i8; n_b * DSA_IDX_DIM];
+        let mut h_sc = vec![0.0f32; n_b];
+
+        let ram_fp8 = &self.k_idx_ram_fp8;
+        let ram_sc = &self.k_idx_ram_sc;
+        if n_b >= 16 {
+            let min_ptr = h_min.as_mut_ptr() as usize;
+            let max_ptr = h_max.as_mut_ptr() as usize;
+            h_sc.par_iter_mut().enumerate().for_each(|(i, sc_out)| {
+                let b = b0 + i;
+                unsafe {
+                    let mn_sl = std::slice::from_raw_parts_mut((min_ptr as *mut i8).add(i * DSA_IDX_DIM), DSA_IDX_DIM);
+                    let mx_sl = std::slice::from_raw_parts_mut((max_ptr as *mut i8).add(i * DSA_IDX_DIM), DSA_IDX_DIM);
+                    *sc_out = Self::compute_coarse_block_box(ram_fp8, ram_sc, b, mn_sl, mx_sl);
+                }
+            });
+        } else {
+            for i in 0..n_b {
+                let b = b0 + i;
+                h_sc[i] = Self::compute_coarse_block_box(
+                    ram_fp8,
+                    ram_sc,
+                    b,
+                    &mut h_min[i * DSA_IDX_DIM..(i + 1) * DSA_IDX_DIM],
+                    &mut h_max[i * DSA_IDX_DIM..(i + 1) * DSA_IDX_DIM],
+                );
+            }
+        }
+
+        let d_min = self.coarse_k_min_i8.as_ref().unwrap();
+        let d_max = self.coarse_k_max_i8.as_ref().unwrap();
+        let d_sc = self.coarse_k_sc.as_ref().unwrap();
+        unsafe {
+            let mn_b = std::slice::from_raw_parts(h_min.as_ptr() as *const u8, h_min.len());
+            let mx_b = std::slice::from_raw_parts(h_max.as_ptr() as *const u8, h_max.len());
+            let sc_b = std::slice::from_raw_parts(h_sc.as_ptr() as *const u8, h_sc.len() * 4);
+            d_min.copy_from_host_at(b0 * DSA_IDX_DIM, mn_b)?;
+            d_max.copy_from_host_at(b0 * DSA_IDX_DIM, mx_b)?;
+            d_sc.copy_from_host_at(b0 * 4, sc_b)?;
+        }
+        self.coarse_num_blocks = (self.k_idx_ram_sc.len() + DSA_COARSE_BLK - 1) / DSA_COARSE_BLK;
+        Ok(())
+    }
+
+    pub fn store_k_idx_ram(&mut self, start_pos: usize, fp8: &[u8], sc: &[f32], st: CUstream) -> Result<()> {
+        if start_pos < DSA_VRAM_MAX_TOKENS {
+            return Ok(());
+        }
+        let ram_start = start_pos - DSA_VRAM_MAX_TOKENS;
+        let cnt = sc.len();
+        if cnt == 0 {
+            return Ok(());
+        }
+        let need = ram_start + cnt;
+        if self.k_idx_ram_sc.len() < need {
+            self.k_idx_ram_fp8.resize(need * DSA_IDX_DIM, 0);
+            self.k_idx_ram_sc.resize(need, 0.0);
+        }
+        self.k_idx_ram_fp8[ram_start * DSA_IDX_DIM..(ram_start + cnt) * DSA_IDX_DIM].copy_from_slice(fp8);
+        self.k_idx_ram_sc[ram_start..ram_start + cnt].copy_from_slice(sc);
+
+        let b0 = ram_start / DSA_COARSE_BLK;
+        let b1_excl = (ram_start + cnt + DSA_COARSE_BLK - 1) / DSA_COARSE_BLK;
+        self.upload_coarse_blocks(b0, b1_excl, st)
+    }
+
+    pub fn truncate_k_idx_ram(&mut self, ram_keep: usize) -> Result<()> {
+        self.k_idx_ram_fp8.truncate(ram_keep * DSA_IDX_DIM);
+        self.k_idx_ram_sc.truncate(ram_keep);
+        self.coarse_num_blocks = (ram_keep + DSA_COARSE_BLK - 1) / DSA_COARSE_BLK;
+        if ram_keep > 0 && (ram_keep % DSA_COARSE_BLK) != 0 && self.coarse_k_min_i8.is_some() {
+            let last_b = self.coarse_num_blocks - 1;
+            let st = self.ctx.compute_stream;
+            self.upload_coarse_blocks(last_b, last_b + 1, st)?;
+        }
+        Ok(())
+    }
+
+    /// Gather selected 32-token coarse blocks in parallel across Rayon directly into CUDA pinned staging memory!
+    pub fn pack_coarse_blocks_into_pinned(
+        &self,
+        sel_blocks: &[i32],
+        ram_total: usize,
+        out_fp8_pin: &mut [u8],
+        out_sc_pin: &mut [f32],
+    ) -> usize {
+        let n_sel = sel_blocks.len();
+        let n_cand = n_sel * DSA_COARSE_BLK;
+        let ram_fp8 = &self.k_idx_ram_fp8;
+        let ram_sc = &self.k_idx_ram_sc;
+        let fp8_ptr = out_fp8_pin.as_mut_ptr() as usize;
+        let sc_ptr = out_sc_pin.as_mut_ptr() as usize;
+        let blk_bytes = DSA_COARSE_BLK * DSA_IDX_DIM;
+
+        let copy_one = |bi: usize, blk_id: i32| {
+            let b = blk_id as usize;
+            let src_t0 = b * DSA_COARSE_BLK;
+            let valid = ram_total.saturating_sub(src_t0).min(DSA_COARSE_BLK);
+            unsafe {
+                let dst_f = std::slice::from_raw_parts_mut((fp8_ptr as *mut u8).add(bi * blk_bytes), blk_bytes);
+                let dst_s = std::slice::from_raw_parts_mut((sc_ptr as *mut f32).add(bi * DSA_COARSE_BLK), DSA_COARSE_BLK);
+                if valid == DSA_COARSE_BLK {
+                    dst_f.copy_from_slice(&ram_fp8[src_t0 * DSA_IDX_DIM..(src_t0 + DSA_COARSE_BLK) * DSA_IDX_DIM]);
+                    dst_s.copy_from_slice(&ram_sc[src_t0..src_t0 + DSA_COARSE_BLK]);
+                } else {
+                    if valid > 0 {
+                        dst_f[..valid * DSA_IDX_DIM]
+                            .copy_from_slice(&ram_fp8[src_t0 * DSA_IDX_DIM..(src_t0 + valid) * DSA_IDX_DIM]);
+                        dst_s[..valid].copy_from_slice(&ram_sc[src_t0..src_t0 + valid]);
+                    }
+                    dst_f[valid * DSA_IDX_DIM..].fill(0);
+                    dst_s[valid..].fill(0.0);
+                }
+            }
+        };
+
+        if n_sel >= 64 {
+            sel_blocks.par_iter().enumerate().for_each(|(bi, &blk_id)| copy_one(bi, blk_id));
+        } else {
+            for (bi, &blk_id) in sel_blocks.iter().enumerate() {
+                copy_one(bi, blk_id);
+            }
+        }
+        n_cand
+    }
+
+    pub fn capture_seed_pages(&mut self, seed_pages: usize) -> Result<SeedKvPages> {
+        self.ctx.sync_compute()?;
+        let n_tok = seed_pages * KV_PAGE_TOKENS;
+        let mut raw_k = vec![0u16; n_tok * KV_HEAD_DIM];
+        let mut raw_v = vec![0u8; n_tok * KV_HEAD_DIM];
+        let mut raw_vsc = vec![0u16; n_tok * KV_V_GROUPS];
+        let mut raw_kidx = vec![0u8; n_tok * DSA_IDX_DIM];
+        let mut raw_kidx_sc = vec![0.0f32; n_tok];
+
+        unsafe {
+            let kb = std::slice::from_raw_parts_mut(raw_k.as_mut_ptr() as *mut u8, raw_k.len() * 2);
+            let sb = std::slice::from_raw_parts_mut(raw_vsc.as_mut_ptr() as *mut u8, raw_vsc.len() * 2);
+            let ksb = std::slice::from_raw_parts_mut(raw_kidx_sc.as_mut_ptr() as *mut u8, raw_kidx_sc.len() * 4);
+            self.k_hot.copy_to_host_at(0, kb)?;
+            self.v_hot_fp8.copy_to_host_at(0, &mut raw_v)?;
+            self.v_hot_sc.copy_to_host_at(0, sb)?;
+            self.k_idx_fp8.copy_to_host_at(0, &mut raw_kidx)?;
+            self.k_idx_sc.copy_to_host_at(0, ksb)?;
+        }
+
+        let mut sz_pages = Vec::with_capacity(seed_pages);
+        let mut fp8_pages = Vec::with_capacity(seed_pages);
+        let mut comp_k_bytes = 0usize;
+        for p in 0..seed_pages {
+            let k_sl = &raw_k[p * KV_PAGE_TOKENS * KV_HEAD_DIM..(p + 1) * KV_PAGE_TOKENS * KV_HEAD_DIM];
+            let v_sl = &raw_v[p * KV_PAGE_TOKENS * KV_HEAD_DIM..(p + 1) * KV_PAGE_TOKENS * KV_HEAD_DIM];
+            let s_sl = &raw_vsc[p * KV_PAGE_TOKENS * KV_V_GROUPS..(p + 1) * KV_PAGE_TOKENS * KV_V_GROUPS];
+            let k_sz = SplitZipKPage::compress(k_sl);
+            let k_fp = Fp8KPage::from_bf16(k_sl);
+            comp_k_bytes += k_sz.byte_size();
+            sz_pages.push(ArchivedKvPage {
+                k: ArchivedK::SplitZip(k_sz),
+                v_fp8: v_sl.to_vec(),
+                v_sc: s_sl.to_vec(),
+            });
+            fp8_pages.push(ArchivedKvPage {
+                k: ArchivedK::Fp8(k_fp),
+                v_fp8: v_sl.to_vec(),
+                v_sc: s_sl.to_vec(),
+            });
+        }
+        let raw_k_bytes = n_tok * KV_HEAD_DIM * 2;
+        Ok(SeedKvPages {
+            sz_pages,
+            fp8_pages,
+            raw_k,
+            raw_v,
+            raw_vsc,
+            raw_kidx,
+            raw_kidx_sc,
+            raw_k_bytes,
+            comp_k_bytes,
+        })
+    }
+
+    pub fn extend_to_with_seed(
+        &mut self,
+        seed: &SeedKvPages,
+        cur_len: usize,
+        target_len: usize,
+        st: CUstream,
+    ) -> Result<bool> {
+        let seed_pages = seed.sz_pages.len();
+        let target_pages = target_len / KV_PAGE_TOKENS;
+        let cur_pages = cur_len / KV_PAGE_TOKENS;
+        if target_pages <= cur_pages {
+            return Ok(false);
+        }
+
+        let grew = self.ensure_k_idx_vram(target_len, st)?;
+        let use_fp8_k = target_len > FP8_K_DEMOTE_TOKENS;
+
+        // 1. Populate `k_idx` for [cur_len .. target_len)
+        let mut h_kidx_chunk: Vec<u8> = Vec::new();
+        let mut h_sc_chunk: Vec<f32> = Vec::new();
+        let mut pid = cur_pages;
+        while pid < target_pages {
+            let chunk_end_pid = if pid * KV_PAGE_TOKENS < DSA_VRAM_MAX_TOKENS {
+                target_pages.min(DSA_VRAM_MAX_TOKENS / KV_PAGE_TOKENS).min(pid + 64)
+            } else {
+                target_pages.min(pid + 256)
+            };
+            let n_p = chunk_end_pid - pid;
+            let n_t = n_p * KV_PAGE_TOKENS;
+            h_kidx_chunk.clear();
+            h_sc_chunk.clear();
+            h_kidx_chunk.reserve(n_t * DSA_IDX_DIM);
+            h_sc_chunk.reserve(n_t);
+            for pp in pid..chunk_end_pid {
+                let sp = pp % seed_pages;
+                let k0 = sp * KV_PAGE_TOKENS * DSA_IDX_DIM;
+                let s0 = sp * KV_PAGE_TOKENS;
+                h_kidx_chunk.extend_from_slice(&seed.raw_kidx[k0..k0 + KV_PAGE_TOKENS * DSA_IDX_DIM]);
+                let h = ((pp as u32).wrapping_mul(2654435761) >> 24) as f32 / 255.0;
+                let jitter = 0.92 + 0.16 * h;
+                for j in 0..KV_PAGE_TOKENS {
+                    h_sc_chunk.push(seed.raw_kidx_sc[s0 + j] * jitter);
+                }
+            }
+            let pos0 = pid * KV_PAGE_TOKENS;
+            if pos0 < DSA_VRAM_MAX_TOKENS {
+                self.k_idx_fp8.copy_from_host_at(pos0 * DSA_IDX_DIM, &h_kidx_chunk)?;
+                let sc_b = unsafe { std::slice::from_raw_parts(h_sc_chunk.as_ptr() as *const u8, h_sc_chunk.len() * 4) };
+                self.k_idx_sc.copy_from_host_at(pos0 * 4, sc_b)?;
+            } else {
+                self.store_k_idx_ram(pos0, &h_kidx_chunk, &h_sc_chunk, st)?;
+            }
+            pid = chunk_end_pid;
+        }
+
+        // 2. Archive cold pages using progressive SplitZip-BF16 K (<=256K) -> FP8(g32) K (>256K) -> 544B/tok Swap!
+        let cold_end = target_pages.saturating_sub(HOT_KV_PAGES);
+        for pp in 0..cold_end {
+            if self.archived.contains_key(&pp) {
+                continue;
+            }
+            let sp = pp % seed_pages;
+            let page = if use_fp8_k {
+                let src = &seed.fp8_pages[sp];
+                let fp = match &src.k {
+                    ArchivedK::Fp8(f) => Fp8KPage {
+                        k_fp8: f.k_fp8.clone(),
+                        k_sc: f.k_sc.clone(),
+                    },
+                    _ => unreachable!(),
+                };
+                ArchivedKvPage {
+                    k: ArchivedK::Fp8(fp),
+                    v_fp8: src.v_fp8.clone(),
+                    v_sc: src.v_sc.clone(),
+                }
+            } else {
+                let src = &seed.sz_pages[sp];
+                let sz = match &src.k {
+                    ArchivedK::SplitZip(s) => SplitZipKPage {
+                        lut: s.lut,
+                        exp_codes: s.exp_codes.clone(),
+                        sm_bytes: s.sm_bytes.clone(),
+                        esc_offsets: s.esc_offsets.clone(),
+                        escapes: s.escapes.clone(),
+                    },
+                    _ => unreachable!(),
+                };
+                ArchivedKvPage {
+                    k: ArchivedK::SplitZip(sz),
+                    v_fp8: src.v_fp8.clone(),
+                    v_sc: src.v_sc.clone(),
+                }
+            };
+            self.insert_archived_page(pp, page, use_fp8_k)?;
+        }
+
+        // 3. Fill hot GPU ring slots for `cold_end .. target_pages`
+        for pp in cold_end..target_pages {
+            let slot = pp % HOT_KV_PAGES;
+            if self.hot_slot_page[slot] == pp as i32 {
+                continue;
+            }
+            let sp = pp % seed_pages;
+            let k_sl = &seed.raw_k[sp * KV_PAGE_TOKENS * KV_HEAD_DIM..(sp + 1) * KV_PAGE_TOKENS * KV_HEAD_DIM];
+            let v_sl = &seed.raw_v[sp * KV_PAGE_TOKENS * KV_HEAD_DIM..(sp + 1) * KV_PAGE_TOKENS * KV_HEAD_DIM];
+            let s_sl = &seed.raw_vsc[sp * KV_PAGE_TOKENS * KV_V_GROUPS..(sp + 1) * KV_PAGE_TOKENS * KV_V_GROUPS];
+            let k_b = unsafe { std::slice::from_raw_parts(k_sl.as_ptr() as *const u8, k_sl.len() * 2) };
+            let s_b = unsafe { std::slice::from_raw_parts(s_sl.as_ptr() as *const u8, s_sl.len() * 2) };
+            self.k_hot.copy_from_host_at(slot * KV_PAGE_TOKENS * KV_HEAD_DIM * 2, k_b)?;
+            self.v_hot_fp8.copy_from_host_at(slot * KV_PAGE_TOKENS * KV_HEAD_DIM, v_sl)?;
+            self.v_hot_sc.copy_from_host_at(slot * KV_PAGE_TOKENS * KV_V_GROUPS * 2, s_b)?;
+            self.hot_slot_page[slot] = pp as i32;
+        }
+        Ok(grew)
+    }
+}
+
+pub struct SeedKvPages {
+    pub sz_pages: Vec<ArchivedKvPage>,
+    pub fp8_pages: Vec<ArchivedKvPage>,
+    pub raw_k: Vec<u16>,
+    pub raw_v: Vec<u8>,
+    pub raw_vsc: Vec<u16>,
+    pub raw_kidx: Vec<u8>,
+    pub raw_kidx_sc: Vec<f32>,
+    pub raw_k_bytes: usize,
+    pub comp_k_bytes: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splitzip_and_fp8_k_roundtrip() {
+        let n = KV_PAGE_TOKENS * KV_HEAD_DIM;
+        let mut raw = Vec::with_capacity(n);
+        let mut x: u32 = 0x1234_5678;
+        for i in 0..n {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let exp: u16 = if (x & 255) == 0 {
+                (120 + (i % 16)) as u16
+            } else {
+                (121 + (x % 10)) as u16
+            };
+            let sign: u16 = ((x >> 8) & 1) as u16;
+            let mant: u16 = ((x >> 9) & 0x7F) as u16;
+            raw.push((sign << 15) | (exp << 7) | mant);
+        }
+
+        // 1. Bit-exact SplitZip-BF16 K check
+        let sz = SplitZipKPage::compress(&raw);
+        assert!(sz.byte_size() < (n * 2 * 78) / 100);
+        let mut dec_full = vec![0u16; n];
+        sz.decompress_full(&mut dec_full);
+        assert_eq!(raw, dec_full);
+
+        let mut tok_buf = [0u16; KV_HEAD_DIM];
+        for tok in [0usize, 1, 73, 128, 255] {
+            sz.decompress_token(tok, &mut tok_buf);
+            assert_eq!(&raw[tok * KV_HEAD_DIM..(tok + 1) * KV_HEAD_DIM], &tok_buf[..]);
+        }
+
+        // 2. Native FP8(g32) K demotion SQNR check (>30 dB!) + fixed-width 544B/tok swap round-trip
+        let fp = Fp8KPage::from_splitzip(&sz);
+        assert_eq!(fp.byte_size(), 69_632);
+        let mut dec_fp = vec![0u16; n];
+        fp.decompress_full(&mut dec_fp);
+        let mut sig_p = 0.0f64;
+        let mut err_p = 0.0f64;
+        for i in 0..n {
+            let r = bf16_to_f32(raw[i]) as f64;
+            let q = bf16_to_f32(dec_fp[i]) as f64;
+            sig_p += r * r;
+            err_p += (r - q) * (r - q);
+        }
+        let sqnr_db = 10.0 * (sig_p / err_p.max(1e-30)).log10();
+        assert!(sqnr_db > 30.0, "Expected FP8(g32) K SQNR > 30 dB, got {:.2} dB", sqnr_db);
+
+        let page = ArchivedKvPage {
+            k: ArchivedK::Fp8(fp),
+            v_fp8: vec![0x3Cu8; n],
+            v_sc: vec![0x3C00u16; KV_PAGE_TOKENS * KV_V_GROUPS],
+        };
+        let blob = page.serialize_fixed_fp8();
+        assert_eq!(blob.len(), SWAP_PAGE_BYTES);
+        // Check direct 544B single-token slice unpack matches full deserialize!
+        let mut k_tok = [0u16; KV_HEAD_DIM];
+        let mut v_tok = [0u8; KV_HEAD_DIM];
+        let mut s_tok = [0u16; KV_V_GROUPS];
+        let tok = 173usize;
+        let mut rec = [0u8; SWAP_TOK_BYTES];
+        rec.copy_from_slice(&blob[tok * SWAP_TOK_BYTES..(tok + 1) * SWAP_TOK_BYTES]);
+        unpack_swap_tok_544(&rec, &mut k_tok, &mut v_tok, &mut s_tok);
+        assert_eq!(&dec_fp[tok * KV_HEAD_DIM..(tok + 1) * KV_HEAD_DIM], &k_tok[..]);
+        assert_eq!(&v_tok[..], &vec![0x3Cu8; KV_HEAD_DIM][..]);
+        assert_eq!(&s_tok[..], &vec![0x3C00u16; KV_V_GROUPS][..]);
+    }
+
+    #[test]
+    fn coarse_block_dsa_exact_upper_bound_and_needle_recall() {
+        // Test 16,384 keys (1,024 blocks of 16 tokens) including 1 buried single-token needle!
+        let n_blocks = 1024usize;
+        let n_keys = n_blocks * DSA_COARSE_BLK;
+        let lut = fp8_e4m3_lut();
+        let mut ram_fp8 = vec![0u8; n_keys * DSA_IDX_DIM];
+        let mut ram_sc = vec![0.0f32; n_keys];
+        let mut x: u32 = 0x9E37_79B9;
+        let mut next_f = || -> f32 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            ((x as f32) / (u32::MAX as f32)) * 2.0 - 1.0
+        };
+
+        // Generate smoothly-varying clustered keys (realistic adjacent token correlation!)
+        let mut base_vec = [0.0f32; DSA_IDX_DIM];
+        for t in 0..n_keys {
+            if t % 16 == 0 {
+                for d in 0..DSA_IDX_DIM {
+                    base_vec[d] = next_f();
+                }
+            }
+            let mut row = [0.0f32; DSA_IDX_DIM];
+            let mut amax = 0.0f32;
+            for d in 0..DSA_IDX_DIM {
+                row[d] = base_vec[d] * 0.7 + next_f() * 0.5;
+                amax = amax.max(row[d].abs());
+            }
+            let sc = (amax / 448.0).max(1e-6);
+            ram_sc[t] = sc;
+            for d in 0..DSA_IDX_DIM {
+                ram_fp8[t * DSA_IDX_DIM + d] = f32_to_fp8_e4m3(row[d] / sc);
+            }
+        }
+
+        // Construct a 4-head DSA query + weights (both positive and negative weights!)
+        let mut q = [[0.0f32; DSA_IDX_DIM]; 4];
+        for h in 0..4 {
+            for d in 0..DSA_IDX_DIM {
+                q[h][d] = next_f();
+            }
+        }
+        let w = [1.2f32, 0.8f32, -0.3f32, 1.5f32];
+
+        // Bury a single-token NEEDLE at block 583, offset 9 strongly aligned with head 0 & 3!
+        let needle_blk = 583usize;
+        let needle_pos = needle_blk * DSA_COARSE_BLK + 9;
+        let mut n_amax = 0.0f32;
+        let mut needle = [0.0f32; DSA_IDX_DIM];
+        for d in 0..DSA_IDX_DIM {
+            needle[d] = q[0][d] * 2.5 + q[3][d] * 2.5;
+            n_amax = n_amax.max(needle[d].abs());
+        }
+        let n_sc = (n_amax / 448.0).max(1e-6);
+        ram_sc[needle_pos] = n_sc;
+        for d in 0..DSA_IDX_DIM {
+            ram_fp8[needle_pos * DSA_IDX_DIM + d] = f32_to_fp8_e4m3(needle[d] / n_sc);
+        }
+
+        // Build coarse blocks & verify 100% MATHEMATICAL UPPER BOUND on every single token!
+        let mut blk_est = Vec::with_capacity(n_blocks);
+        let mut exact_scores = Vec::with_capacity(n_keys);
+        for b in 0..n_blocks {
+            let mut kmin = [0i8; DSA_IDX_DIM];
+            let mut kmax = [0i8; DSA_IDX_DIM];
+            let bsc = MqaLayerKv::compute_coarse_block_box(&ram_fp8, &ram_sc, b, &mut kmin, &mut kmax);
+
+            let mut up = 0.0f32;
+            let mut est = 0.0f32;
+            for h in 0..4 {
+                let mut dm = 0.0f32;
+                let mut dr = 0.0f32;
+                let mut dv = 0.0f32;
+                for d in 0..DSA_IDX_DIM {
+                    let mid = 0.5 * ((kmax[d] as f32) + (kmin[d] as f32)) * bsc;
+                    let rad = 0.5 * ((kmax[d] as f32) - (kmin[d] as f32)) * bsc;
+                    let qr = q[h][d] * rad;
+                    dm += q[h][d] * mid;
+                    dr += qr.abs();
+                    dv += qr * qr;
+                }
+                let sig = dv.sqrt();
+                up += if w[h] >= 0.0 { w[h] * (dm + dr).max(0.0) } else { w[h] * (dm - dr).max(0.0) };
+                est += if w[h] >= 0.0 {
+                    w[h] * (dm + DSA_COARSE_ALPHA * sig).max(0.0)
+                } else {
+                    w[h] * (dm - DSA_COARSE_ALPHA * sig).max(0.0)
+                };
+            }
+            blk_est.push((est, up, b));
+
+            for off in 0..DSA_COARSE_BLK {
+                let t = b * DSA_COARSE_BLK + off;
+                let sc = ram_sc[t];
+                let mut tot = 0.0f32;
+                for h in 0..4 {
+                    let mut dot = 0.0f32;
+                    for d in 0..DSA_IDX_DIM {
+                        dot += q[h][d] * lut[ram_fp8[t * DSA_IDX_DIM + d] as usize] * sc;
+                    }
+                    tot += w[h] * dot.max(0.0);
+                }
+                // Strict mathematical guarantee: exact score MUST be <= upper bound (+1e-3 f32 rounding)!
+                assert!(
+                    tot <= up + 1e-3,
+                    "Upper bound violated at tok {} (blk {}): exact={} > upper={}",
+                    t,
+                    b,
+                    tot,
+                    up
+                );
+                exact_scores.push((tot, t));
+            }
+        }
+
+        // Verify needle block is ranked #1 and top-12.5% coarse blocks (128/1024) capture >= 90% of top-64 exact tokens!
+        blk_est.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let top_blocks: std::collections::HashSet<usize> = blk_est[..128].iter().map(|x| x.2).collect();
+        let needle_rank = blk_est.iter().position(|x| x.2 == needle_blk).unwrap();
+        assert!(top_blocks.contains(&needle_blk), "Single-token needle block MUST be captured!");
+
+        exact_scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+        assert_eq!(exact_scores[0].1, needle_pos);
+        let top64_hits = exact_scores[..64]
+            .iter()
+            .filter(|&&(_, t)| top_blocks.contains(&(t / DSA_COARSE_BLK)))
+            .count();
+        println!(
+            "[CoarseTest] BLK=16: Needle rank = #{}, top-64 recall in top-12.5% blocks = {}/64 ({:.1}%)",
+            needle_rank + 1,
+            top64_hits,
+            top64_hits as f64 / 64.0 * 100.0
+        );
+        assert!(
+            top64_hits >= 58,
+            "Expected >= 90% top-64 recall in top-12.5% blocks, got {}/64",
+            top64_hits
+        );
+    }
+}

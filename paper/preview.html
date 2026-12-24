@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>Fermi-Dirac Occupancy Calibration for Cross-Layer Mixture-of-Experts Prefetching</title>
+<style>
+  @page {
+    size: A4;
+    margin: 14.5mm 16mm 15.5mm 16mm;
+    @bottom-center {
+      content: counter(page);
+      font-family: "Computer Modern Serif", "Cambria", "Georgia", serif;
+      font-size: 9pt;
+      color: #444;
+    }
+  }
+  body {
+    font-family: "Computer Modern Serif", "Cambria", "Georgia", "Times New Roman", serif;
+    font-size: 9.45pt;
+    line-height: 1.35;
+    color: #111;
+    max-width: 730px;
+    margin: 0 auto;
+    padding: 0;
+  }
+  h1.title {
+    font-size: 14.8pt;
+    text-align: center;
+    line-height: 1.22;
+    margin: 0 0 6px 0;
+    font-weight: 700;
+  }
+  .author {
+    text-align: center;
+    font-size: 9.5pt;
+    margin-bottom: 10px;
+    color: #222;
+  }
+  .author .sub { font-size: 8.5pt; color: #555; font-family: "Consolas", monospace; }
+  .abstract {
+    margin: 0 22px 10px 22px;
+    font-size: 8.75pt;
+    line-height: 1.33;
+    text-align: justify;
+  }
+  .abstract-title {
+    text-align: center;
+    font-weight: 700;
+    font-size: 9.4pt;
+    margin-bottom: 3px;
+  }
+  h2 {
+    font-size: 11.2pt;
+    margin: 10px 0 4px 0;
+    font-weight: 700;
+    border-bottom: 0.5pt solid #ccc;
+    padding-bottom: 1.5px;
+    page-break-after: avoid;
+  }
+  h3 {
+    font-size: 9.8pt;
+    margin: 8px 0 3px 0;
+    font-weight: 700;
+    page-break-after: avoid;
+  }
+  p { margin: 0 0 5.5px 0; text-align: justify; }
+  ul, ol { margin: 3px 0 6px 18px; padding: 0; }
+  li { margin-bottom: 2.5px; text-align: justify; }
+  .eq {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 5.5px 0;
+    padding: 2.5px 10px;
+    font-size: 9.5pt;
+    page-break-inside: avoid;
+  }
+  .eq-body { flex: 1; text-align: center; }
+  .eq-num { width: 32px; text-align: right; color: #444; font-size: 9pt; }
+  .prop {
+    border-left: 2.5pt solid #222;
+    padding: 4.5px 9px;
+    margin: 6px 0;
+    background: #fafafa;
+    font-size: 9.05pt;
+    page-break-inside: avoid;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 6px 0 8px 0;
+    font-size: 8.25pt;
+    page-break-inside: avoid;
+  }
+  caption {
+    caption-side: top;
+    text-align: left;
+    font-size: 8.4pt;
+    margin-bottom: 3px;
+    color: #222;
+  }
+  th, td { padding: 2.6px 4.5px; text-align: right; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  thead tr { border-top: 1.2pt solid #111; border-bottom: 0.7pt solid #111; }
+  tbody tr.mid { border-top: 0.5pt solid #aaa; }
+  tbody tr:last-child { border-bottom: 1.2pt solid #111; }
+  .fig-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin: 7px 0 3px 0;
+    page-break-inside: avoid;
+  }
+  .fig-full { margin: 7px 0 3px 0; page-break-inside: avoid; }
+  .fig-cap {
+    font-size: 8.3pt;
+    color: #222;
+    margin-bottom: 7px;
+    text-align: justify;
+    line-height: 1.28;
+  }
+  code { font-family: "Consolas", monospace; font-size: 8.4pt; }
+  .refs { font-size: 8.35pt; line-height: 1.3; }
+  .refs li { margin-bottom: 2px; }
+  i.m { font-style: italic; }
+  sub, sup { line-height: 0; font-size: 74%; }
+</style>
+</head>
+<body>
+
+<h1 class="title">Fermi-Dirac Occupancy Calibration for Cross-Layer<br/>Mixture-of-Experts Prefetching</h1>
+<div class="author">
+  Joey Benelli<br/>
+  Independent Researcher · December 2026<br/>
+  <span class="sub">https://github.com/joybnuuy/nemochonk-sweetspot</span>
+</div>
+
+<div class="abstract">
+  <div class="abstract-title">Abstract</div>
+  Offloaded Mixture-of-Experts (MoE) inference—streaming cold routed experts from host RAM or NVMe storage into a constrained GPU cache—faces a <em>global cross-layer I/O budgeting problem</em> rather than independent per-layer ranking. When an inference runtime schedules speculative prefetches under a finite shared bandwidth budget <i class="m">B</i> (or cost threshold τ) across <i class="m">L</i> heterogeneous MoE layers, uncalibrated per-layer rankings waste I/O prefetching high-entropy lexical layers instead of high-certainty semantic layers. We show that calibrating Top-<i class="m">K</i> expert inclusion probabilities from arbitrary predictor scores <i class="m">s</i><sub>ℓ,i</sub> is governed by <b>Fermi-Dirac statistics</b> rather than Maxwell-Boltzmann (softmax) statistics. Because Top-<i class="m">K</i> selection imposes a <em>Pauli exclusion constraint</em> (<i class="m">n</i><sub>i</sub> ∈ &#123;0, 1&#125;, ∑<sub>i</sub> <i class="m">n</i><sub>i</sub> = <i class="m">K</i>), the maximum-entropy distribution over active <i class="m">K</i>-subsets is the Canonical Fermi-Dirac Ensemble with partition function <i class="m">Z<sub>K</sub></i>(β) = ∑<sub>|S|=K</sub> exp(β ∑<sub>i∈S</sub> <i class="m">s<sub>i</sub></i>). Its <i class="m">O</i>(<i class="m">N</i>) saddle-point relaxation—the Grand-Canonical Fermi-Dirac distribution <i class="m">p</i><sub>ℓ,i</sub> = σ(β<sub>ℓ</sub>(<i class="m">s</i><sub>ℓ,i</sub> − μ<sub>ℓ</sub>)) solving ∑<sub>i</sub> <i class="m">p</i><sub>ℓ,i</sub> = <i class="m">K</i>—preserves exact expected occupancy <i class="m">K</i>, saturates smoothly at 1, and introduces per-layer predictability temperatures <i class="m">T</i><sub>ℓ</sub> = 1/β<sub>ℓ</sub> placing all <i class="m">L</i> layers on a common probability scale. Evaluated on <b>20,832 held-out decode routing events</b> from Mistral 5 Nano (<code>NemoChonk-Nano-95B-A7B-Preview</code>, <i class="m">L</i>=28, <i class="m">N</i>=512, <i class="m">K</i>=10) across 4K and 8K sessions plus full-512 1-layer lookahead traces, Grand-Canonical Fermi-Dirac matches exact <i class="m">O</i>(<i class="m">NK</i>) Canonical <i class="m">Z<sub>K</sub></i> DP marginals to mean |Δ<i class="m">p</i>| = 2.0–2.5 × 10<sup>−4</sup> across 7,168 exact evaluations, reduces Bernoulli lost entropy (BCE) by 1.76–3.21 nats on temporal/EMA predictors and 7.0 nats on sharper 1-layer lookahead (cutting ECE by 20–54%), improves cross-layer prefetch recall by +1.3–4.1% (up to +36.6% relative at tight <i class="m">B</i>=70 budgets) and +5.6–8.7% on lookahead, and enables queue-capped NVMe prefetching (<i class="m">p</i> ≥ 0.5) that reduces exact-routing NVMe stall by 30–42% with zero head-of-line blocking.
+</div>
+
+<h2>1. Introduction</h2>
+<p>Sparse Mixture-of-Experts (MoE) architectures decouple total parameter capacity from active compute per token, allowing 95B-class models such as Mistral 5 Nano (<code>NemoChonk-Nano-95B-A7B-Preview</code>, 95.2B total / 6.7B active parameters, <i class="m">L</i>=28 MoE layers, <i class="m">N</i>=512 experts, <i class="m">K</i>=10 active) to execute on a single 16 GB consumer GPU by caching hot experts in VRAM and streaming cold misses from host RAM or NVMe storage. Under consumer PCIe/NVMe bandwidth limits (4–6 GB/s), demand-miss I/O stall dominates decode latency.</p>
+<p>Overlapping asynchronous expert prefetching with preceding sublayers hides this stall, yet a structural gap exists between how predictors are evaluated and how offloaded runtimes schedule I/O: (1) <b>Ranking vs. global budgeting</b>—existing prefetchers produce uncalibrated per-layer rankings and pick a fixed top-<i class="m">k</i> per layer, whereas real runtimes share one PCIe/NVMe queue across all <i class="m">L</i> layers where speculative misses trigger head-of-line blocking (on real mixed traces, naive FIFO prefetching worsens NVMe stall from 35.2 to 43.2 ms/tok); and (2) <b>Cross-layer entropy skew</b>—early lexical layers (L5–L14) spread routing across 448–466 of 512 experts (<i class="m">H</i><sub>ℓ</sub> = 7.93–8.20 bits), whereas deep semantic layers (L39, L52) concentrate on 174–176 experts (<i class="m">H</i><sub>ℓ</sub> = 5.69–6.14 bits).</p>
+<p>Optimal cross-layer scheduling requires <em>calibrated marginal inclusion probabilities</em> <i class="m">p</i><sub>ℓ,i</sub> = Pr(<i class="m">i</i> ∈ <i class="m">S</i><sub>ℓ</sub>) ∈ (0, 1) directly comparable across all <i class="m">L</i> layers. By linearity of expectation, selecting the top-<i class="m">B</i> non-resident experts globally by <i class="m">p</i><sub>ℓ,i</sub> maximizes expected cache hits, and admitting only <i class="m">p</i><sub>ℓ,i</sub> ≥ τ guarantees expected precision ≥ τ. Rescaling a Boltzmann (softmax) distribution via min(1, <i class="m">K</i>·softmax(β<i class="m">s</i>)<sub>i</sub>) violates the single-occupancy (<em>Pauli exclusion</em>) constraint <i class="m">n<sub>i</sub></i> ∈ &#123;0, 1&#125; of Top-<i class="m">K</i> selection. We derive the Fermi-Dirac occupancy calibration law for Top-<i class="m">K</i> routing and verify both its tight equivalence to the exact canonical ensemble and its practical I/O gains on real 95B MoE traces.</p>
+
+<h2>2. Related Work</h2>
+<p><b>MoE Expert Prefetching (Systems).</b> Early offloading engines introduced cross-layer hidden-state lookahead (AdapMoE [5]), cross-layer gate correlation (Fate [7]), and sliding-window predictors (ProMoE [6]). Recent work advances predictor accuracy via lightweight pre-attention linear routers (Zhu et al., arXiv:2511.10676 [1]), spatio-temporal cross-layer/consecutive-token prefetching (ST-MoE; Zhao et al., arXiv:2606.15453 [3]), and router-preserving layer-specific adapters (SpecPrefetch; Kong et al., arXiv:2607.24787 [4]). All focus on improving uncalibrated score vectors <i class="m">s</i><sub>ℓ</sub>; our calibration layer is orthogonal and sits directly on top of any predictor to enable global cross-layer I/O budgeting.</p>
+<p><b>Shifted-Sigmoid Differentiable Top-<i class="m">K</i> (Theory).</b> In large-scale recommendation, Zhu et al. (arXiv:2510.11472 [2]) derive a linear-time differentiable Top-<i class="m">K</i> operator via ∑<sub>i</sub> <i class="m">f</i>(<i class="m">x<sub>i</sub></i> − θ(<i class="m">x</i>)) = <i class="m">k</i> (with midpoint threshold) for end-to-end training. We identify this operator as the Grand-Canonical Fermi-Dirac relaxation of the Canonical <i class="m">K</i>-Subset Ensemble <i class="m">Z<sub>K</sub></i>(β), quantify its exact marginal approximation error (2.0–2.5 × 10<sup>−4</sup> at <i class="m">N</i>=512, <i class="m">K</i>=10), introduce per-layer inverse temperatures β<sub>ℓ</sub> for heterogeneous MoE depth, and apply it to runtime I/O scheduling.</p>
+
+<h2>3. Statistical Mechanics of Top-<i class="m">K</i> Expert Occupancy</h2>
+<p>Let <i class="m">S</i><sub>ℓ</sub> ⊂ &#123;1, …, <i class="m">N</i>&#125; denote the active expert set of fixed size |<i class="m">S</i><sub>ℓ</sub>| = <i class="m">K</i> in layer ℓ, with occupation numbers <i class="m">n<sub>i</sub></i> = <b>1</b>[<i class="m">i</i> ∈ <i class="m">S</i><sub>ℓ</sub>] ∈ &#123;0, 1&#125; and predictor scores <i class="m">s</i> = (<i class="m">s</i><sub>1</sub>, …, <i class="m">s<sub>N</sub></i>) ∈ ℝ<sup><i class="m">N</i></sup>.</p>
+
+<h3>3.1 Pauli-Exclusion Failure of Scaled Boltzmann</h3>
+<p>A single-particle Boltzmann distribution <i class="m">q<sub>i</sub></i>(β) = exp(β<i class="m">s<sub>i</sub></i>) / ∑<sub>j</sub> exp(β<i class="m">s<sub>j</sub></i>) models <i class="m">K</i>=1 or bosonic (unbounded occupancy) particles. Rescaling by <i class="m">K</i> gives <i class="m">p̂<sub>i</sub></i><sup>Boltz</sup>(β) = min(1, <i class="m">K</i>·<i class="m">q<sub>i</sub></i>(β)). Whenever sharp scores push <i class="m">K</i>·<i class="m">q<sub>i</sub></i>(β) &gt; 1, clamping breaks particle conservation (∑<sub>i</sub> <i class="m">p̂<sub>i</sub></i><sup>Boltz</sup> &lt; <i class="m">K</i>). Under proper scoring rules (BCE/Brier), avoiding harsh clipping penalties on top ranks forces β to stay artificially small, inducing a <em>two-sided distortion</em>: mid-probability experts become severely under-confident while top ranks still over-saturate.</p>
+
+<h3>3.2 Canonical <i class="m">Z<sub>K</sub></i>(β) vs. Grand-Canonical Fermi-Dirac</h3>
+<p>Maximizing Shannon entropy <i class="m">H</i>(<i class="m">P</i>) = −∑<sub>|S|=K</sub> <i class="m">P</i>(<i class="m">S</i>) log <i class="m">P</i>(<i class="m">S</i>) subject to ∑<sub>i</sub> <i class="m">n<sub>i</sub></i> = <i class="m">K</i>, Pauli exclusion <i class="m">n<sub>i</sub></i> ∈ &#123;0, 1&#125;, and expected score 𝔼[∑<sub>i</sub> <i class="m">n<sub>i</sub> s<sub>i</sub></i>] uniquely yields the <b>Canonical Fermi-Dirac Ensemble</b>:</p>
+<div class="eq">
+  <div class="eq-body"><i class="m">P</i><sub>can</sub>(<i class="m">S</i> | <i class="m">s</i>, β) = <i class="m">Z<sub>K</sub></i>(β)<sup>−1</sup> exp(β ∑<sub>i∈S</sub> <i class="m">s<sub>i</sub></i>), &nbsp;&nbsp;&nbsp; <i class="m">Z<sub>K</sub></i>(β) = ∑<sub>|S|=K</sub> exp(β ∑<sub>i∈S</sub> <i class="m">s<sub>i</sub></i>).</div>
+  <div class="eq-num">(1)</div>
+</div>
+<p>Because <i class="m">Z<sub>K</sub></i>(β) is the <i class="m">K</i>-th elementary symmetric polynomial in <i class="m">w<sub>i</sub></i> = exp(β<i class="m">s<sub>i</sub></i>), all <i class="m">N</i> exact marginals <i class="m">p<sub>i</sub></i><sup>can</sup> = Pr(<i class="m">i</i> ∈ <i class="m">S</i>) can be computed in <i class="m">O</i>(<i class="m">NK</i>) via log-domain forward-backward dynamic programming (<code>fwd[i+1, k] = logaddexp(fwd[i, k], fwd[i, k−1] + βs<sub>i</sub>)</code>):</p>
+<div class="eq">
+  <div class="eq-body">log <i class="m">p<sub>i</sub></i><sup>can</sup> = β<i class="m">s<sub>i</sub></i> + log ∑<sub>k=0..K−1</sub> exp(fwd[<i class="m">i</i>, <i class="m">k</i>] + bwd[<i class="m">i</i>+1, <i class="m">K</i>−1−<i class="m">k</i>]) − log <i class="m">Z<sub>K</sub></i>(β).</div>
+  <div class="eq-num">(2)</div>
+</div>
+<p>Relaxing the hard sum to expected occupancy 𝔼[∑<sub>i</sub> <i class="m">n<sub>i</sub></i>] = <i class="m">K</i> via a chemical potential μ ∈ ℝ factorizes the ensemble into <i class="m">N</i> independent Bernoulli marginals—the <b>Grand-Canonical Fermi-Dirac distribution</b>:</p>
+<div class="eq">
+  <div class="eq-body"><i class="m">p<sub>i</sub></i><sup>GC</sup>(β, μ) = [1 + exp(−β(<i class="m">s<sub>i</sub></i> − μ))]<sup>−1</sup> = σ(β(<i class="m">s<sub>i</sub></i> − μ)), &nbsp;&nbsp;&nbsp; ∑<sub>i=1..N</sub> σ(β(<i class="m">s<sub>i</sub></i> − μ)) = <i class="m">K</i>.</div>
+  <div class="eq-num">(3)</div>
+</div>
+
+<div class="prop">
+  <b>Proposition 1 (Uniqueness &amp; Limiting Regimes).</b> For any β &gt; 0 and 0 &lt; <i class="m">K</i> &lt; <i class="m">N</i>, <i class="m">g</i>(μ) = ∑<sub>i</sub> σ(β(<i class="m">s<sub>i</sub></i> − μ)) is strictly decreasing with <i class="m">g</i>′(μ) = −β ∑<sub>i</sub> <i class="m">p<sub>i</sub></i>(1 − <i class="m">p<sub>i</sub></i>) &lt; 0, yielding a unique root μ<sup>*</sup> solvable in <i class="m">O</i>(<i class="m">N</i>) (&lt;5 μs for <i class="m">N</i>=512 via 4–6 Newton steps from μ<sub>0</sub> = ½(<i class="m">s</i><sub>(K)</sub> + <i class="m">s</i><sub>(K+1)</sub>)). Moreover: (i) in the <em>dilute / weak-predictor limit</em> (β → 0, <i class="m">p<sub>i</sub></i> ≪ 1), <i class="m">p<sub>i</sub></i><sup>GC</sup> recovers scaled Boltzmann <i class="m">K</i>·softmax(β<i class="m">s</i>)<sub>i</sub>; (ii) in the <em>degenerate / sharp-predictor limit</em> (β → ∞), <i class="m">p<sub>i</sub></i><sup>GC</sup> → <b>1</b>[<i class="m">s<sub>i</sub></i> &gt; μ<sup>*</sup>] smoothly while preserving <i class="m">p<sub>i</sub></i><sup>GC</sup> ∈ (0, 1) and exact conservation ∑<sub>i</sub> <i class="m">p<sub>i</sub></i><sup>GC</sup> = <i class="m">K</i>.
+</div>
+
+<p>Fitting a per-layer inverse temperature β<sub>ℓ</sub> = 1/<i class="m">T</i><sub>ℓ</sub> via Bernoulli cross-entropy on a calibration slice aligns all <i class="m">L</i> layers on a single probability scale. Under global budget <i class="m">B</i>, picking the top-<i class="m">B</i> non-resident experts globally by <i class="m">p</i><sub>ℓ,i</sub> maximizes expected hits; under cost ratio τ = <i class="m">c</i><sub>read</sub>/<i class="m">c</i><sub>stall</sub>, admitting only <i class="m">p</i><sub>ℓ,i</sub> ≥ τ automatically suppresses wasteful low-confidence speculation.</p>
+
+<h2>4. Experiments</h2>
+<p><b>Setup.</b> We evaluate on real execution traces from Mistral 5 Nano (<code>NemoChonk-Nano-95B-A7B-Preview</code>, <i class="m">L</i>=28 MoE layers L5–L66, <i class="m">N</i>=512, <i class="m">K</i>=10): (1) <b>4K &amp; 8K OpenCode GPU traces</b> capturing exact top-16 router IDs, scores, and chosen top-10 across 4K (4,045 prompt + 530 decode tokens; <b>9,240</b> strictly held-out events after 16-tok warm-in and 50/50 chronological split) and 8K (7,116 prompt + 844 decode tokens; <b>11,592</b> held-out events), evaluated with zero-parameter causal <code>EMA_SpatioTemporal</code> (λ=0.25 + prefill log-prior) and <code>PrevTok_Temporal</code> (<i class="m">t</i>−1 → <i class="m">t</i>) predictors; and (2) a <b>full-512 1-layer lookahead trace</b> (AdapMoE-style, 57.8% top-10 recall) plus 360-token mixed markdown+bash NVMe stall simulation (1,890 hot VRAM + 2,270 warm RAM, WD SN740 @ 4.1 GB/s).</p>
+
+<table>
+  <caption><b>Table 1:</b> Held-out calibration and cross-layer global budget recall on real 4K (9,240 events) and 8K (11,592 events) OpenCode traces (50/50 chronological split).</caption>
+  <thead>
+    <tr><th>Trace / Predictor</th><th>Calibration Model</th><th>BCE ↓</th><th>Brier ↓</th><th>ECE ↓</th><th>B@70 ↑</th><th>B@140 ↑</th><th>B@280 ↑</th><th>B@350 ↑</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>4K <code>EMA</code></td><td>Uniform <i class="m">B/L</i></td><td>—</td><td>—</td><td>—</td><td>11.28%</td><td>22.76%</td><td>35.40%</td><td>39.04%</td></tr>
+    <tr><td></td><td>Boltzmann (<i class="m">T</i>=1.0)</td><td>43.732</td><td>9.403</td><td>0.00198</td><td>15.43%</td><td>25.14%</td><td>37.22%</td><td>41.27%</td></tr>
+    <tr><td></td><td>Boltzmann (Global <i class="m">T</i><sup>*</sup>)</td><td>39.972</td><td>8.582</td><td>0.00421</td><td>15.37%</td><td>25.00%</td><td>36.98%</td><td>40.97%</td></tr>
+    <tr><td></td><td>Boltzmann (Per-Layer <i class="m">T</i><sub>ℓ</sub>)</td><td>39.975</td><td>8.574</td><td>0.00418</td><td>15.28%</td><td>24.79%</td><td>36.58%</td><td>40.53%</td></tr>
+    <tr><td></td><td>Fermi-Dirac (Global <i class="m">T</i><sup>*</sup>)</td><td>36.858</td><td>8.249</td><td>0.00261</td><td>15.41%</td><td>25.01%</td><td>36.85%</td><td>40.83%</td></tr>
+    <tr><td></td><td><b>Fermi-Dirac (Per-Layer <i class="m">T</i><sub>ℓ</sub>)</b></td><td><b>36.770</b></td><td><b>8.231</b></td><td><b>0.00229</b></td><td><b>15.41%</b></td><td><b>25.09%</b></td><td><b>37.21%</b></td><td><b>41.20%</b></td></tr>
+    <tr class="mid"><td>4K <code>PrevTok</code></td><td>Uniform <i class="m">B/L</i></td><td>—</td><td>—</td><td>—</td><td>9.32%</td><td>20.59%</td><td>33.81%</td><td>37.54%</td></tr>
+    <tr><td></td><td>Boltzmann (Per-Layer <i class="m">T</i><sub>ℓ</sub>)</td><td>41.131</td><td>8.816</td><td>0.00449</td><td>12.51%</td><td>22.23%</td><td>35.35%</td><td>39.37%</td></tr>
+    <tr><td></td><td><b>Fermi-Dirac (Per-Layer <i class="m">T</i><sub>ℓ</sub>)</b></td><td><b>39.368</b></td><td><b>8.538</b></td><td><b>0.00206</b></td><td><b>13.40%</b></td><td><b>22.91%</b></td><td><b>35.48%</b></td><td><b>39.44%</b></td></tr>
+    <tr class="mid"><td>8K <code>EMA</code></td><td>Uniform <i class="m">B/L</i></td><td>—</td><td>—</td><td>—</td><td>9.42%</td><td>19.43%</td><td>30.52%</td><td>33.88%</td></tr>
+    <tr><td></td><td>Boltzmann (Per-Layer <i class="m">T</i><sub>ℓ</sub>)</td><td>41.303</td><td>8.930</td><td>0.00334</td><td>12.39%</td><td>20.39%</td><td>31.03%</td><td>34.94%</td></tr>
+    <tr><td></td><td><b>Fermi-Dirac (Per-Layer <i class="m">T</i><sub>ℓ</sub>)</b></td><td><b>38.498</b></td><td><b>8.712</b></td><td><b>0.00268</b></td><td><b>12.66%</b></td><td><b>20.75%</b></td><td><b>31.39%</b></td><td><b>35.40%</b></td></tr>
+    <tr class="mid"><td>8K <code>PrevTok</code></td><td>Uniform <i class="m">B/L</i></td><td>—</td><td>—</td><td>—</td><td>7.85%</td><td>16.96%</td><td>27.22%</td><td>30.18%</td></tr>
+    <tr><td></td><td>Boltzmann (Per-Layer <i class="m">T</i><sub>ℓ</sub>)</td><td>42.934</td><td>9.169</td><td>0.00259</td><td>9.80%</td><td>17.50%</td><td>27.65%</td><td>31.12%</td></tr>
+    <tr><td></td><td><b>Fermi-Dirac (Per-Layer <i class="m">T</i><sub>ℓ</sub>)</b></td><td><b>42.313</b></td><td><b>9.154</b></td><td><b>0.00241</b></td><td><b>10.33%</b></td><td><b>17.62%</b></td><td><b>27.46%</b></td><td><b>30.86%</b></td></tr>
+  </tbody>
+</table>
+
+<div class="fig-row">
+  <div><svg viewBox="0 0 335 235" width="100%" xmlns="http://www.w3.org/2000/svg" style="font-family:Georgia,serif;background:#fff">
+<text x="183.5" y="14" text-anchor="middle" font-size="10.5" font-weight="bold" fill="#111">(a) Reliability Diagram (4K EMA, 9,240 Events)</text>
+<line x1="44" y1="201.0" x2="323" y2="201.0" stroke="#ddd" stroke-dasharray="2,2"/>
+<line x1="44.0" y1="24" x2="44.0" y2="201" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="38" y="204.0" text-anchor="end" font-size="8.5" fill="#444">0.0</text>
+<text x="44.0" y="213" text-anchor="middle" font-size="8.5" fill="#444">0.0</text>
+<line x1="44" y1="165.6" x2="323" y2="165.6" stroke="#ddd" stroke-dasharray="2,2"/>
+<line x1="99.8" y1="24" x2="99.8" y2="201" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="38" y="168.6" text-anchor="end" font-size="8.5" fill="#444">0.2</text>
+<text x="99.8" y="213" text-anchor="middle" font-size="8.5" fill="#444">0.2</text>
+<line x1="44" y1="130.2" x2="323" y2="130.2" stroke="#ddd" stroke-dasharray="2,2"/>
+<line x1="155.6" y1="24" x2="155.6" y2="201" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="38" y="133.2" text-anchor="end" font-size="8.5" fill="#444">0.4</text>
+<text x="155.6" y="213" text-anchor="middle" font-size="8.5" fill="#444">0.4</text>
+<line x1="44" y1="94.8" x2="323" y2="94.8" stroke="#ddd" stroke-dasharray="2,2"/>
+<line x1="211.4" y1="24" x2="211.4" y2="201" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="38" y="97.8" text-anchor="end" font-size="8.5" fill="#444">0.6</text>
+<text x="211.4" y="213" text-anchor="middle" font-size="8.5" fill="#444">0.6</text>
+<line x1="44" y1="59.4" x2="323" y2="59.4" stroke="#ddd" stroke-dasharray="2,2"/>
+<line x1="267.2" y1="24" x2="267.2" y2="201" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="38" y="62.4" text-anchor="end" font-size="8.5" fill="#444">0.8</text>
+<text x="267.2" y="213" text-anchor="middle" font-size="8.5" fill="#444">0.8</text>
+<line x1="44" y1="24.0" x2="323" y2="24.0" stroke="#ddd" stroke-dasharray="2,2"/>
+<line x1="323.0" y1="24" x2="323.0" y2="201" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="38" y="27.0" text-anchor="end" font-size="8.5" fill="#444">1.0</text>
+<text x="323.0" y="213" text-anchor="middle" font-size="8.5" fill="#444">1.0</text>
+<rect x="44" y="24" width="279" height="177" fill="none" stroke="#333" stroke-width="0.9"/>
+<line x1="44.0" y1="201.0" x2="323.0" y2="24.0" stroke="#666" stroke-width="1.1" stroke-dasharray="2,3"/>
+<path d="M48.5,198.4 L82.6,137.4 L111.8,111.6 L140.3,97.7 L168.6,88.1 L196.6,83.2 L225.1,78.9 L252.7,68.8 L280.3,63.2 L320.3,55.0" fill="none" stroke="#c62828" stroke-width="1.8" stroke-dasharray="4,3"/>
+<rect x="46.2" y="196.1" width="4.6" height="4.6" fill="#c62828"/>
+<rect x="80.3" y="135.1" width="4.6" height="4.6" fill="#c62828"/>
+<rect x="109.5" y="109.3" width="4.6" height="4.6" fill="#c62828"/>
+<rect x="138.0" y="95.4" width="4.6" height="4.6" fill="#c62828"/>
+<rect x="166.3" y="85.8" width="4.6" height="4.6" fill="#c62828"/>
+<rect x="194.3" y="80.9" width="4.6" height="4.6" fill="#c62828"/>
+<rect x="222.8" y="76.6" width="4.6" height="4.6" fill="#c62828"/>
+<rect x="250.4" y="66.5" width="4.6" height="4.6" fill="#c62828"/>
+<rect x="278.0" y="60.9" width="4.6" height="4.6" fill="#c62828"/>
+<rect x="318.0" y="52.7" width="4.6" height="4.6" fill="#c62828"/>
+<path d="M47.3,198.8 L83.0,164.5 L112.3,150.0 L140.7,139.7 L168.7,132.2 L196.9,119.9 L225.2,113.9 L253.2,102.1 L281.6,91.4 L311.0,67.1" fill="none" stroke="#1565c0" stroke-width="1.8" />
+<circle cx="47.3" cy="198.8" r="2.6" fill="#1565c0"/>
+<circle cx="83.0" cy="164.5" r="2.6" fill="#1565c0"/>
+<circle cx="112.3" cy="150.0" r="2.6" fill="#1565c0"/>
+<circle cx="140.7" cy="139.7" r="2.6" fill="#1565c0"/>
+<circle cx="168.7" cy="132.2" r="2.6" fill="#1565c0"/>
+<circle cx="196.9" cy="119.9" r="2.6" fill="#1565c0"/>
+<circle cx="225.2" cy="113.9" r="2.6" fill="#1565c0"/>
+<circle cx="253.2" cy="102.1" r="2.6" fill="#1565c0"/>
+<circle cx="281.6" cy="91.4" r="2.6" fill="#1565c0"/>
+<circle cx="311.0" cy="67.1" r="2.6" fill="#1565c0"/>
+<rect x="51" y="30" width="128" height="42" fill="#fff" fill-opacity="0.92" stroke="#bbb" stroke-width="0.6"/>
+<line x1="56" y1="40" x2="71" y2="40" stroke="#1565c0" stroke-width="1.8"/><circle cx="63.5" cy="40" r="2.2" fill="#1565c0"/><text x="75" y="43" font-size="8.2" fill="#111">Fermi-Dirac (Per-Layer T)</text>
+<line x1="56" y1="52" x2="71" y2="52" stroke="#c62828" stroke-width="1.8" stroke-dasharray="3,2"/><rect x="61.5" y="50" width="4" height="4" fill="#c62828"/><text x="75" y="55" font-size="8.2" fill="#111">Boltzmann (Per-Layer T)</text>
+<line x1="56" y1="64" x2="71" y2="64" stroke="#666" stroke-width="1.1" stroke-dasharray="2,2"/><text x="75" y="67" font-size="8.2" fill="#333">Ideal calibration (y = x)</text>
+<text x="183.5" y="230" text-anchor="middle" font-size="9" fill="#222">Predicted Inclusion Probability p</text>
+<text x="12" y="112.5" text-anchor="middle" font-size="9" fill="#222" transform="rotate(-90 12 112.5)">Empirical Hit Frequency</text>
+</svg></div>
+  <div><svg viewBox="0 0 335 235" width="100%" xmlns="http://www.w3.org/2000/svg" style="font-family:Georgia,serif;background:#fff">
+<text x="183.5" y="14" text-anchor="middle" font-size="10.5" font-weight="bold" fill="#111">(b) Cross-Layer Global vs. Uniform Budgeting</text>
+<line x1="44" y1="191.2" x2="323" y2="191.2" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="38" y="194.2" text-anchor="end" font-size="8.5" fill="#444">10%</text>
+<line x1="44" y1="151.8" x2="323" y2="151.8" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="38" y="154.8" text-anchor="end" font-size="8.5" fill="#444">18%</text>
+<line x1="44" y1="112.5" x2="323" y2="112.5" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="38" y="115.5" text-anchor="end" font-size="8.5" fill="#444">26%</text>
+<line x1="44" y1="73.2" x2="323" y2="73.2" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="38" y="76.2" text-anchor="end" font-size="8.5" fill="#444">34%</text>
+<line x1="44" y1="33.8" x2="323" y2="33.8" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="38" y="36.8" text-anchor="end" font-size="8.5" fill="#444">42%</text>
+<line x1="53.3" y1="24" x2="53.3" y2="201" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="53.3" y="213" text-anchor="middle" font-size="8.5" fill="#444">70</text>
+<line x1="118.4" y1="24" x2="118.4" y2="201" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="118.4" y="213" text-anchor="middle" font-size="8.5" fill="#444">140</text>
+<line x1="183.5" y1="24" x2="183.5" y2="201" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="183.5" y="213" text-anchor="middle" font-size="8.5" fill="#444">210</text>
+<line x1="248.6" y1="24" x2="248.6" y2="201" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="248.6" y="213" text-anchor="middle" font-size="8.5" fill="#444">280</text>
+<line x1="313.7" y1="24" x2="313.7" y2="201" stroke="#ddd" stroke-dasharray="2,2"/>
+<text x="313.7" y="213" text-anchor="middle" font-size="8.5" fill="#444">350</text>
+<rect x="44" y="24" width="279" height="177" fill="none" stroke="#333" stroke-width="0.9"/>
+<path d="M53.3,164.6 L118.4,117.0 L183.5,83.1 L248.6,57.4 L313.7,37.8" fill="none" stroke="#1565c0" stroke-width="1.9" />
+<circle cx="53.3" cy="164.6" r="2.6" fill="#1565c0"/>
+<circle cx="118.4" cy="117.0" r="2.6" fill="#1565c0"/>
+<circle cx="183.5" cy="83.1" r="2.6" fill="#1565c0"/>
+<circle cx="248.6" cy="57.4" r="2.6" fill="#1565c0"/>
+<circle cx="313.7" cy="37.8" r="2.6" fill="#1565c0"/>
+<path d="M53.3,184.9 L118.4,128.4 L183.5,100.1 L248.6,66.3 L313.7,48.4" fill="none" stroke="#1565c0" stroke-width="1.3" stroke-dasharray="4,3"/>
+<circle cx="53.3" cy="184.9" r="2.4" fill="#fff" stroke="#1565c0" stroke-width="1.2"/>
+<circle cx="118.4" cy="128.4" r="2.4" fill="#fff" stroke="#1565c0" stroke-width="1.2"/>
+<circle cx="183.5" cy="100.1" r="2.4" fill="#fff" stroke="#1565c0" stroke-width="1.2"/>
+<circle cx="248.6" cy="66.3" r="2.4" fill="#fff" stroke="#1565c0" stroke-width="1.2"/>
+<circle cx="313.7" cy="48.4" r="2.4" fill="#fff" stroke="#1565c0" stroke-width="1.2"/>
+<path d="M53.3,178.1 L118.4,138.3 L183.5,109.0 L248.6,86.0 L313.7,66.3" fill="none" stroke="#e65100" stroke-width="1.9" />
+<rect x="51.0" y="175.8" width="4.6" height="4.6" fill="#e65100"/>
+<rect x="116.1" y="136.0" width="4.6" height="4.6" fill="#e65100"/>
+<rect x="181.2" y="106.7" width="4.6" height="4.6" fill="#e65100"/>
+<rect x="246.3" y="83.7" width="4.6" height="4.6" fill="#e65100"/>
+<rect x="311.4" y="64.0" width="4.6" height="4.6" fill="#e65100"/>
+<path d="M53.3,194.0 L118.4,144.8 L183.5,119.9 L248.6,90.3 L313.7,73.8" fill="none" stroke="#e65100" stroke-width="1.3" stroke-dasharray="4,3"/>
+<rect x="51.2" y="191.9" width="4.2" height="4.2" fill="#fff" stroke="#e65100" stroke-width="1.1"/>
+<rect x="116.3" y="142.7" width="4.2" height="4.2" fill="#fff" stroke="#e65100" stroke-width="1.1"/>
+<rect x="181.4" y="117.8" width="4.2" height="4.2" fill="#fff" stroke="#e65100" stroke-width="1.1"/>
+<rect x="246.5" y="88.2" width="4.2" height="4.2" fill="#fff" stroke="#e65100" stroke-width="1.1"/>
+<rect x="311.6" y="71.7" width="4.2" height="4.2" fill="#fff" stroke="#e65100" stroke-width="1.1"/>
+<rect x="215" y="143" width="102" height="52" fill="#fff" fill-opacity="0.92" stroke="#bbb" stroke-width="0.6"/>
+<line x1="220" y1="153" x2="235" y2="153" stroke="#1565c0" stroke-width="1.9" />
+<text x="239" y="156" font-size="8.0" fill="#111">4K FD Global</text>
+<line x1="220" y1="164" x2="235" y2="164" stroke="#1565c0" stroke-width="1.3" stroke-dasharray="4,3"/>
+<text x="239" y="167" font-size="8.0" fill="#111">4K Uniform B/L</text>
+<line x1="220" y1="175" x2="235" y2="175" stroke="#e65100" stroke-width="1.9" />
+<text x="239" y="178" font-size="8.0" fill="#111">8K FD Global</text>
+<line x1="220" y1="186" x2="235" y2="186" stroke="#e65100" stroke-width="1.3" stroke-dasharray="4,3"/>
+<text x="239" y="189" font-size="8.0" fill="#111">8K Uniform B/L</text>
+<text x="183.5" y="230" text-anchor="middle" font-size="9" fill="#222">Global Prefetch Budget B (Experts / Token)</text>
+<text x="12" y="112.5" text-anchor="middle" font-size="9" fill="#222" transform="rotate(-90 12 112.5)">Active Expert Recall (%)</text>
+</svg></div>
+</div>
+<div class="fig-cap"><b>Figure 1:</b> (a) Held-out reliability diagram on 4K <code>EMA</code>: Boltzmann is forced down to β<sup>*</sup>=2.10 (vs. Fermi-Dirac's β<sup>*</sup>=4.28), causing severe 1.7–2.6× under-confidence on [0.1, 0.4] while still over-saturating <i class="m">p</i> ≥ 0.999 (84.2% hit vs. Fermi-Dirac's 100.0%). (b) Global cross-layer budgeting via Fermi-Dirac consistently outperforms uniform <i class="m">B/L</i> allocation, gaining +34–37% relative recall at tight <i class="m">B</i>=70 I/O budgets.</div>
+
+<div class="fig-full"><svg viewBox="0 0 680 195" width="100%" xmlns="http://www.w3.org/2000/svg" style="font-family:Georgia,serif;background:#fff">
+<text x="340.0" y="14" text-anchor="middle" font-size="10.2" font-weight="bold" fill="#111">Per-Layer Routing Entropy H<tspan dy="2" font-size="7.5">ℓ</tspan><tspan dy="-2"> vs. Fitted Fermi-Dirac Inverse Temperature β</tspan><tspan dy="2" font-size="7.5">ℓ</tspan><tspan dy="-2"> (8K Trace, 28 MoE Layers)</tspan></text>
+<line x1="48" y1="138.2" x2="632" y2="138.2" stroke="#e2e2e2" stroke-dasharray="2,2"/>
+<text x="42" y="141.2" text-anchor="end" font-size="8.2" fill="#1b5e20">6.0</text>
+<line x1="48" y1="115.3" x2="632" y2="115.3" stroke="#e2e2e2" stroke-dasharray="2,2"/>
+<text x="42" y="118.3" text-anchor="end" font-size="8.2" fill="#1b5e20">6.5</text>
+<line x1="48" y1="92.5" x2="632" y2="92.5" stroke="#e2e2e2" stroke-dasharray="2,2"/>
+<text x="42" y="95.5" text-anchor="end" font-size="8.2" fill="#1b5e20">7.0</text>
+<line x1="48" y1="69.7" x2="632" y2="69.7" stroke="#e2e2e2" stroke-dasharray="2,2"/>
+<text x="42" y="72.7" text-anchor="end" font-size="8.2" fill="#1b5e20">7.5</text>
+<line x1="48" y1="46.8" x2="632" y2="46.8" stroke="#e2e2e2" stroke-dasharray="2,2"/>
+<text x="42" y="49.8" text-anchor="end" font-size="8.2" fill="#1b5e20">8.0</text>
+<line x1="48" y1="24.0" x2="632" y2="24.0" stroke="#e2e2e2" stroke-dasharray="2,2"/>
+<text x="42" y="27.0" text-anchor="end" font-size="8.2" fill="#1b5e20">8.5</text>
+<text x="638" y="141.2" text-anchor="start" font-size="8.2" fill="#6a1b9a">2.5</text>
+<text x="638" y="118.3" text-anchor="start" font-size="8.2" fill="#6a1b9a">3.0</text>
+<text x="638" y="95.5" text-anchor="start" font-size="8.2" fill="#6a1b9a">3.5</text>
+<text x="638" y="72.7" text-anchor="start" font-size="8.2" fill="#6a1b9a">4.0</text>
+<text x="638" y="49.8" text-anchor="start" font-size="8.2" fill="#6a1b9a">4.5</text>
+<text x="48.0" y="173" text-anchor="middle" font-size="8.2" fill="#444">L5</text>
+<text x="112.9" y="173" text-anchor="middle" font-size="8.2" fill="#444">L12</text>
+<text x="177.8" y="173" text-anchor="middle" font-size="8.2" fill="#444">L18</text>
+<text x="242.7" y="173" text-anchor="middle" font-size="8.2" fill="#444">L25</text>
+<text x="307.6" y="173" text-anchor="middle" font-size="8.2" fill="#444">L32</text>
+<text x="372.4" y="173" text-anchor="middle" font-size="8.2" fill="#444">L39</text>
+<text x="437.3" y="173" text-anchor="middle" font-size="8.2" fill="#444">L45</text>
+<text x="502.2" y="173" text-anchor="middle" font-size="8.2" fill="#444">L52</text>
+<text x="567.1" y="173" text-anchor="middle" font-size="8.2" fill="#444">L59</text>
+<text x="632.0" y="173" text-anchor="middle" font-size="8.2" fill="#444">L66</text>
+<rect x="48" y="24" width="584" height="137" fill="none" stroke="#333" stroke-width="0.9"/>
+<path d="M48.0,45.2 L69.6,42.4 L91.3,51.0 L112.9,67.7 L134.5,38.7 L156.1,63.3 L177.8,80.3 L199.4,103.0 L221.0,66.7 L242.7,112.2 L264.3,101.3 L285.9,113.2 L307.6,113.5 L329.2,95.8 L350.8,113.1 L372.4,131.8 L394.1,100.9 L415.7,106.5 L437.3,120.3 L459.0,102.7 L480.6,96.5 L502.2,123.2 L523.9,118.8 L545.5,110.0 L567.1,101.0 L588.7,104.1 L610.4,107.6 L632.0,89.7" fill="none" stroke="#2e7d32" stroke-width="1.9"/>
+<path d="M48.0,98.1 L69.6,98.1 L91.3,98.1 L112.9,98.1 L134.5,98.1 L156.1,98.1 L177.8,56.9 L199.4,56.9 L221.0,98.1 L242.7,56.9 L264.3,56.9 L285.9,56.9 L307.6,56.9 L329.2,56.9 L350.8,56.9 L372.4,56.9 L394.1,56.9 L415.7,56.9 L437.3,56.9 L459.0,56.9 L480.6,56.9 L502.2,56.9 L523.9,56.9 L545.5,56.9 L567.1,56.9 L588.7,56.9 L610.4,56.9 L632.0,98.1" fill="none" stroke="#6a1b9a" stroke-width="1.6" stroke-dasharray="4,3"/>
+<circle cx="48.0" cy="45.2" r="2.4" fill="#2e7d32"/>
+<circle cx="69.6" cy="42.4" r="2.4" fill="#2e7d32"/>
+<circle cx="91.3" cy="51.0" r="2.4" fill="#2e7d32"/>
+<circle cx="112.9" cy="67.7" r="2.4" fill="#2e7d32"/>
+<circle cx="134.5" cy="38.7" r="2.4" fill="#2e7d32"/>
+<circle cx="156.1" cy="63.3" r="2.4" fill="#2e7d32"/>
+<circle cx="177.8" cy="80.3" r="2.4" fill="#2e7d32"/>
+<circle cx="199.4" cy="103.0" r="2.4" fill="#2e7d32"/>
+<circle cx="221.0" cy="66.7" r="2.4" fill="#2e7d32"/>
+<circle cx="242.7" cy="112.2" r="2.4" fill="#2e7d32"/>
+<circle cx="264.3" cy="101.3" r="2.4" fill="#2e7d32"/>
+<circle cx="285.9" cy="113.2" r="2.4" fill="#2e7d32"/>
+<circle cx="307.6" cy="113.5" r="2.4" fill="#2e7d32"/>
+<circle cx="329.2" cy="95.8" r="2.4" fill="#2e7d32"/>
+<circle cx="350.8" cy="113.1" r="2.4" fill="#2e7d32"/>
+<circle cx="372.4" cy="131.8" r="2.4" fill="#2e7d32"/>
+<circle cx="394.1" cy="100.9" r="2.4" fill="#2e7d32"/>
+<circle cx="415.7" cy="106.5" r="2.4" fill="#2e7d32"/>
+<circle cx="437.3" cy="120.3" r="2.4" fill="#2e7d32"/>
+<circle cx="459.0" cy="102.7" r="2.4" fill="#2e7d32"/>
+<circle cx="480.6" cy="96.5" r="2.4" fill="#2e7d32"/>
+<circle cx="502.2" cy="123.2" r="2.4" fill="#2e7d32"/>
+<circle cx="523.9" cy="118.8" r="2.4" fill="#2e7d32"/>
+<circle cx="545.5" cy="110.0" r="2.4" fill="#2e7d32"/>
+<circle cx="567.1" cy="101.0" r="2.4" fill="#2e7d32"/>
+<circle cx="588.7" cy="104.1" r="2.4" fill="#2e7d32"/>
+<circle cx="610.4" cy="107.6" r="2.4" fill="#2e7d32"/>
+<circle cx="632.0" cy="89.7" r="2.4" fill="#2e7d32"/>
+<rect x="45.9" y="96.0" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="67.5" y="96.0" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="89.2" y="96.0" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="110.8" y="96.0" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="132.4" y="96.0" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="154.0" y="96.0" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="175.7" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="197.3" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="218.9" y="96.0" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="240.6" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="262.2" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="283.8" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="305.5" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="327.1" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="348.7" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="370.3" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="392.0" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="413.6" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="435.2" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="456.9" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="478.5" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="500.1" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="521.8" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="543.4" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="565.0" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="586.6" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="608.3" y="54.8" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="629.9" y="96.0" width="4.2" height="4.2" fill="#6a1b9a"/>
+<rect x="58" y="129" width="215" height="26" fill="#fff" fill-opacity="0.92" stroke="#bbb" stroke-width="0.6"/>
+<line x1="64" y1="138" x2="80" y2="138" stroke="#2e7d32" stroke-width="1.9"/><text x="84" y="141" font-size="8.2" fill="#1b5e20">Empirical Routing Entropy H<tspan dy="1.8" font-size="6.4">ℓ</tspan><tspan dy="-1.8"> (bits, left axis)</tspan></text>
+<line x1="64" y1="149" x2="80" y2="149" stroke="#6a1b9a" stroke-width="1.6" stroke-dasharray="4,2"/><text x="84" y="152" font-size="8.2" fill="#6a1b9a">Fermi-Dirac Inverse Temp β<tspan dy="1.8" font-size="6.4">ℓ</tspan><tspan dy="-1.8"> = 1/T</tspan><tspan dy="1.8" font-size="6.4">ℓ</tspan><tspan dy="-1.8"> (right axis)</tspan></text>
+<text x="340.0" y="190" text-anchor="middle" font-size="9" fill="#222">MoE Layer Depth (Physical Layer ID L5 .. L66)</text>
+<text x="13" y="92.5" text-anchor="middle" font-size="9" fill="#1b5e20" transform="rotate(-90 13 92.5)">Entropy (bits)</text>
+<text x="669" y="92.5" text-anchor="middle" font-size="9" fill="#6a1b9a" transform="rotate(90 669 92.5)">Inverse Temp</text>
+</svg></div>
+<div class="fig-cap"><b>Figure 2:</b> Empirical routing entropy <i class="m">H</i><sub>ℓ</sub> varies by &gt;2.0 bits across the 28 MoE layers (8.18 bits at L14 vs. 6.14 bits at L39 on 8K; 5.69 bits at L52 on 4K). Per-layer Fermi-Dirac inverse temperatures β<sub>ℓ</sub> automatically down-weight noisy lexical layers and allocate global prefetch budget toward sharper semantic layers.</div>
+
+<table>
+  <caption><b>Table 2:</b> Grand-Canonical <i class="m">O</i>(<i class="m">N</i>) vs. Exact Canonical <i class="m">Z</i><sub>10</sub>(β<sub>ℓ</sub>) <i class="m">O</i>(<i class="m">NK</i>) DP across 7,168 exact evaluations (3.67M individual marginals).</caption>
+  <thead>
+    <tr><th>Trace / Predictor</th><th>Exact DP Events</th><th>BCE (Grand-Canon)</th><th>BCE (Exact <i class="m">Z</i><sub>10</sub>)</th><th>Mean |Δ<i class="m">p</i>|</th><th>Max |Δ<i class="m">p</i>|</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>4K <code>EMA_SpatioTemporal</code></td><td>1,792</td><td>36.909</td><td>36.963</td><td><b>0.000250</b></td><td>0.0274</td></tr>
+    <tr><td>4K <code>PrevTok_Temporal</code></td><td>1,792</td><td>39.666</td><td>39.721</td><td><b>0.000247</b></td><td>0.0251</td></tr>
+    <tr><td>8K <code>EMA_SpatioTemporal</code></td><td>1,792</td><td>38.122</td><td>38.176</td><td><b>0.000228</b></td><td>0.0228</td></tr>
+    <tr><td>8K <code>PrevTok_Temporal</code></td><td>1,792</td><td>41.209</td><td>41.247</td><td><b>0.000203</b></td><td>0.0201</td></tr>
+  </tbody>
+</table>
+
+<p><b>Degenerate-Regime Scaling &amp; NVMe Stall Reduction.</b> As predicted by Proposition 1, Fermi-Dirac's calibration advantage widens sharply with predictor SNR: from −0.62–1.76 nats on noisy <code>PrevTok</code>, to −2.81–3.21 nats on <code>EMA</code>, to <b>−7.0 nats BCE</b> and <b>+5.6–8.7% cross-layer prefetch recall</b> on sharp 1-layer hidden-state lookahead (57.8% top-10 recall), matching Exact Canonical <i class="m">Z</i><sub>10</sub> within 0.01 nats. Under a 2,733-slot VRAM LRU cache, thresholding <i class="m">p</i><sub>ℓ,i</sub> ≥ 0.50 issues 0.00 wasteful prefetches/token on temporal-only <code>EMA</code> (automatically preventing head-of-line blocking), while on sharp 1-layer lookahead in the 360-token NVMe simulation it lowers exact-routing NVMe stall from 35.2–41.9 ms/tok to <b>24.5 ms/tok</b> (−30–42% stall, 0% routing change).</p>
+
+<h2>5. Limitations &amp; Conclusion</h2>
+<p>Our experiments focus on a single large-expert-count architecture (<code>NemoChonk-Nano-95B</code>, <i class="m">N</i>=512, <i class="m">K</i>=10); extending validation to <i class="m">N</i>=64–256 MoE models and incorporating cross-layer transition correlations are natural future steps. In summary, Top-<i class="m">K</i> expert inclusion obeys Pauli exclusion, making Fermi-Dirac statistics—not scaled softmax—the canonical probability calibration law for MoE expert load prediction. Its <i class="m">O</i>(<i class="m">N</i>) Grand-Canonical solver tracks exact <i class="m">O</i>(<i class="m">NK</i>) canonical marginals to 2.3 × 10<sup>−4</sup> and turns any router predictor into a principled, cost-aware cross-layer I/O scheduler.</p>
+
+<h2>References</h2>
+<ol class="refs">
+  <li>S. Zhu, S. Bohl, R. Oester, and G. Alonso. <i>Pre-Attention Expert Prediction and Prefetching for Mixture-of-Experts Large Language Models</i>. arXiv:2511.10676, 2025.</li>
+  <li>Y. Zhu, Z. Zhang, Y. Wang, et al. <i>Differentiable Fast Top-K Selection for Large-Scale Recommendation</i>. arXiv:2510.11472, 2025.</li>
+  <li>Y. Zhao, R. Bunescu, A. Louri, A. Karanth, and K. Wang. <i>A Spatio-Temporal Expert Prefetching Framework for Efficient MoE-based LLM Inference</i>. arXiv:2606.15453, 2026.</li>
+  <li>J. Kong, R. Meng, F. Wang, Z. Ge, et al. <i>SpecPrefetch: Parameter-Efficient Expert Prefetching for Sparse MoE Foundation Models</i>. arXiv:2607.24787, 2026.</li>
+  <li>S. Zhong, L. Liang, Y. Wang, R. Wang, R. Huang, and M. Li. <i>AdapMoE: Adaptive Sensitivity-Based Expert Gating and Management for Mixture-of-Experts</i>. arXiv:2408.10284, 2024.</li>
+  <li>X. Song, Z. Zhong, R. Chen, and H. Chen. <i>ProMoE: Fast MoE-based LLM Serving using Proactive Caching</i>. arXiv:2410.22134, 2024.</li>
+  <li>Z. Fang et al. <i>Fate: Fast and Accurate Cross-Layer Expert Prediction for Mixture-of-Experts</i>. arXiv:2502.12224, 2025.</li>
+</ol>
+</body>
+</html>
