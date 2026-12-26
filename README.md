@@ -79,8 +79,8 @@ Measured via 96-step exact teacher-forced evaluation against **Pure 4-bit MXFP4 
 | *Self-KL Floor* (`Pure 4b --no-psr`, `b=4` vs `b=1`) | 4K Dense | `0.0006` | `1.0006×` | `0.0033` | `100.0%` | `100.0%` | `99.97%` | `0.03%` |
 | *Ultra-Fidelity* (`Pure 4b + RS-LRFU + PSR`) | 4K–8K Dense | `0.0032 – 0.0034` | `1.0033×` | `0.0173` | `97.9%` | `100.0%` | `99.97%` | `0.05%` |
 | **Q3 Fidelity (`Q3 r=0.45 + SplitZip + FP8-V`)** | **4K / 8K Sparse** | **`0.0065 – 0.0074`** | **`1.007×`** | **`0.0319`** | **`96.9%`** | **`100.0%`** | **`99.98%`** | **`0.15%`** |
-| **Balanced Default (`2D-Abs8 r=0.45 + SplitZip`)** | **6.8K OpenCode** | **`0.0092`** *(0.0077 dense)* | **`1.0092×`** | **`0.0341`** | **`94.8%`** | **`100.0%`** | **`99.93%`** | **`0.18%`** |
-| **Max Speed (`Q2 r=0.50 + protect-2`)** | **6.8K OpenCode** | **`~0.013`** | **`1.013×`** | — | — | **`100.0%`** | **`>99.9%`** | — |
+| **Balanced Default (`2D-Abs8 r=0.45 + SplitZip`)** | **4-Domain / 6.8K** | **`0.0092 – 0.0097`** | **`1.0095×`** | **`0.0341`** | **`97.4%`** *(4-dom)* | **`100.0%`** | **`99.93%`** | **`0.18%`** |
+| **Max Speed (`Q2 r=0.50 + protect-2`)** | **4-Domain (4K–64K)** | **`0.0150`** | **`1.0151×`** | **`0.0754`** | **`96.6%`** *(4-dom)* | **`100.0%`** | **`99.91%`** | **`0.19%`** |
 | *(Dropped)* Static 2-bit E8P Hybrid (`wild`) | 4K–8K Dense | `0.0150 – 0.0166` | `1.016×` | `0.0801` | `96.9%` | — | `99.88%` | `0.15%` |
 
 ### 3. Full `4K → 1,048,064` (1M) Context Scaling Curve
@@ -101,13 +101,13 @@ Live 64-token decode sweep (`nemochonk.exe bench-ctx`) comparing our three 1M KV
 
 ### 4. Tuning Presets (Speed vs. Drift Trade-Off)
 
-| Preset | CLI Flag / `/ui` Mode | Speed (4K–8K / Warmed) | `KL_mean` (nats) |
+| Preset | CLI Flag / `/ui` Mode | Speed (4K–8K / Warmed) | `KL_mean` (4-Domain Avg) |
 |---|---|---:|---:|
-| **Balanced Default** *(Async `2D-Abs8 r=0.45` + `RS-LRFU` + `PSR protect-4`)* | *(default)* | **`37.6 – 43.3 tok/s`** | `0.0077 – 0.0092` |
-| **Max Speed** *(Async `Q2 r=0.50` + `PSR protect-2` + Eager FP8-K)* | `--evict-w2-mode q2 --evict-q3-ratio 0.50` | **`43.5 – 50.0 tok/s`** | `~0.013` |
-| **Q3 Fidelity** *(Async `Q3-LM r=0.45` + `RS-LRFU` + `PSR protect-4`)* | `--evict-w2-mode q3` | `32 – 38 tok/s` | `0.0065 – 0.0074` |
-| **Ultra-Fidelity** *(Pure 4-bit VRAM, zero eviction quant)* | `--evict-q3-ratio 0` | `25 – 27 tok/s` | **`0.0032 – 0.0034`** |
-| **Bit-Exact Routing** *(Pure 4-bit, no tail substitution)* | `--evict-q3-ratio 0 --no-psr` | `16.4 – 17.4 tok/s` | **`0.0006 – 0.0008`** |
+| **Balanced Default** *(Async `2D-Abs8 r=0.45` + `RS-LRFU` + `PSR protect-4`)* | *(default)* | **`37.6 – 43.3 tok/s`** | `0.0097` (`97.4%` Top-1) |
+| **Max Speed** *(Async `Q2 r=0.50` + `PSR protect-2` + Eager FP8-K)* | `--evict-w2-mode q2 --evict-q3-ratio 0.50` | **`43.5 – 50.0 tok/s`** | `0.0150` (`96.6%` Top-1) |
+| **Q3 Fidelity** *(Async `Q3-LM r=0.45` + `RS-LRFU` + `PSR protect-4`)* | `--evict-w2-mode q3` | `32 – 38 tok/s` | `0.0086` (`96.1%` Top-1) |
+| **Ultra-Fidelity** *(Pure 4-bit VRAM, zero eviction quant)* | `--evict-q3-ratio 0` | `25 – 27 tok/s` | **`0.0030`** (`97.7%` Top-1) |
+| **Bit-Exact Routing** *(Pure 4-bit, no tail substitution)* | `--evict-q3-ratio 0 --no-psr` | `16.4 – 17.4 tok/s` | **`0.0006`** (`100.0%` Top-1) |
 
 ---
 

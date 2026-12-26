@@ -67,7 +67,26 @@ Measured via 96-step exact teacher-forced evaluation (`eval_kl_reference`) again
 | **Balanced Default (`2D-Abs8 r=0.45 + SplitZip`)** | **6.8K OpenCode** | **`0.0092`** *(0.0077 dense)* | **`1.0092×`** | **`0.0341`** | — | **`94.8%`** | **`100.0%`** | **`99.93%`** | **`0.18%`** |
 | *(Superseded)* 2-bit E8P Hybrid (`wild r=0.60, up=8`) | 4K–8K Dense | `0.0150 – 0.0166` | `1.016×` | `0.0801 – 0.0886` | `0.2318` | `96.9–99.0%` | — | `99.88%` | `0.07–0.15%` |
 
-### Component SQNR & Compression Verification
+### 3.1 Multi-Domain KLD & Top-1 Suite (Unsloth-Protocol Comparison)
+
+Measured across **4 domains** (`Code` `6,497` tok, `Math` `5,205` tok, 8-language `Multilingual` `3,756` tok, and `Long Context 64K` `65,484` tok with SplitZip-BF16 K + FP8 V + Native DSA `top-2048`), `96` greedy trajectory steps per domain (`384` positions/preset, `b=4` verify batches) against our exact **Pure-4b MXFP4 + MXFP8 + Lossless SplitZip-BF16 K (`--no-psr`)** reference. All prompts are sized so `28–44%` of decode expert hits actively execute from the warm evicted slab (`7.4K–21.1K` evictions). Shown alongside Unsloth's published `NemoChonk-Nano-95B-A7B-Preview-GGUF` Dynamic quant table (evaluated against `UD-Q8_K_XL` lossless reference on Unsloth's 300-prompt suite):
+
+| Engine / Quant | Disk / Memory Requirement | Avg Top-1 | **Avg KLD** | Code Top-1 *(KLD)* | Math Top-1 *(KLD)* | Multilingual Top-1 *(KLD)* | Long Ctx Top-1 *(KLD)* |
+|---|---|---:|---:|---:|---:|---:|---:|
+| *Unsloth `UD-IQ2_XXS`* | `26.76 GB` (`32 GB` RAM) | `81.84%` | `0.2286` | `89.2%` | `91.7%` | `77.6%` | `82.3%` *(32K)* |
+| *Unsloth `UD-Q2_K_XL`* | `38.33 GB` (`48 GB` RAM) | `91.27%` | `0.0512` | `94.6%` | `96.5%` | `89.4%` | `90.9%` *(32K)* |
+| *Unsloth `UD-IQ3_XXS`* | `41.40 GB` (`48 GB` RAM) | `92.19%` | `0.0418` | `95.3%` | `96.9%` | `90.5%` | `91.9%` *(32K)* |
+| *Unsloth `UD-Q3_K_XL`* | `49.91 GB` (`48–64 GB` RAM) | `96.28%` | `0.0081` | `98.0%` | `98.5%` | `95.4%` | `95.9%` *(32K)* |
+| *Unsloth `UD-Q4_K_XL`* | `53.38 GB` (`64 GB` RAM) | `98.28%` | `0.0016` | `99.0%` | `99.2%` | `98.0%` | `98.0%` *(32K)* |
+| *Unsloth `UD-Q8_K_XL`* | `58.02 GB` (`64+ GB` RAM) | *Ref* | *0.0000* | *Ref* | *Ref* | *Ref* | *Ref* |
+| **`nemochonk-rs` Max Speed (`Q2 r=0.50`)** | **`41.9 GiB` · `16+16 GB`** | **`96.60%`** | **`0.0150`** | `95.8%` *(0.0159)* | `95.8%` *(0.0040)* | **`97.9%`** *(0.0240)* | `96.9%` *(64K, 0.0159)* |
+| **`nemochonk-rs` Balanced (`2D-Abs8 r=0.45`)** | **`41.9 GiB` · `16+16 GB`** | **`97.40%`** | **`0.0097`** | `95.8%` *(0.0095)* | **`99.0%`** *(0.0024)* | `95.8%` *(0.0164)* | **`99.0%`** *(64K, 0.0107)* |
+| **`nemochonk-rs` Q3 Fidelity (`Q3 r=0.45`)** | **`41.9 GiB` · `16+16 GB`** | **`96.08%`** | **`0.0086`** | `94.8%` *(0.0093)* | `95.8%` *(0.0022)* | **`97.9%`** *(0.0130)* | `95.8%` *(64K, 0.0101)* |
+| **`nemochonk-rs` Ultra-Fidelity (`Pure 4b+PSR`)** | **`41.9 GiB` · `16+16 GB`** | **`97.68%`** | **`0.0030`** | `96.9%` *(0.0032)* | **`99.0%`** *(0.0010)* | `96.9%` *(0.0041)* | `97.9%` *(64K, 0.0038)* |
+
+> **Notes:** Across all 16 `nemochonk-rs` runs (`1,536` steps), **Top-5 agreement was `100.0%`** and **`min_p=0.005` mass kept was `99.82–99.98%`**. Unsloth's numbers come from their separate 300-prompt suite (`32`-tok greedy) while ours use 4 long prompts (`96`-tok greedy, `64K` long context), so individual-domain Top-1 has `~1%` step granularity while Avg KLD directly compares drift against the native MXFP4+MXFP8 checkpoint.
+
+### 3.2 Component SQNR & Compression Verification
 - **On-GPU `Q3-H32-g128` Eviction Quant:** **`14.68 dB`** SQNR (`18.4%` Rel-L2, `0.085 ms` unvectorized on RTX 5060 Ti, async on `transfer_stream`) vs offline `E8P-512` 2-bit's `10.49 dB` (`29.9%` Rel-L2, `17.93 ms` online) — **`2.6×` lower MSE**, `0 GB` extra SSD, `0` upgrade reads.
 - **Real NemoChonk `SplitZip-BF16 K` Ratio:** **`1.326×`** (`16,384 KB → 12,355 KB` across 8 MQA layers × 4,096 real tokens), **100% bit-exact lossless**.
 - **Overflow `FP8(g32) K` Demotion (`>256K`):** **`>30 dB`** SQNR (`69,632 B/page`, `-29.4%` vs SplitZip-BF16 K).
