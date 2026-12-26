@@ -1,0 +1,22 @@
+{
+  "host": "127.0.0.1",
+  "port": 8000,
+  "model_name": "nemochonk-nano-95b",
+  "watch_processes": [
+    "opencode.exe",
+    "opencode-desktop.exe",
+    "OpenCode.exe"
+  ],
+  "grace_cooldown_secs": 180,
+  "poll_interval_secs": 3,
+  "default_preset": "balanced",
+  "evict_w2_mode": "2d8",
+  "max_seq_len": 1048576,
+  "dsa_thresh": 16384,
+  "kv_ram_mb": 1800,
+  "ram_min_gb": 6.0,
+  "ram_headroom_gb": 2.0,
+  "control_vector": "",
+  "control_vector_scale": 1.0,
+  "extra_args": []
+}

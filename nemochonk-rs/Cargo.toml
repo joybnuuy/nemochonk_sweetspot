@@ -2,7 +2,16 @@
 name = "nemochonk"
 version = "0.1.0"
 edition = "2021"
+default-run = "nemochonk"
 description = "Native Rust + Blackwell SM120 CUDA inference engine for NemoChonk-Nano-95B-A7B-Preview"
+
+[[bin]]
+name = "nemochonk"
+path = "src/main.rs"
+
+[[bin]]
+name = "nemochonk-tray"
+path = "src/bin/nemochonk_tray.rs"
 
 [dependencies]
 anyhow = "1.0"
@@ -24,8 +33,14 @@ zstd = "0.13"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

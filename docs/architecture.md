@@ -18,34 +18,41 @@ All sublayers communicate via a **3-stream FP32 Wide Residual** (`[T, 3, 3072]`)
 
 ---
 
-## 2. Tiered MoE Expert Cache & Async On-GPU Q3 Eviction Quantization
+## 2. Tiered MoE Expert Cache, Sub-Q3 Eviction & Exclusive Dynamic RAM
 
-On a 16 GB GPU (`~15.25 GB` active, `~9.05 GB` hot expert budget), static 2-bit dual-file caches (`main_experts_e8p.bin`, `22.7 GB`) suffer from severe rank instability (`50.3–52.9%` of tail experts later jump into top-3 core ranks) and 1.5× SSD upgrade-read storms. Instead, `nemochonk-rs` uses a **single-file 4-bit MX4A store** with a **3-tier dynamic hierarchy**:
+On a 16 GB GPU (`~15.25 GB` active, `~10.86 GB` expert budget), static 2-bit dual-file caches (`main_experts_e8p.bin`, `22.7 GB`) suffer from severe rank instability (`50.3–52.9%` of tail experts later jump into top-3 core ranks) and 1.5× SSD upgrade-read storms. Instead, `nemochonk-rs` uses a **single-file 4-bit MX4A store** with a **3-tier dynamic hierarchy + full-duplex warm-victim RAM cache**:
 
 ```mermaid
 flowchart TD
-    Miss["VRAM Miss (layer, eid)"] --> Lookup{"In Exclusive RAM<br/>(1,400 MX4A slots)?"}
-    Lookup -- Yes --> H2D["Async H2D -> nvCOMP GPU-rANS<br/>(~0.03 ms decompress on GPU)"]
-    Lookup -- No --> NVMe["Win32 Unbuffered Direct NVMe<br/>4KB-aligned 2.67 MB read"] --> H2D
-    H2D --> Gate{"RS-LRFU Score ><br/>Min(Hot 4-bit Slab)?"}
-    Gate -- Yes --> Admit["Admit into Hot 4b MXFP4 Slab (1,490 slots)"]
-    Admit --> Evict["Evict 4b Victim v -> transfer_stream<br/>Vectorized FWHT-32 + Q3-H32-g128 (~85 us)"]
-    Evict --> Q3["Warm Q3 VRAM Slab (1,658 slots, 14.68 dB)"]
-    Q3 --> RamEv["Demoted Q3 Victim -> Exclusive RAM"]
+    Miss["VRAM Miss (layer, eid)"] --> Lookup{"In Exclusive Warm RAM<br/>(2,653-2,906+ slots,<br/>6GB floor / 2GB headroom)?"}
+    Lookup -- Yes --> WarmH2D["Direct H2D Warm Restore<br/>(No NVMe read, no re-quant!)"] --> VQ
+    Lookup -- No --> NVMe["Win32 Unbuffered Direct NVMe<br/>4KB-aligned 2.67 MB MX4A read"] --> H2D["Async H2D -> nvCOMP GPU-rANS<br/>(~0.03 ms decompress on GPU)"]
+    H2D --> Gate{"RS-LRFU Score ><br/>1.08x Min(Hot 4-bit Slab)?"}
+    Gate -- Yes --> Admit["Admit into Hot 4b MXFP4 Slab (~1,850 slots)"]
+    Admit --> Evict["Evict 4b Victim v -> transfer_stream<br/>FWHT-32 + 2D-Abs8 / Q2 / Q3 (65-76 us)"]
+    Evict --> VQ["Warm Sub-Q3 VRAM Slab<br/>(~2,100-2,400 slots, 0 GB extra SSD)"]
+    VQ -->|Full-Duplex D2H<br/>max 1 in-flight| RamEv["Exclusive Warm Victim RAM<br/>(Dynamic VirtualFree trim)"]
     Gate -- No --> Bypass["32-slot Transient 4b Bypass Ring<br/>(Never evicts hot coding experts!)"]
 ```
 
 ### Key Mechanisms (`expert_cache.rs` + `sm120_kernels.cu`)
-1. **Exact Epoch-Frozen `RS-LRFU-Bypass`:** Tracks an exact `14,336`-entry `(score_f32, last_clock_u32)` table (`114 KB` in CPU L2), refreshed for free using the router's top-16 shadow ranks (`10..15`). Cold one-hit misses (especially from high-entropy lexical layers `L5/L7/L14`) route through a **32-slot transient bypass ring** instead of evicting ultra-hot mid/late semantic experts (`L39/L52`).
-2. **Async On-GPU `4b → Q3-H32-g128` Eviction Quantization:**
-   - When a 4-bit expert is evicted from the `1,490`-slot MXFP4 slab, `evict_mxfp4_to_q3_h32_g128_sm120` runs asynchronously on `transfer_stream` (zero `compute_stream` stall!).
-   - Applies a warp-shuffle 32-point Walsh-Hadamard transform (`fwht32_warp`), quantizes to 3-bit Lloyd-Max (`g128` FP16 scale, `2.34 MiB/exp` = **`1.36×` slot density**), achieving **`14.68 dB` SQNR** (**`2.6×` lower MSE** than offline E8P-2bit's `10.49 dB`), with **`0 GB` extra disk** and **`0` upgrade reads**.
-   - Execute path uses half2 LUT + `f16x2_fma` (`q3_verify_w1_sm120`, `q3_verify_w2_sm120`).
-3. **Split-Wave Verify + Confidence-Gated Lookahead + PSR:**
-   - During MTP `K=3` verification (`t <= 4`), Wave-1 executes all VRAM-resident 4-bit & Q3 experts immediately while Wave-2 fetches missing experts in the background.
-   - **Predictive Speculative Routing (`PSR`, `--e8p-psr-scale 0.85`):** Protects the top-4 core router choices bit-exact while gently substituting tail ranks (`4..9`) within a confidence-modulated delta (`0.03–0.20`), cutting NVMe stalls by ~60% at `<0.003` nats KL cost.
-4. **8K-Windowed Layer-Major Prefill:**
-   - Processes up to `8,192` tokens one MoE layer at a time so every active expert is loaded from NVMe **at most once** per 8K window (`~250–304 tok/s`, **8–9× faster** than chunk-major prefill), while sorting experts ascending by token count so the hottest experts remain MRU in VRAM for Turn-1 decode.
+1. **Exact Epoch-Frozen `RS-LRFU-Bypass` (`1.08×` Hysteresis):** Tracks an exact `14,336`-entry `(score_f32, last_clock_u32)` table (`114 KB` in CPU L2), refreshed for free using the router's top-16 shadow ranks (`10..15`). Cold one-hit misses (especially from high-entropy lexical layers `L5/L7/L14`) route through a **32-slot transient bypass ring** instead of evicting ultra-hot mid/late semantic experts (`L39/L52`).
+2. **Async On-GPU Sub-Q3 Eviction Quantization (`2D-Abs8`, `Q2`, `Q3`) + Zero-SMEM / Warp-Split Kernels:**
+   - When a 4-bit expert is evicted from the MXFP4 slab, `transfer_stream` asynchronously quantizes it via a warp-per-row FWHT-32 pipeline (`25,344 → 1,792` blocks, zero smem/sync, hardware `cvt.rn.f16x2.e2m1x2`, coalesced SOA stores) with exact per-group least-squares scale `s_opt = <h,q>/<q,q>`:
+     - **`2D-Abs8` (Default, `2.16 MiB/slot`, `76.0 µs`):** Q3 W1 + 2D 8-centroid abs-codebook W2 (`12.37 dB` W2 SQNR) using full-warp 2× SIMD search + `REDUX.SYNC.OR`, decoded via a **32-lane warp-register signed LUT** (1 `SHFL.IDX`) + contiguous 3-bit packing (`2.97 µs/exp` at `M=4`).
+     - **`Q2` (Max Speed, `1.97 MiB/slot`, `64.7 µs`):** Q3 W1 + zero-shuffle bit-planar 2-bit W2 (`2.41 µs/exp` at `M=4`), fitting `4,257+` total VRAM slots.
+     - **`Q3` (Fidelity, `2.34 MiB/slot`, `14.68 dB`):** Full 3-bit Lloyd-Max W1+W2 (`2.92 µs/exp` W2 at `M=4`).
+   - **Zero-SMEM `PRMT` Q3 W1 (`q3_verify_w1_sm120`, `q3_prefill_w1_tc16_sm120`):** Replaces shared-memory LUTs with SM 12.0 hardware `__byte_perm` (`0x4E600CD8`, `0x403D3A33`) + coalesced SOA loads (`5.78 µs/exp`, `212.5 GB/s`).
+   - **Warp-Split `(24, U, 1)` Sparse W2:** Splits active post-`clamped_relu2` neurons across 24 warps per expert, cutting `M=4` W2 execution by up to `1.63×`.
+3. **Full-Duplex Exclusive Warm-Victim Dynamic RAM Cache:**
+   - Warm VRAM victims stream out over asynchronous D2H (`max 1 in-flight`, zero `compute_stream` stall) into an exclusive host RAM pool sized with a guaranteed floor (`--ram-min-gb 6.0`, `2,653` `2D-Abs8` / `2,906` `Q2` slots) plus dynamic expansion up to free OS RAM minus `--ram-headroom-gb 2.0`. Whenever system free RAM dips below headroom, surplus slots are trimmed and released back to Windows via `VirtualFree`.
+4. **Split-Wave Verify + Tight Packed Wave Metadata + Lossless `V=65,536` MTP Shortlist:**
+   - During MTP `K=3` verification (`t <= 4`; `K=4` / `M=5` supported opt-in), Wave-1 executes all VRAM-resident 4-bit & warm experts immediately while Wave-2 fetches missing experts in the background.
+   - `pack_verify_meta` packs wave descriptors into a single H2D copy (`moe_launch` `1.46 → 0.63 ms/tok`, `2.3×`), while templated `f16x2` + 5 KB Shared-`X` `mxfp8_gemm_prefill_sm120` pushes `M=2..5` trunk GEMMs to `307–372 GB/s` (`58.3 dB` SQNR).
+   - **Predictive Speculative Routing (`PSR`, `--e8p-psr-scale 0.85`):** Protects top-4 core router choices bit-exact while gently substituting tail ranks (`4..9`) within a confidence-modulated delta (`0.03–0.20`), cutting NVMe stalls by ~60% at `<0.003` nats KL cost.
+5. **VRAM-Resident Layer-Major Prefill + `TC16` Tensor-Core MoE + Warm-Tier Async Prefetch:**
+   - Long prompts (`8,192`-tok windows) keep residual/shared/routing buffers resident on GPU (`d_streams_all`, `d_shared_all`, `d_all_ids/ws`) — eliminating `~23 GB` of pageable PCIe ping-pong and `~2,000` per-chunk sync stalls.
+   - Active experts (`M ≤ 16` token tiles) run on **SM 12.0 Tensor Cores (`mma.sync.m16n8k16`)** for W1 (`mxfp4_prefill_w1_tc16`, `q3_prefill_w1_tc16`) paired with Warp-Split Sparse W2 (`6.33 µs/exp` MXFP4 / `9.28 µs/exp` `2D-Abs8`, **`4.0–4.2×`** faster than `4 × M=4`), while `fetch_experts_mixed` reuses warm RAM experts directly and overlaps next-chunk prefetch — delivering **`483–528 tok/s`** on 6.8K OpenCode prompts and **`57–121 tok/s`** on short warm prompts.
 
 ---
 

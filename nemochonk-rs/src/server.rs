@@ -8,7 +8,7 @@
 //! - Automatic multi-turn KV + 27.7 MB GDP prefix reuse across OpenCode agent turns
 //! - Full CORS support + multi-part `content` arrays (`[{type: "text", text: "..."}]`)
 
-use crate::model::{NemoChonkEngine, PrefixMode, SamplingParams};
+use crate::model::{NemoChonkEngine, PolicyPatch, PrefixMode, SamplingParams};
 use crate::tokenizer::{ChatMessage, ChatPart, ChatToolCall, TekkenTokenizer};
 use crate::vision::{preprocess_image_bytes, ImageInput, PreprocessedImage, VISION_LLM_DIM, VISION_MAX_IMAGE_SIZE};
 use anyhow::Result;
@@ -19,8 +19,12 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
+
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const KV_AUTO_BACKUP_IDLE_SECS: u64 = 45;
+const KV_AUTO_BACKUP_PERIOD_SECS: u64 = 600; // 10-minute periodic dirty backup!
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -151,6 +155,12 @@ struct ControlVectorReq {
     unload: Option<bool>,
 }
 
+#[derive(Deserialize, Default)]
+struct KvRestoreReq {
+    #[serde(default)]
+    id: Option<String>,
+}
+
 fn control_vector_json(engine: &NemoChonkEngine) -> Value {
     if let Some(ref cv) = engine.control_vec {
         json!({
@@ -279,7 +289,7 @@ fn cors_headers(content_type: &str) -> Vec<Header> {
     vec![
         Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()).unwrap(),
         Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
-        Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, POST, OPTIONS"[..]).unwrap(),
+        Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, POST, DELETE, OPTIONS"[..]).unwrap(),
         Header::from_bytes(
             &b"Access-Control-Allow-Headers"[..],
             &b"Content-Type, Authorization, X-Requested-With, Accept"[..],
@@ -712,17 +722,51 @@ pub fn run_server(
     model_name: &str,
     default_thinking: bool,
 ) -> Result<()> {
+    engine.default_thinking = default_thinking;
     let addr = format!("{}:{}", host, port);
     let server = Server::http(&addr).map_err(|e| anyhow::anyhow!("Bind failed on {}: {}", addr, e))?;
     println!(
-        "[nemochonk-rs] OpenAI API listening on http://{}/v1 (model=\"{}\", max_seq_len={}, default_thinking={})",
+        "[nemochonk-rs] OpenAI API listening on http://{}/v1 | Control Panel: http://{}/ui (model=\"{}\", max_seq_len={}, default_thinking={})",
+        addr,
         addr,
         model_name,
         engine.cfg.max_seq_len,
-        if default_thinking { "ON" } else { "OFF" }
+        if engine.default_thinking { "ON" } else { "OFF" }
     );
 
-    for mut req in server.incoming_requests() {
+    let mut last_activity = Instant::now();
+    let mut last_backup_tick = Instant::now();
+
+    loop {
+        let mut req = match server.recv_timeout(Duration::from_secs(2)) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                // Dynamically release spare expert RAM back to the OS within ~2s if another app needs memory!
+                engine.expert_cache.poll_dynamic_ram_budget();
+                // Idle tick: automatic dirty KV backup after 45s idle OR every 10 minutes!
+                if engine.kv_dirty && engine.cached_prefix_len() >= 256 {
+                    let idle_s = last_activity.elapsed().as_secs();
+                    let since_bak = last_backup_tick.elapsed().as_secs();
+                    if idle_s >= KV_AUTO_BACKUP_IDLE_SECS || since_bak >= KV_AUTO_BACKUP_PERIOD_SECS {
+                        let reason = if since_bak >= KV_AUTO_BACKUP_PERIOD_SECS {
+                            "periodic_10m"
+                        } else {
+                            "idle_autosave"
+                        };
+                        if let Err(e) = engine.backup_kv_session(reason) {
+                            eprintln!("[KV Backup] Auto-backup skipped/error: {}", e);
+                        }
+                        last_backup_tick = Instant::now();
+                    }
+                }
+                continue;
+            }
+            Err(e) => {
+                eprintln!("[nemochonk-rs] HTTP accept error: {}", e);
+                continue;
+            }
+        };
+
         let raw_url = req.url().to_string();
         let path = raw_url.split('?').next().unwrap_or(&raw_url);
         let method = req.method().clone();
@@ -736,25 +780,159 @@ pub fn run_server(
             continue;
         }
 
+        if method == Method::Get && (path == "/" || path == "/ui") {
+            let mut r = Response::from_string(DASHBOARD_HTML).with_status_code(StatusCode(200));
+            for h in cors_headers("text/html; charset=utf-8") {
+                r = r.with_header(h);
+            }
+            let _ = req.respond(r);
+            continue;
+        }
+
         if method == Method::Get && path == "/health" {
+            engine.expert_cache.poll_dynamic_ram_budget();
             let (kv_ram_b, kv_swap_b) = engine.kv_archive_stats();
+            let (free_b, tot_b) = engine.ctx.mem_get_info().unwrap_or((0, 0));
+            let (sys_ram_avail_gb, sys_ram_total_gb) = crate::expert_cache::query_system_ram_bytes()
+                .map(|(a, t)| (a as f64 / 1e9, t as f64 / 1e9))
+                .unwrap_or((0.0, 0.0));
             let body = json!({
                 "status": "ok",
                 "model": model_name,
                 "hf_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
                 "max_seq_len": engine.cfg.max_seq_len,
                 "dsa_thresh": engine.cfg.dsa_thresh,
+                "preset": engine.active_preset,
                 "cached_prefix_tokens": engine.cached_prefix_len(),
+                "kv_dirty": engine.kv_dirty,
+                "kv_stash_slots": engine.kv_backup.slot_count(),
+                "kv_stash_mb": (engine.kv_backup.total_bytes() as f64 / 1_048_576.0),
                 "control_vector": control_vector_json(engine),
+                "vision_ready": engine.vision_spec.is_some(),
                 "kv_archive_ram_mb": (kv_ram_b as f64 / 1_048_576.0),
                 "kv_archive_swap_mb": (kv_swap_b as f64 / 1_048_576.0),
+                "vram_free_gb": (free_b as f64 / 1e9),
+                "vram_total_gb": (tot_b as f64 / 1e9),
                 "vram_4b_slots": engine.expert_cache.vram_cap,
                 "vram_warm_slots": engine.expert_cache.e8p_vram_cap,
+                "evict_w2_mode": engine.evict_w2_mode_str(),
                 "ram_slots": engine.expert_cache.ram_cap,
+                "ram_used_slots": engine.expert_cache.stats.ram_used,
+                "ram_used_mb": (engine.expert_cache.ram_used_bytes() as f64 / 1_048_576.0),
+                "ram_budget_mb": (engine.expert_cache.ram_budget_bytes as f64 / 1_048_576.0),
+                "ram_min_gb": engine.expert_cache.ram_min_gb,
+                "ram_headroom_gb": engine.expert_cache.ram_headroom_gb,
+                "ram_exclusive_warm": engine.expert_cache.q3_enabled,
+                "sys_ram_avail_gb": sys_ram_avail_gb,
+                "sys_ram_total_gb": sys_ram_total_gb,
             })
             .to_string();
             let _ = req.respond(make_json_response(body, 200));
             continue;
+        }
+
+        if method == Method::Get && (path == "/v1/policy" || path == "/policy") {
+            let body = serde_json::to_string(&engine.get_policy()).unwrap_or_else(|_| "{}".to_string());
+            let _ = req.respond(make_json_response(body, 200));
+            continue;
+        }
+
+        if method == Method::Post && (path == "/v1/policy" || path == "/policy") {
+            let mut body_str = String::new();
+            let _ = req.as_reader().read_to_string(&mut body_str);
+            let patch: PolicyPatch = match serde_json::from_str(&body_str) {
+                Ok(p) => p,
+                Err(e) => {
+                    let err = json!({"error": {"message": format!("Invalid JSON: {}", e), "type": "invalid_request_error"}});
+                    let _ = req.respond(make_json_response(err.to_string(), 400));
+                    continue;
+                }
+            };
+            match engine.apply_policy(patch) {
+                Ok(pol) => {
+                    let body = serde_json::to_string(&pol).unwrap_or_else(|_| "{}".to_string());
+                    let _ = req.respond(make_json_response(body, 200));
+                }
+                Err(e) => {
+                    let err = json!({"error": {"message": e.to_string(), "type": "invalid_request_error"}});
+                    let _ = req.respond(make_json_response(err.to_string(), 400));
+                }
+            }
+            continue;
+        }
+
+        if method == Method::Get && (path == "/v1/kv/status" || path == "/kv/status") {
+            let body = json!({
+                "active_tokens": engine.cached_prefix_len(),
+                "dirty": engine.kv_dirty,
+                "last_backup_unix": engine.last_kv_backup_unix,
+                "total_mb": (engine.kv_backup.total_bytes() as f64 / 1_048_576.0),
+                "max_slots": engine.kv_backup.max_slots,
+                "slots": engine.kv_backup.list_slots(),
+            })
+            .to_string();
+            let _ = req.respond(make_json_response(body, 200));
+            continue;
+        }
+
+        if method == Method::Post && (path == "/v1/kv/backup" || path == "/kv/backup") {
+            match engine.backup_kv_session("manual_api") {
+                Ok(Some(slot)) => {
+                    last_backup_tick = Instant::now();
+                    let body = json!({"saved": true, "slot": slot}).to_string();
+                    let _ = req.respond(make_json_response(body, 200));
+                }
+                Ok(None) => {
+                    let body = json!({"saved": false, "message": "Session too short (<16 tok) or spilled to >384K swap"}).to_string();
+                    let _ = req.respond(make_json_response(body, 200));
+                }
+                Err(e) => {
+                    let err = json!({"error": {"message": e.to_string(), "type": "server_error"}});
+                    let _ = req.respond(make_json_response(err.to_string(), 500));
+                }
+            }
+            continue;
+        }
+
+        if method == Method::Post && (path == "/v1/kv/restore" || path == "/kv/restore") {
+            let mut body_str = String::new();
+            let _ = req.as_reader().read_to_string(&mut body_str);
+            let parsed: KvRestoreReq = if body_str.trim().is_empty() {
+                KvRestoreReq::default()
+            } else {
+                serde_json::from_str(&body_str).unwrap_or_default()
+            };
+            match engine.restore_kv_session(parsed.id.as_deref()) {
+                Ok(n) => {
+                    let body = json!({"restored": true, "restored_tokens": n}).to_string();
+                    let _ = req.respond(make_json_response(body, 200));
+                }
+                Err(e) => {
+                    let err = json!({"error": {"message": e.to_string(), "type": "invalid_request_error"}});
+                    let _ = req.respond(make_json_response(err.to_string(), 400));
+                }
+            }
+            continue;
+        }
+
+        if method == Method::Delete && (path == "/v1/kv/stash" || path == "/kv/stash") {
+            let removed = engine.kv_backup.clear_all();
+            let body = json!({"removed": removed}).to_string();
+            let _ = req.respond(make_json_response(body, 200));
+            continue;
+        }
+
+        if method == Method::Post && (path == "/v1/shutdown" || path == "/shutdown") {
+            let mut saved_toks = 0usize;
+            if engine.kv_dirty && engine.cached_prefix_len() >= 16 {
+                if let Ok(Some(slot)) = engine.backup_kv_session("pre_shutdown") {
+                    saved_toks = slot.tokens;
+                }
+            }
+            let body = json!({"status": "shutting_down", "kv_saved_tokens": saved_toks}).to_string();
+            let _ = req.respond(make_json_response(body, 200));
+            println!("[nemochonk-rs] Graceful shutdown requested via /v1/shutdown (kv_saved={} tok). Freeing GPU VRAM...", saved_toks);
+            break;
         }
 
         if method == Method::Get && (path == "/v1/models" || path == "/models") {
@@ -941,8 +1119,9 @@ pub fn run_server(
             } else if let Some(ref eff) = parsed.reasoning_effort {
                 !matches!(eff.to_ascii_lowercase().as_str(), "none" | "off" | "disabled")
             } else {
-                default_thinking
+                engine.default_thinking
             };
+            last_activity = Instant::now();
 
             let (prompt_ids, img_spans) = engine.tokenizer.format_chat_v15_multimodal(
                 &chat_msgs,
@@ -1165,6 +1344,7 @@ pub fn run_server(
                 if let Some(old_sc) = prev_cv_scale {
                     let _ = engine.set_control_vector_knob(old_sc, None);
                 }
+                last_activity = Instant::now();
             } else {
                 let mut state = OutputState::new(
                     req_seq,
@@ -1263,6 +1443,7 @@ pub fn run_server(
                 if let Some(old_sc) = prev_cv_scale {
                     let _ = engine.set_control_vector_knob(old_sc, None);
                 }
+                last_activity = Instant::now();
             }
             continue;
         }

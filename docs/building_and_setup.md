@@ -92,8 +92,9 @@ Use the included launcher script to safely back up and patch both files, then st
 ## 5. CLI & Server Reference
 
 ### Subcommands
-- `nemochonk serve` — OpenAI-compatible HTTP/1.1 SSE server (`/health`, `/v1/models`, `/v1/chat/completions`, `GET/POST /v1/control-vector`)
-- `nemochonk generate --chat --prompt "..."` — Single-shot streaming generation
+- `nemochonk serve` — OpenAI-compatible HTTP/1.1 SSE server (`/ui`, `/health`, `/v1/models`, `/v1/chat/completions`, `GET/POST /v1/policy`, `GET /v1/kv/status`, `POST /v1/kv/backup`, `POST /v1/kv/restore`, `DELETE /v1/kv/stash`, `POST /v1/shutdown`, `GET/POST /v1/control-vector`)
+- `nemochonk-tray` — Native pure-Win32 Windows System Tray watchdog (`~420 KB`, zero console window): auto-loads `nemochonk serve` when any watched app in `tray_config.json` runs, flushes dirty KV & unloads after 180s cooldown, and exposes 1-click live presets + left-click `/ui` dashboard (`.\scripts\start_tray.ps1`, optional `-InstallStartup`)
+- `nemochonk generate --chat --prompt "..."` — Single-shot streaming generation (supports repeatable `--image <PATH>`)
 - `nemochonk chat` — Interactive terminal chat
 - `nemochonk bench --tokens 128 --profile` — 4-pass decode + latency profile benchmark
 - `nemochonk bench-ctx --prompt-file <txt> --tokens 64 --json-out curve.json` — Live `4K → 1M` context scaling sweep
@@ -106,15 +107,41 @@ Use the included launcher script to safely back up and patch both files, then st
 | `--max-seq-len` | `1048576` | Max context length (`0` extra VRAM vs 16K!) |
 | `--dsa-thresh` | `16384` | Context length above which Native DSA `top-2048` activates |
 | `--kv-ram-mb` | `1800` | Cold KV RAM budget before spilling to QD=12 `544 B/tok` NVMe swap (`1800 MB` = `0 MB` swap up to `~384K`) |
-| `--evict-q3-ratio` | `0.45` | Fraction of expert VRAM for async On-GPU `Q3-H32-g128` (`0.0` = ultra-low-drift Pure 4-bit) |
-| `--e8p-psr-scale` | `0.85` | PSR bonus multiplier on warm Q3 slots (`1.0` = equal to 4-bit) |
-| `--rs-lrfu` | *auto-on with Q3* | Exact 14,336-expert Router-Shadow LRFU + 32-slot bypass ring |
+| `--evict-q3-ratio` | `0.45` | Fraction of expert VRAM for async On-GPU warm eviction (`0.0` = ultra-fidelity Pure 4-bit) |
+| `--evict-w2-mode` | `2d8` | Warm W2 eviction quantization format: `2d8` (`2.16 MiB`, best KL/slot), `q2` (`1.97 MiB`, max speed/slots), or `q3` (`2.34 MiB`, highest W2 SQNR) |
+| `--ram-min-gb` | `6.0` | Guaranteed floor (GB) for the Exclusive Warm-Victim RAM Cache (`2,653` `2D8` / `2,906` `Q2` slots) |
+| `--ram-headroom-gb` | `2.0` | Target free OS RAM headroom (GB) for dynamic cache expansion & Win32 `VirtualFree` trimming (`0` = static floor only) |
+| `--e8p-psr-scale` | `0.85` | PSR bonus multiplier on warm evicted slots (`1.0` = equal to 4-bit) |
+| `--rs-lrfu` | *auto-on with warm slab* | Exact 14,336-expert Router-Shadow LRFU + 32-slot bypass ring (`1.08×` eviction hysteresis) |
 | `--no-psr` | `false` | Disable Predictive Speculative Routing (exact top-10 routing) |
 | `--compress-trunk` | `false` | Opt-in lossless Huff-MXFP8 trunk (`-437 MB` VRAM → `+88` 4-bit slots; slightly slower prefill) |
-| `--mtp-k` | `3` | MTP speculative draft depth (`0` to disable, `1..=3`) |
-| `--control-vector` | *(none)* | Path to `.safetensors` runtime control vector (see [Control Vectors](control_vectors.md)) |
+| `--mtp-k` | `3` | MTP speculative draft depth (`0` to disable, `1..=4`; `K=3` default) |
+| `--mtp-vocab-limit` | `65536` | Lossless MTP draft LM-head vocabulary shortlist (`0` = full `262,144`) |
+| `--control-vector` | *(none)* | Path to `.gguf` or `.safetensors` runtime control vector (see [Control Vectors](control_vectors.md)) |
 | `--control-vector-scale` | `1.0` | Live steering strength (`0.0` = bypassed) |
 | `--control-vector-layers` | *(all)* | Inclusive physical block range `0..=43`, e.g. `12:34` |
+
+---
+
+## 6. Windows Tray Addon, Live `/ui` Policy & NVMe KV Session Stash
+
+### Native Tray Watchdog (`nemochonk-tray.exe`)
+- Copy [tray_config.example.json](../tray_config.example.json) to `tray_config.json` (created automatically on first launch) and run:
+  ```powershell
+  .\scripts\start_tray.ps1                  # start in system tray
+  .\scripts\start_tray.ps1 -InstallStartup  # also add Windows Startup shortcut
+  ```
+- **Icon Colors:** Gray = Unloaded (`0 MB` VRAM) · Amber = Loading or 180s Grace Cooldown · Green = Ready.
+- **Left-Click:** Opens the built-in dark-mode **`http://127.0.0.1:8000/ui`** Live Policy & KV Stash dashboard.
+- **Right-Click:** Switch lifecycle mode (`Auto` / `Pin Loaded` / `Unload Now`), apply live 1-click presets (`Balanced`, `Max Speed`, `Ultra-Fidelity`, `Bit-Exact`), trigger `Backup KV Session Now`, or edit/reload `tray_config.json`.
+
+### Live Policy API (`GET/POST /v1/policy`)
+- **Zero-latency (`0 ms`) live tweaks:** `psr_enabled`, `psr_protect_k`, `psr_delta*`, `e8p_psr_scale`, `mtp_draft_k`, `mtp_conf_margin`, `lookahead`, `dsa_thresh`, `kv_fp8_k_mode` (`splitzip_256k` / `eager_fp8` / `lossless_bf16`), `kv_ram_mb`, `default_thinking`.
+- **Zero-VRAM-spike in-place slab rebuild (`~50 ms`):** Changing `evict_q3_ratio` or `rs_lrfu` (or switching presets like `balanced` ↔ `ultra_fidelity`) frees and reallocates expert slabs in place **without restarting the server or losing your active KV cache**.
+
+### Multi-Slot NVMe KV + GDP + MTP Session Stash (`.kv_backups/*.nckv`)
+- **Subagent KV Thrash Protection:** Right before a short OpenCode subagent prompt calls `reset_state()`, any active session `≥ 256` tokens is stashed atomically to `.kv_backups/*.nckv` (Zstd-L1, `~50–150 ms`). When the Main Agent resumes, in-RAM header lookup (`<10 µs`) automatically revives the full session — **including pre-`[THINK]` turn-boundary rewind when OpenCode strips `[THINK]...[/THINK]` from history**.
+- **Periodic / Idle / Pre-Unload Persistence:** Dirty sessions auto-backup after **45 s idle** or every **10 minutes** (0 bytes written when clean), and `POST /v1/shutdown` flushes dirty state right before tray unload. Bounded to **6 slots / 4 GB / 24h TTL** with same-conversation in-place deduplication.
 
 ---
 

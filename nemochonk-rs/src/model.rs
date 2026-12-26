@@ -3,9 +3,11 @@
 use crate::control_vector::{parse_layer_range, RuntimeControlVector, SteerMode};
 use crate::cuda::{CUdeviceptr, CudaContext, CudaGraphExec, DeviceBuf, PinnedBuf};
 use crate::expert_cache::{E8pPolicy, TieredExpertCache};
+use crate::kv_backup::{FullSessionSnapshot, KvBackupStore, RewindCheckpointSnap, SessionHeader, StashSlotInfo};
 use crate::kv_cache::{
     KvSwapPool, MqaLayerKv, SeedKvPages, DSA_COARSE_ALPHA, DSA_COARSE_BLK, DSA_COARSE_MAX_CAND_BLOCKS,
-    DSA_IDX_DIM, DSA_TOPK, DSA_VRAM_MAX_TOKENS, HOT_KV_TOKENS, KV_HEAD_DIM, KV_PAGE_TOKENS, KV_V_GROUPS,
+    DSA_IDX_DIM, DSA_TOPK, DSA_VRAM_MAX_TOKENS, FP8_K_DEMOTE_TOKENS, HOT_KV_TOKENS, KV_HEAD_DIM,
+    KV_PAGE_TOKENS, KV_V_GROUPS,
 };
 use crate::loader::{DecodedTrunkTensor, SweetSpotPack};
 use crate::mtp::{LmHeadRef, MtpDrafter};
@@ -16,6 +18,7 @@ use lru::LruCache;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
@@ -23,15 +26,17 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const KERNEL_CU_SRC: &str = include_str!("../kernels/sm120_kernels.cu");
 
 const DIM: usize = 3072;
 const VOCAB_SIZE: usize = 262144;
 const MAX_PREFILL_CHUNK: usize = 128;
-const MAX_SPEC_VERIFY: usize = 4; // 1 + max 3 MTP draft tokens
-const MAX_VERIFY_EXPERTS: usize = 40; // max unique experts across 4 tokens (4 * 10)
+const MAX_SPEC_VERIFY: usize = 5; // 1 + max 4 MTP draft tokens
+const MAX_VERIFY_EXPERTS: usize = 50; // max unique experts across 5 tokens (5 * 10)
+const VER_META_WAVE_BYTES: usize = 2400; // 50*(4+4+20+20) = 2400 B per wave
+const VER_META_LAYER_BYTES: usize = VER_META_WAVE_BYTES * 4; // 9600 B (4 disjoint waves/layer)
 const MAX_PREFIX_CKPTS: usize = 3; // Rolling multi-turn GDP+KV prefix checkpoints (~83 MB max RAM)
 
 #[derive(Clone, Debug)]
@@ -40,6 +45,8 @@ pub struct EngineConfig {
     pub vram_slots: usize,       // 0 = auto-fit with vram_headroom_gb
     pub vram_headroom_gb: f64,
     pub ram_slots: usize,
+    pub ram_min_gb: f64,      // Minimum guaranteed expert RAM cache floor (GB, default 6.0)
+    pub ram_headroom_gb: f64, // Dynamic target free system RAM (GB, default 2.0); 0.0 = static floor/ram_slots
     pub max_seq_len: usize,
     pub dsa_thresh: usize,
     pub kv_ram_mb: usize,
@@ -51,7 +58,7 @@ pub struct EngineConfig {
     pub psr_delta_min: f32,
     pub psr_delta_max: f32,
     pub lookahead: usize, // 0 = off, 1 = L+1, 2 = L+1 & L+2
-    pub mtp_draft_k: usize, // 0 = off, 1..=3 = MTP speculative decoding depth
+    pub mtp_draft_k: usize, // 0 = off, 1..=4 = MTP speculative decoding depth (default 3; 4 = opt-in)
     pub mtp_ram_slots: usize,
     pub mtp_conf_margin: f32, // confidence-gated early stop on logit margin (l1 - l2)
     pub mtp_vocab_limit: usize, // lossless MTP draft shortlist rows (e.g. 65536 -> 4x faster draft LM head, 0 extra VRAM!)
@@ -64,6 +71,7 @@ pub struct EngineConfig {
     pub e8p_promote_hits: u16,
     pub e8p_psr_scale: f32,
     pub evict_q3_ratio: f64, // 0.0 = off; 0.50 = 50% VRAM for on-GPU eviction-quantized Q3-H32-g128 (0 extra SSD!)
+    pub evict_w2_mode: u8,   // 0=Q3 (2.34M), 1=Q2 bit-planar (1.97M, 2 ops), 2=2D-Abs8 bit-planar (2.16M, 12.4dB)
     pub rs_lrfu: bool,       // Exact 14,336-expert Router-Shadow LRFU + 24-slot 4-bit bypass ring!
     pub control_vector: Option<PathBuf>,        // Optional .safetensors runtime steering vector
     pub control_vector_scale: f32,              // Scalar steering knob (0.0 = bypassed, 1.0 = full)
@@ -75,8 +83,10 @@ impl Default for EngineConfig {
         Self {
             model_dir: PathBuf::from("model"),
             vram_slots: 0,
-            vram_headroom_gb: 1.9,
-            ram_slots: 1400, // ~3.74 GB byte-budgeted RAM cache (holds ~1,400 MX4A or ~2,360 E8P!)
+            vram_headroom_gb: 0.65,
+            ram_slots: 1400, // Fallback static cap when ram_min_gb == 0.0 && ram_headroom_gb == 0.0
+            ram_min_gb: 6.0, // Always keep at least 6.0 GB exclusive warm victim RAM cache even under pressure!
+            ram_headroom_gb: 2.0, // Dynamically grow above ram_min_gb while keeping >=2.0 GB OS RAM free!
             max_seq_len: 1_048_576,
             dsa_thresh: 16_384,
             kv_ram_mb: 1800,
@@ -91,7 +101,7 @@ impl Default for EngineConfig {
             mtp_draft_k: 3,
             mtp_ram_slots: 512,
             mtp_conf_margin: 1.5,
-            mtp_vocab_limit: 131072,
+            mtp_vocab_limit: 65536,
             profile: false,
             cuda_graphs: true,
             compress_trunk: false,
@@ -101,6 +111,7 @@ impl Default for EngineConfig {
             e8p_promote_hits: 8,
             e8p_psr_scale: 0.85,
             evict_q3_ratio: 0.45,
+            evict_w2_mode: 2, // Default: 2D-Abs8 (2.50 bpw, 12.2dB W2, 2.16 MiB/slot, KL ~0.008-0.009)
             rs_lrfu: true,
             control_vector: None,
             control_vector_scale: 1.0,
@@ -690,14 +701,14 @@ struct Workspace {
     argmax_idx: DeviceBuf,     // 256 * 4B
     argmax_out: DeviceBuf,     // 4B
     h_argmax_pin: PinnedBuf,   // 4B pinned
-    // Batched speculative verify scratch: [main: 4*384=1536B | la1: 4*128=512B | la2: 4*128=512B] = 2560 B contiguous!
-    verify_mid: DeviceBuf,     // MAX_VERIFY_EXPERTS * 4 * 4096 * 4B (~2.6 MB)
-    d_ver_r_pkt: DeviceBuf,    // 2560 B
-    h_ver_r_pin: PinnedBuf,    // 2560 B pinned
-    d_ver_la_logits: DeviceBuf,// MAX_SPEC_VERIFY * 512 * 2B (4 KB)
-    // 28-layer ring of per-layer verify metadata (4 disjoint quarters x 1600B for Mixed 4b+2b Split-Wave MoE!)
-    d_ver_meta: DeviceBuf,     // 28 * 6400 B
-    h_ver_meta_pin: PinnedBuf, // 28 * 6400 B pinned
+    // Batched speculative verify scratch: [main: 5*384=1920B | la1: 5*128=640B | la2: 5*128=640B] = 3200 B contiguous!
+    verify_mid: DeviceBuf,     // MAX_VERIFY_EXPERTS * 5 * 4096 * 2B (~2.0 MB)
+    d_ver_r_pkt: DeviceBuf,    // 3200 B
+    h_ver_r_pin: PinnedBuf,    // 3200 B pinned
+    d_ver_la_logits: DeviceBuf,// MAX_SPEC_VERIFY * 512 * 2B (5 KB)
+    // 28-layer ring of per-layer verify metadata (4 disjoint quarters x 2400B for Mixed 4b+2b Split-Wave MoE!)
+    d_ver_meta: DeviceBuf,     // 28 * 9600 B
+    h_ver_meta_pin: PinnedBuf, // 28 * 9600 B pinned
     // Batched Top-2 GPU reduction (for MTP draft margin + verify greedy argmax)
     d_top2_v1: DeviceBuf,      // MAX_SPEC_VERIFY * 256 * 4B
     d_top2_i1: DeviceBuf,      // MAX_SPEC_VERIFY * 256 * 4B
@@ -731,7 +742,7 @@ struct GraphCache {
     ver_moe_epi: HashMap<(usize, usize), CudaGraphExec>,
     ver_lm: HashMap<usize, CudaGraphExec>,
     top2: HashMap<(usize, usize), CudaGraphExec>,
-    rollback: [Option<CudaGraphExec>; 3],
+    rollback: [Option<CudaGraphExec>; 4],
     dec_router: HashMap<(usize, u8), CudaGraphExec>,
     dec_body: HashMap<usize, CudaGraphExec>,
     dec_moe_post: HashMap<usize, CudaGraphExec>,
@@ -772,12 +783,12 @@ impl Workspace {
             argmax_idx: ctx.alloc(256 * 4)?,
             argmax_out: ctx.alloc(4)?,
             h_argmax_pin: ctx.alloc_pinned(4)?,
-            verify_mid: ctx.alloc(MAX_VERIFY_EXPERTS * MAX_SPEC_VERIFY * 4096 * 2)?,
-            d_ver_r_pkt: ctx.alloc(2560)?,
-            h_ver_r_pin: ctx.alloc_pinned(2560)?,
+            verify_mid: ctx.alloc((MAX_VERIFY_EXPERTS * MAX_SPEC_VERIFY).max(256) * 4096 * 2)?,
+            d_ver_r_pkt: ctx.alloc(3200)?,
+            h_ver_r_pin: ctx.alloc_pinned(3200)?,
             d_ver_la_logits: ctx.alloc(MAX_SPEC_VERIFY * 512 * 2)?,
-            d_ver_meta: ctx.alloc(28 * 6400)?,
-            h_ver_meta_pin: ctx.alloc_pinned(28 * 6400)?,
+            d_ver_meta: ctx.alloc(28 * VER_META_LAYER_BYTES)?,
+            h_ver_meta_pin: ctx.alloc_pinned(28 * VER_META_LAYER_BYTES)?,
             d_top2_v1: ctx.alloc(MAX_SPEC_VERIFY * 256 * 4)?,
             d_top2_i1: ctx.alloc(MAX_SPEC_VERIFY * 256 * 4)?,
             d_top2_v2: ctx.alloc(MAX_SPEC_VERIFY * 256 * 4)?,
@@ -827,8 +838,79 @@ struct DsaRamStaging {
     h_block_ids_pin: PinnedBuf, // DSA_COARSE_MAX_CAND_BLOCKS * 4 B pinned
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct RuntimePolicy {
+    pub preset: String,
+    pub evict_q3_ratio: f64,
+    pub evict_w2_mode: String,
+    pub rs_lrfu: bool,
+    pub vram_4b_slots: usize,
+    pub vram_q3_slots: usize,
+    pub psr_enabled: bool,
+    pub psr_protect_k: usize,
+    pub psr_delta: f32,
+    pub psr_delta_min: f32,
+    pub psr_delta_max: f32,
+    pub e8p_psr_scale: f32,
+    pub lookahead: usize,
+    pub mtp_draft_k: usize,
+    pub mtp_conf_margin: f32,
+    pub dsa_thresh: usize,
+    pub kv_ram_mb: usize,
+    pub ram_min_gb: f64,
+    pub ram_headroom_gb: f64,
+    pub kv_fp8_k_demote_tokens: usize,
+    pub kv_fp8_k_mode: String,
+    pub default_thinking: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PolicyPatch {
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub evict_q3_ratio: Option<f64>,
+    #[serde(default)]
+    pub evict_w2_mode: Option<String>,
+    #[serde(default)]
+    pub rs_lrfu: Option<bool>,
+    #[serde(default)]
+    pub psr_enabled: Option<bool>,
+    #[serde(default)]
+    pub psr_protect_k: Option<usize>,
+    #[serde(default)]
+    pub psr_delta: Option<f32>,
+    #[serde(default)]
+    pub psr_delta_min: Option<f32>,
+    #[serde(default)]
+    pub psr_delta_max: Option<f32>,
+    #[serde(default)]
+    pub e8p_psr_scale: Option<f32>,
+    #[serde(default)]
+    pub lookahead: Option<usize>,
+    #[serde(default)]
+    pub mtp_draft_k: Option<usize>,
+    #[serde(default)]
+    pub mtp_conf_margin: Option<f32>,
+    #[serde(default)]
+    pub dsa_thresh: Option<usize>,
+    #[serde(default)]
+    pub kv_ram_mb: Option<usize>,
+    #[serde(default)]
+    pub ram_min_gb: Option<f64>,
+    #[serde(default)]
+    pub ram_headroom_gb: Option<f64>,
+    #[serde(default)]
+    pub kv_fp8_k_demote_tokens: Option<usize>,
+    #[serde(default)]
+    pub kv_fp8_k_mode: Option<String>,
+    #[serde(default)]
+    pub default_thinking: Option<bool>,
+}
+
 pub struct NemoChonkEngine {
     pub ctx: Arc<CudaContext>,
+    pack: Arc<SweetSpotPack>,
     pub tokenizer: TekkenTokenizer,
     pub expert_cache: TieredExpertCache,
     pub mtp: Option<MtpDrafter>,
@@ -846,6 +928,11 @@ pub struct NemoChonkEngine {
     dsa_ram_stage: Option<DsaRamStaging>, // Lazy 2-stage coarse->fine RAM k_idx staging (>256K only!)
     pub control_vec: Option<RuntimeControlVector>, // Optional runtime activation steering vector (CUDA-Graph safe!)
     pub vision_spec: Option<VisionSpec>,           // On-demand streaming vision encoder handle (0 MB idle VRAM!)
+    pub kv_backup: KvBackupStore,                  // Multi-slot NVMe KV+GDP stash (subagent + 10m + pre-unload!)
+    pub kv_dirty: bool,
+    pub last_kv_backup_unix: u64,
+    pub active_preset: String,
+    pub default_thinking: bool,
     graphs: GraphCache,
     cur_pos: usize,
     kv_tokens: Vec<u32>,
@@ -999,7 +1086,7 @@ impl NemoChonkEngine {
                 let mut snap_s = Vec::new();
                 let mut snap_conv = Vec::new();
                 if enable_mtp {
-                    for _ in 0..3 {
+                    for _ in 0..4 {
                         snap_s.push(ctx.alloc(24 * 64 * 128 * 4)?);
                         snap_conv.push(ctx.alloc(3 * 16896 * 2)?);
                     }
@@ -1152,10 +1239,12 @@ impl NemoChonkEngine {
 
         let expert_cache = TieredExpertCache::new(
             ctx.clone(),
-            pack,
+            pack.clone(),
             cfg.vram_slots,
             cfg.vram_headroom_gb,
             cfg.ram_slots,
+            cfg.ram_min_gb,
+            cfg.ram_headroom_gb,
             cfg.io_threads,
             cfg.unbuffered_io,
             cfg.psr_enabled,
@@ -1169,6 +1258,7 @@ impl NemoChonkEngine {
             cfg.e8p_promote_hits,
             cfg.e8p_psr_scale,
             cfg.evict_q3_ratio,
+            cfg.evict_w2_mode,
             cfg.rs_lrfu,
         )?;
 
@@ -1176,13 +1266,19 @@ impl NemoChonkEngine {
         let (free_b, tot_b) = ctx.mem_get_info()?;
         if verbose {
             let vram_desc = if expert_cache.q3_enabled {
+                let tier_tag = match expert_cache.q3_w2_mode {
+                    1 => "Q3Q2 [RS-LRFU, Q3W1+Q2W2]",
+                    2 => "Q3D28 [RS-LRFU, Q3W1+2D8W2]",
+                    _ => "Q3 [RS-LRFU, 14.8dB]",
+                };
                 format!(
-                    "{} slots ({}x4b [{}lru+{}by] + {}xQ3 [RS-LRFU, 14.7dB], {:.2} GB)",
+                    "{} slots ({}x4b [{}lru+{}by] + {}x{}, {:.2} GB)",
                     expert_cache.vram_cap + expert_cache.e8p_vram_cap,
                     expert_cache.vram_cap,
                     expert_cache.vram_lru_cap,
                     expert_cache.vram_cap.saturating_sub(expert_cache.vram_lru_cap),
                     expert_cache.e8p_vram_cap,
+                    tier_tag,
                     expert_cache.vram_gb(),
                 )
             } else if expert_cache.e8p_enabled {
@@ -1207,11 +1303,27 @@ impl NemoChonkEngine {
             } else {
                 format!("{} slots ({:.2} GB)", expert_cache.vram_cap, expert_cache.vram_gb())
             };
+            let ram_desc = if expert_cache.ram_headroom_gb > 0.0 {
+                format!(
+                    "{} RAM slots ({}, min {:.1}G + dyn keep >={:.1}G free)",
+                    expert_cache.ram_cap,
+                    if expert_cache.q3_enabled { "excl-D2H-warm" } else { "MX4A" },
+                    expert_cache.ram_min_gb,
+                    expert_cache.ram_headroom_gb
+                )
+            } else {
+                format!(
+                    "{} RAM slots ({}, min {:.1}G)",
+                    expert_cache.ram_cap,
+                    if expert_cache.q3_enabled { "excl-D2H-warm" } else { "MX4A" },
+                    expert_cache.ram_min_gb
+                )
+            };
             println!(
-                "[nemochonk-rs] Ready in {:.2}s! Hot VRAM: {} + {} RAM slots{} | Trunk: {} | Experts: {} | Graphs: {} | VRAM free={:.2}/{:.2} GB",
+                "[nemochonk-rs] Ready in {:.2}s! Hot VRAM: {} + {}{} | Trunk: {} | Experts: {} | Graphs: {} | VRAM free={:.2}/{:.2} GB",
                 t0.elapsed().as_secs_f64(),
                 vram_desc,
-                expert_cache.ram_cap,
+                ram_desc,
                 if mtp.is_some() { format!(" | MTP K={} (E8-4bit, V={})", cfg.mtp_draft_k, mtp_vlen) } else { String::new() },
                 if huff_saved_bytes > 0 { format!("Huff-MXFP8 (-{:.0}MB)", huff_saved_bytes as f64 / 1e6) } else { "MXFP8".to_string() },
                 if expert_cache.is_ans_gpu { "MX4A GPU-rANS (nvCOMP)" } else { "MX4S CPU-Zstd" },
@@ -1266,8 +1378,27 @@ impl NemoChonkEngine {
             }
         }
 
+        let kv_backup = KvBackupStore::open(PathBuf::from(".kv_backups"), 6, 4096, 24);
+        let active_preset = if cfg.evict_q3_ratio == 0.0 && !cfg.psr_enabled {
+            "bit_exact"
+        } else if cfg.evict_q3_ratio == 0.0 {
+            "ultra_fidelity"
+        } else {
+            "balanced"
+        }
+        .to_string();
+        if verbose && kv_backup.slot_count() > 0 {
+            println!(
+                "[nemochonk-rs] KV Stash: {} saved session(s) ({:.1} MB) ready for instant revive in {}",
+                kv_backup.slot_count(),
+                kv_backup.total_bytes() as f64 / 1_048_576.0,
+                kv_backup.dir.display()
+            );
+        }
+
         Ok(Self {
             ctx,
+            pack,
             tokenizer,
             expert_cache,
             mtp,
@@ -1285,6 +1416,11 @@ impl NemoChonkEngine {
             dsa_ram_stage: None,
             control_vec,
             vision_spec,
+            kv_backup,
+            kv_dirty: false,
+            last_kv_backup_unix: 0,
+            active_preset,
+            default_thinking: true,
             graphs: GraphCache::default(),
             cur_pos: 0,
             kv_tokens: Vec::new(),
@@ -1462,17 +1598,519 @@ impl NemoChonkEngine {
         self.kv_tokens.clear();
         self.kv_img_sigs.clear();
         self.prefill_ckpts.clear();
+        self.kv_dirty = false;
         Ok(())
     }
 
-    pub fn encode_images_on_demand(&self, imgs: &[PreprocessedImage]) -> Result<Vec<EncodedImage>> {
+    pub fn get_policy(&self) -> RuntimePolicy {
+        let dem = self.kv_swap.fp8_k_demote_tokens();
+        let mode = if dem <= HOT_KV_TOKENS {
+            "eager_fp8"
+        } else if dem >= 10_000_000 {
+            "lossless_bf16"
+        } else {
+            "splitzip_256k"
+        }
+        .to_string();
+        RuntimePolicy {
+            preset: self.active_preset.clone(),
+            evict_q3_ratio: self.cfg.evict_q3_ratio,
+            evict_w2_mode: self.evict_w2_mode_str().to_string(),
+            rs_lrfu: self.cfg.rs_lrfu || self.cfg.evict_q3_ratio > 0.0,
+            vram_4b_slots: self.expert_cache.vram_cap,
+            vram_q3_slots: self.expert_cache.e8p_vram_cap,
+            psr_enabled: self.cfg.psr_enabled,
+            psr_protect_k: self.cfg.psr_protect_k,
+            psr_delta: self.cfg.psr_delta,
+            psr_delta_min: self.cfg.psr_delta_min,
+            psr_delta_max: self.cfg.psr_delta_max,
+            e8p_psr_scale: self.cfg.e8p_psr_scale,
+            lookahead: self.cfg.lookahead,
+            mtp_draft_k: self.cfg.mtp_draft_k,
+            mtp_conf_margin: self.cfg.mtp_conf_margin,
+            dsa_thresh: self.cfg.dsa_thresh,
+            kv_ram_mb: self.kv_swap.ram_budget_mb(),
+            ram_min_gb: self.cfg.ram_min_gb,
+            ram_headroom_gb: self.cfg.ram_headroom_gb,
+            kv_fp8_k_demote_tokens: dem,
+            kv_fp8_k_mode: mode,
+            default_thinking: self.default_thinking,
+        }
+    }
+
+    pub fn evict_w2_mode_str(&self) -> &'static str {
+        match self.cfg.evict_w2_mode {
+            1 => "q2",
+            2 => "2d8",
+            _ => "q3",
+        }
+    }
+
+    /// Live-update inference policy without restarting the server or losing KV cache!
+    /// - Instant (0 ms) for PSR, MTP, lookahead, DSA threshold, KV quantization mode, thinking toggle.
+    /// - In-place slab rebuild (~50 ms, zero VRAM spike) only when `evict_q3_ratio`, `evict_w2_mode`, or `rs_lrfu` changes.
+    pub fn apply_policy(&mut self, patch: PolicyPatch) -> Result<RuntimePolicy> {
+        let mut target_q3 = self.cfg.evict_q3_ratio;
+        let mut target_w2_mode = self.cfg.evict_w2_mode;
+        let mut target_lrfu = self.cfg.rs_lrfu;
+
+        if let Some(ref preset_raw) = patch.preset {
+            let p = preset_raw.trim().to_ascii_lowercase();
+            match p.as_str() {
+                "balanced" => {
+                    target_q3 = 0.45;
+                    target_w2_mode = 2; // 2D-Abs8 (2.50 bpw, 12.2dB W2, 3,964 slots, KL ~0.008-0.009)
+                    target_lrfu = true;
+                    self.cfg.psr_enabled = true;
+                    self.cfg.psr_protect_k = 4;
+                    self.cfg.psr_delta = 0.12;
+                    self.cfg.psr_delta_min = 0.03;
+                    self.cfg.psr_delta_max = 0.20;
+                    self.cfg.e8p_psr_scale = 0.85;
+                    self.cfg.lookahead = 2;
+                    self.cfg.mtp_draft_k = if self.mtp.is_some() { 3 } else { 0 };
+                    self.cfg.mtp_conf_margin = 1.5;
+                    self.cfg.dsa_thresh = 16_384;
+                    self.kv_swap.set_fp8_k_demote_tokens(FP8_K_DEMOTE_TOKENS);
+                    self.active_preset = "balanced".to_string();
+                }
+                "max_speed" | "fast" | "speed" => {
+                    target_q3 = 0.50;
+                    target_w2_mode = 1; // Bit-Planar Q2 (2.00 bpw, 4,270+ slots, 0.80/2.97 us W2!)
+                    target_lrfu = true;
+                    self.cfg.psr_enabled = true;
+                    self.cfg.psr_protect_k = 2;
+                    self.cfg.psr_delta = 0.18;
+                    self.cfg.psr_delta_min = 0.06;
+                    self.cfg.psr_delta_max = 0.28;
+                    self.cfg.e8p_psr_scale = 0.95;
+                    self.cfg.lookahead = 2;
+                    self.cfg.mtp_draft_k = if self.mtp.is_some() { 3 } else { 0 };
+                    self.cfg.mtp_conf_margin = 1.0;
+                    self.cfg.dsa_thresh = 16_384;
+                    self.kv_swap.set_fp8_k_demote_tokens(HOT_KV_TOKENS);
+                    self.active_preset = "max_speed".to_string();
+                }
+                "ultra_fidelity" | "fidelity" | "quality" => {
+                    target_q3 = 0.0;
+                    target_lrfu = true;
+                    self.cfg.psr_enabled = true;
+                    self.cfg.psr_protect_k = 4;
+                    self.cfg.psr_delta = 0.10;
+                    self.cfg.psr_delta_min = 0.02;
+                    self.cfg.psr_delta_max = 0.16;
+                    self.cfg.e8p_psr_scale = 0.85;
+                    self.cfg.lookahead = 2;
+                    self.cfg.mtp_draft_k = if self.mtp.is_some() { 3 } else { 0 };
+                    self.cfg.mtp_conf_margin = 1.5;
+                    self.cfg.dsa_thresh = 16_384;
+                    self.kv_swap.set_fp8_k_demote_tokens(FP8_K_DEMOTE_TOKENS);
+                    self.active_preset = "ultra_fidelity".to_string();
+                }
+                "bit_exact" | "exact" => {
+                    target_q3 = 0.0;
+                    target_lrfu = true;
+                    self.cfg.psr_enabled = false;
+                    self.cfg.psr_protect_k = 10;
+                    self.cfg.psr_delta = 0.0;
+                    self.cfg.psr_delta_min = 0.0;
+                    self.cfg.psr_delta_max = 0.0;
+                    self.cfg.lookahead = 2;
+                    self.cfg.mtp_draft_k = if self.mtp.is_some() { 3 } else { 0 };
+                    self.cfg.mtp_conf_margin = 1.5;
+                    self.cfg.dsa_thresh = 16_384;
+                    self.kv_swap.set_fp8_k_demote_tokens(1_000_000_000);
+                    self.active_preset = "bit_exact".to_string();
+                }
+                other => {
+                    return Err(anyhow!(
+                        "Unknown preset '{}'. Supported: balanced, max_speed, ultra_fidelity, bit_exact",
+                        other
+                    ));
+                }
+            }
+        } else {
+            self.active_preset = "custom".to_string();
+        }
+
+        if let Some(v) = patch.evict_q3_ratio {
+            target_q3 = if v <= 0.01 { 0.0 } else { v.clamp(0.05, 0.85) };
+        }
+        if let Some(ref wm) = patch.evict_w2_mode {
+            target_w2_mode = match wm.trim().to_ascii_lowercase().as_str() {
+                "q2" | "1" => 1,
+                "2d8" | "d28" | "2" => 2,
+                _ => 0,
+            };
+        }
+        if let Some(v) = patch.rs_lrfu {
+            target_lrfu = v;
+        }
+        if let Some(v) = patch.psr_enabled {
+            self.cfg.psr_enabled = v;
+        }
+        if let Some(v) = patch.psr_protect_k {
+            self.cfg.psr_protect_k = v.clamp(0, 10);
+        }
+        if let Some(v) = patch.psr_delta {
+            self.cfg.psr_delta = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = patch.psr_delta_min {
+            self.cfg.psr_delta_min = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = patch.psr_delta_max {
+            self.cfg.psr_delta_max = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = patch.e8p_psr_scale {
+            self.cfg.e8p_psr_scale = v.clamp(0.1, 1.5);
+        }
+        if let Some(v) = patch.lookahead {
+            self.cfg.lookahead = v.min(2);
+        }
+        if let Some(v) = patch.mtp_draft_k {
+            self.cfg.mtp_draft_k = if self.mtp.is_some() { v.min(4) } else { 0 };
+        }
+        if let Some(v) = patch.mtp_conf_margin {
+            self.cfg.mtp_conf_margin = v.clamp(0.0, 10.0);
+        }
+        if let Some(v) = patch.dsa_thresh {
+            self.cfg.dsa_thresh = v.clamp(2048, self.cfg.max_seq_len);
+        }
+        if let Some(v) = patch.kv_ram_mb {
+            let mb = v.clamp(256, 16384);
+            self.cfg.kv_ram_mb = mb;
+            self.kv_swap.set_ram_budget_mb(mb);
+        }
+        if patch.ram_min_gb.is_some() || patch.ram_headroom_gb.is_some() {
+            if let Some(v) = patch.ram_min_gb {
+                self.cfg.ram_min_gb = v.clamp(0.0, 64.0);
+            }
+            if let Some(v) = patch.ram_headroom_gb {
+                self.cfg.ram_headroom_gb = v.clamp(0.0, 32.0);
+            }
+            self.expert_cache.set_ram_policy(self.cfg.ram_min_gb, self.cfg.ram_headroom_gb);
+        }
+        if let Some(ref mode) = patch.kv_fp8_k_mode {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "eager_fp8" | "fp8" => self.kv_swap.set_fp8_k_demote_tokens(HOT_KV_TOKENS),
+                "lossless_bf16" | "bf16" | "splitzip" => {
+                    self.kv_swap.set_fp8_k_demote_tokens(1_000_000_000)
+                }
+                _ => self.kv_swap.set_fp8_k_demote_tokens(FP8_K_DEMOTE_TOKENS),
+            }
+        }
+        if let Some(v) = patch.kv_fp8_k_demote_tokens {
+            self.kv_swap.set_fp8_k_demote_tokens(v);
+        }
+        if let Some(v) = patch.default_thinking {
+            self.default_thinking = v;
+        }
+
+        self.expert_cache.psr_enabled = self.cfg.psr_enabled;
+        self.expert_cache.psr_protect_k = self.cfg.psr_protect_k;
+        self.expert_cache.psr_delta = self.cfg.psr_delta;
+        self.expert_cache.psr_delta_min = self.cfg.psr_delta_min;
+        self.expert_cache.psr_delta_max = self.cfg.psr_delta_max;
+        self.expert_cache.e8p_psr_scale = self.cfg.e8p_psr_scale;
+
+        let need_slab_rebuild = (target_q3 - self.cfg.evict_q3_ratio).abs() > 1e-4
+            || (target_w2_mode != self.cfg.evict_w2_mode && target_q3 > 0.0)
+            || (target_lrfu != self.cfg.rs_lrfu && target_q3 == 0.0);
+        if need_slab_rebuild {
+            let t0 = Instant::now();
+            self.cfg.evict_q3_ratio = target_q3;
+            self.cfg.evict_w2_mode = target_w2_mode;
+            self.cfg.rs_lrfu = target_lrfu;
+            self.expert_cache.release_for_rebuild();
+            self.expert_cache = TieredExpertCache::new(
+                self.ctx.clone(),
+                self.pack.clone(),
+                self.cfg.vram_slots,
+                self.cfg.vram_headroom_gb,
+                self.cfg.ram_slots,
+                self.cfg.ram_min_gb,
+                self.cfg.ram_headroom_gb,
+                self.cfg.io_threads,
+                self.cfg.unbuffered_io,
+                self.cfg.psr_enabled,
+                self.cfg.psr_protect_k,
+                self.cfg.psr_delta,
+                self.cfg.psr_delta_min,
+                self.cfg.psr_delta_max,
+                self.cfg.e8p_vram_ratio,
+                self.cfg.e8p_rank_thresh,
+                self.cfg.e8p_policy,
+                self.cfg.e8p_promote_hits,
+                self.cfg.e8p_psr_scale,
+                self.cfg.evict_q3_ratio,
+                self.cfg.evict_w2_mode,
+                self.cfg.rs_lrfu,
+            )?;
+            self.graphs = GraphCache::default();
+            println!(
+                "[Policy] Rebuilt expert cache slabs in {:.0}ms (ratio={:.2}, w2={}, 4b={} + warm={} slots, KV preserved at {} tok)",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                self.cfg.evict_q3_ratio,
+                self.evict_w2_mode_str(),
+                self.expert_cache.vram_cap,
+                self.expert_cache.e8p_vram_cap,
+                self.cur_pos,
+            );
+        } else {
+            self.cfg.evict_w2_mode = target_w2_mode;
+        }
+
+        Ok(self.get_policy())
+    }
+
+    /// Snapshot current active KV + GDP + MTP session to `.kv_backups/` on NVMe (~40-150 ms).
+    pub fn backup_kv_session(&mut self, reason: &str) -> Result<Option<StashSlotInfo>> {
+        if self.kv_tokens.len() < 16 {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        self.ctx.sync_compute()?;
+
+        let mut gdp_states = Vec::with_capacity(32);
+        let mut mqa_layers = Vec::with_capacity(8);
+        for b in &self.blocks {
+            match &b.mixer {
+                MixerKind::Gdp(g) => {
+                    let mut s = vec![0u8; g.state_s.len];
+                    g.state_s.copy_to_host(&mut s)?;
+                    let mut c = vec![0u8; g.conv_buf.len];
+                    g.conv_buf.copy_to_host(&mut c)?;
+                    gdp_states.push((s, c));
+                }
+                MixerKind::Mqa(m) => {
+                    let Some(msnap) = m.kv.snapshot_export(self.cur_pos)? else {
+                        return Ok(None);
+                    };
+                    mqa_layers.push(msnap);
+                }
+                MixerKind::None => {}
+            }
+        }
+        let mtp_snap = match &self.mtp {
+            Some(m) => Some(m.snapshot_export()?),
+            None => None,
+        };
+
+        let tail_start = self.kv_tokens.len().saturating_sub(28);
+        let preview_raw = self.tokenizer.decode(&self.kv_tokens[tail_start..], true);
+        let preview: String = preview_raw
+            .replace(['\r', '\n', '\t'], " ")
+            .chars()
+            .take(88)
+            .collect();
+
+        let rewind_ckpt = self.prefill_ckpts.last().and_then(|ck| {
+            let rpos = ck.tokens.len();
+            if rpos >= 16 && rpos < self.kv_tokens.len() && self.kv_tokens.starts_with(&ck.tokens) {
+                let gdp_pairs: Vec<(Vec<u8>, Vec<u8>)> = ck
+                    .gdp_states
+                    .iter()
+                    .zip(ck.gdp_convs.iter())
+                    .map(|(s, c)| (s.clone(), c.clone()))
+                    .collect();
+                Some(RewindCheckpointSnap {
+                    rewind_pos: rpos,
+                    gdp_states: gdp_pairs,
+                    mtp_h_prev: ck.mtp_h_prev.clone(),
+                    mtp_pos: ck.mtp_pos,
+                })
+            } else {
+                None
+            }
+        });
+        let rewind_pos = rewind_ckpt.as_ref().map_or(0, |r| r.rewind_pos);
+
+        let snap = FullSessionSnapshot {
+            header: SessionHeader {
+                id: String::new(),
+                created_unix: 0,
+                updated_unix: 0,
+                cur_pos: self.cur_pos,
+                rewind_pos,
+                preview,
+                img_sigs: self.kv_img_sigs.clone(),
+                tokens: self.kv_tokens.clone(),
+            },
+            gdp_states,
+            mqa_layers,
+            mtp: mtp_snap,
+            rewind_ckpt,
+        };
+        let info = self.kv_backup.save(snap)?;
+        self.kv_dirty = false;
+        self.last_kv_backup_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        println!(
+            "[KV Backup] Saved {} ({} tok, {:.1} MB) in {:.0}ms [reason={}]",
+            info.id,
+            info.tokens,
+            info.file_bytes as f64 / 1_048_576.0,
+            t0.elapsed().as_secs_f64() * 1000.0,
+            reason
+        );
+        Ok(Some(info))
+    }
+
+    /// Restore a saved session snapshot from `.kv_backups/` (by ID or latest if `None`).
+    pub fn restore_kv_session(&mut self, id: Option<&str>) -> Result<usize> {
+        self.restore_kv_session_at(id, false)
+    }
+
+    /// Restore a saved session snapshot from `.kv_backups/`, optionally rewinding directly to its
+    /// pre-`[THINK]` turn-boundary checkpoint (`use_rewind = true`) so OpenCode turns revive even
+    /// when `[THINK]...[/THINK]` was stripped from chat history!
+    pub fn restore_kv_session_at(&mut self, id: Option<&str>, use_rewind: bool) -> Result<usize> {
+        let target_id = match id {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => self
+                .kv_backup
+                .latest_id()
+                .ok_or_else(|| anyhow!("No non-expired KV snapshots available"))?,
+        };
+        let t0 = Instant::now();
+        let snap = self.kv_backup.load(&target_id)?;
+        self.reset_state()?;
+
+        let do_rewind = use_rewind && snap.rewind_ckpt.is_some();
+        let active_gdp = if do_rewind {
+            &snap.rewind_ckpt.as_ref().unwrap().gdp_states
+        } else {
+            &snap.gdp_states
+        };
+        let target_pos = if do_rewind {
+            snap.rewind_ckpt.as_ref().unwrap().rewind_pos
+        } else {
+            snap.header.cur_pos
+        };
+
+        let mut gi = 0usize;
+        let mut mi = 0usize;
+        for b in &mut self.blocks {
+            match &mut b.mixer {
+                MixerKind::Gdp(g) => {
+                    if gi < active_gdp.len() {
+                        g.state_s.copy_from_host(&active_gdp[gi].0)?;
+                        g.conv_buf.copy_from_host(&active_gdp[gi].1)?;
+                    }
+                    gi += 1;
+                }
+                MixerKind::Mqa(m) => {
+                    if mi < snap.mqa_layers.len() {
+                        m.kv.snapshot_import(&snap.mqa_layers[mi])?;
+                        if do_rewind {
+                            m.kv.rewind_to(target_pos)?;
+                        }
+                    }
+                    mi += 1;
+                }
+                MixerKind::None => {}
+            }
+        }
+        if let (Some(m), Some(ref ms)) = (self.mtp.as_mut(), &snap.mtp) {
+            m.snapshot_import(ms)?;
+            if do_rewind {
+                let rc = snap.rewind_ckpt.as_ref().unwrap();
+                if !rc.mtp_h_prev.is_empty() {
+                    m.d_h_prev.copy_from_host(&rc.mtp_h_prev)?;
+                }
+                m.mtp_pos = rc.mtp_pos;
+            }
+        }
+        self.cur_pos = target_pos;
+        self.kv_tokens = snap.header.tokens[..target_pos.min(snap.header.tokens.len())].to_vec();
+        self.kv_img_sigs = snap
+            .header
+            .img_sigs
+            .into_iter()
+            .filter(|(pos, _)| *pos < target_pos)
+            .collect();
+        self.prefill_ckpts.clear();
+        if !do_rewind {
+            if let Some(rc) = snap.rewind_ckpt {
+                let rpos = rc.rewind_pos.min(self.kv_tokens.len());
+                let (gdp_states, gdp_convs): (Vec<_>, Vec<_>) = rc.gdp_states.into_iter().unzip();
+                self.prefill_ckpts.push(PrefixCheckpoint {
+                    tokens: self.kv_tokens[..rpos].to_vec(),
+                    img_sigs: self
+                        .kv_img_sigs
+                        .iter()
+                        .copied()
+                        .filter(|(pos, _)| *pos < rpos)
+                        .collect(),
+                    gdp_states,
+                    gdp_convs,
+                    mtp_h_prev: rc.mtp_h_prev,
+                    mtp_pos: rc.mtp_pos,
+                });
+            }
+        }
+        self.kv_dirty = false;
+        self.ctx.sync_compute()?;
+        println!(
+            "[KV Backup] Restored {} ({} tok{}) in {:.0}ms!",
+            target_id,
+            self.cur_pos,
+            if do_rewind { ", pre-[THINK] rewind" } else { "" },
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(self.cur_pos)
+    }
+
+    pub fn encode_images_on_demand(&mut self, imgs: &[PreprocessedImage]) -> Result<Vec<EncodedImage>> {
         let spec = self.vision_spec.as_ref().ok_or_else(|| {
             anyhow!("Vision encoder weights (vision_mxfp8.zstpack) are not present in model_dir")
-        })?;
+        })?.clone();
         if imgs.is_empty() {
             return Ok(Vec::new());
         }
-        encode_preprocessed_on_demand(&self.ctx, spec, imgs)
+        // Dynamic idle-VRAM borrowing guard: if expert slabs borrowed VRAM leaving <900 MB free,
+        // transiently release the expert slabs during the ~100ms vision pass and restore them cleanly!
+        let (free_b, _) = self.ctx.mem_get_info()?;
+        if free_b < 900_000_000 {
+            let t0 = Instant::now();
+            self.expert_cache.release_for_rebuild();
+            let enc_res = encode_preprocessed_on_demand(&self.ctx, &spec, imgs);
+            let rebuild_res = TieredExpertCache::new(
+                self.ctx.clone(),
+                self.pack.clone(),
+                self.cfg.vram_slots,
+                self.cfg.vram_headroom_gb,
+                self.cfg.ram_slots,
+                self.cfg.ram_min_gb,
+                self.cfg.ram_headroom_gb,
+                self.cfg.io_threads,
+                self.cfg.unbuffered_io,
+                self.cfg.psr_enabled,
+                self.cfg.psr_protect_k,
+                self.cfg.psr_delta,
+                self.cfg.psr_delta_min,
+                self.cfg.psr_delta_max,
+                self.cfg.e8p_vram_ratio,
+                self.cfg.e8p_rank_thresh,
+                self.cfg.e8p_policy,
+                self.cfg.e8p_promote_hits,
+                self.cfg.e8p_psr_scale,
+                self.cfg.evict_q3_ratio,
+                self.cfg.evict_w2_mode,
+                self.cfg.rs_lrfu,
+            );
+            self.expert_cache = rebuild_res?;
+            self.graphs = GraphCache::default();
+            println!(
+                "[Vision] Transiently released & restored expert slabs around vision encode ({:.0}ms total)",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            enc_res
+        } else {
+            encode_preprocessed_on_demand(&self.ctx, &spec, imgs)
+        }
     }
 
     fn img_sigs_match_prefix(
@@ -1525,6 +2163,9 @@ impl NemoChonkEngine {
         }
         if let Some(idx) = self.find_best_checkpoint(prompt_ids, img_sigs) {
             return self.prefill_ckpts[idx].tokens.len();
+        }
+        if let Some((_, n, _)) = self.kv_backup.find_best_prefix_match(prompt_ids, img_sigs) {
+            return n;
         }
         0
     }
@@ -1616,7 +2257,7 @@ impl NemoChonkEngine {
 
     fn rollback_gdp_to_step(&mut self, step_idx: usize) -> Result<()> {
         let st = self.ctx.compute_stream;
-        if self.cfg.cuda_graphs && step_idx < 3 {
+        if self.cfg.cuda_graphs && step_idx < 4 {
             if let Some(g) = &self.graphs.rollback[step_idx] {
                 return g.launch(st);
             }
@@ -1840,7 +2481,7 @@ impl NemoChonkEngine {
             &mut wt_p as *mut _ as *mut c_void,
             &mut part_p as *mut _ as *mut c_void,
         ];
-        unsafe { self.ctx.launch(self.ctx.k.mxfp4_moe_w2, (48, 10, 1), (256, 1, 1), 0, st, &mut args2)?; }
+        unsafe { self.ctx.launch(self.ctx.k.mxfp4_moe_w2, (3, 10, 1), (128, 1, 1), 0, st, &mut args2)?; }
 
         let mut en_p = moe.exp_norm.ptr;
         let mut mn_p = self.ws.moe_normed.ptr;
@@ -1937,15 +2578,17 @@ impl NemoChonkEngine {
                 let mut csn0 = g.snap_conv[0].ptr;
                 let mut csn1 = g.snap_conv[1].ptr;
                 let mut csn2 = g.snap_conv[2].ptr;
+                let mut csn3 = g.snap_conv[3].ptr;
                 let mut q_p  = self.ws.gdp_qkv.ptr;
                 let mut t_i  = t as i32;
-                let mut a_conv: [*mut c_void; 8] = [
+                let mut a_conv: [*mut c_void; 9] = [
                     &mut pr_p as *mut _ as *mut c_void,
                     &mut cw_p as *mut _ as *mut c_void,
                     &mut cb_p as *mut _ as *mut c_void,
                     &mut csn0 as *mut _ as *mut c_void,
                     &mut csn1 as *mut _ as *mut c_void,
                     &mut csn2 as *mut _ as *mut c_void,
+                    &mut csn3 as *mut _ as *mut c_void,
                     &mut q_p  as *mut _ as *mut c_void,
                     &mut t_i  as *mut _ as *mut c_void,
                 ];
@@ -1955,15 +2598,17 @@ impl NemoChonkEngine {
                 let mut ssn0 = g.snap_s[0].ptr;
                 let mut ssn1 = g.snap_s[1].ptr;
                 let mut ssn2 = g.snap_s[2].ptr;
+                let mut ssn3 = g.snap_s[3].ptr;
                 let mut al_p = g.a_log.ptr;
                 let mut dt_p = g.dt_bias.ptr;
                 let mut on_p = g.o_norm.ptr;
                 let mut o_p  = self.ws.gdp_out.ptr;
-                let mut a_step: [*mut c_void; 11] = [
+                let mut a_step: [*mut c_void; 12] = [
                     &mut s_p  as *mut _ as *mut c_void,
                     &mut ssn0 as *mut _ as *mut c_void,
                     &mut ssn1 as *mut _ as *mut c_void,
                     &mut ssn2 as *mut _ as *mut c_void,
+                    &mut ssn3 as *mut _ as *mut c_void,
                     &mut q_p  as *mut _ as *mut c_void,
                     &mut pr_p as *mut _ as *mut c_void,
                     &mut al_p as *mut _ as *mut c_void,
@@ -2038,77 +2683,40 @@ impl NemoChonkEngine {
         Ok(())
     }
 
-    fn launch_verify_wave(
-        &self,
+    #[inline]
+    fn pack_verify_meta(
+        hp: *mut u8,
         wave: &[(usize, i32)],
         tok_cnt: &[i32],
         tok_ids: &[i32],
         tok_ws: &[f32],
-        slot_off: usize,
-    ) -> Result<()> {
+    ) -> (usize, usize, usize, usize) {
         let w_len = wave.len();
-        if w_len == 0 {
-            return Ok(());
-        }
-        let st = self.ctx.compute_stream;
-        let hp = unsafe { self.ws.h_ver_meta_pin.ptr.add(slot_off) };
+        let off_cnt  = (w_len * 4 + 15) & !15;
+        let off_tids = off_cnt + ((w_len * 4 + 15) & !15);
+        let off_tws  = off_tids + ((w_len * MAX_SPEC_VERIFY * 4 + 15) & !15);
+        let total    = off_tws + ((w_len * MAX_SPEC_VERIFY * 4 + 15) & !15);
         unsafe {
             let sl_dst = hp as *mut i32;
-            let cn_dst = hp.add(160) as *mut i32;
-            let ti_dst = hp.add(320) as *mut i32;
-            let tw_dst = hp.add(960) as *mut f32;
+            let cn_dst = hp.add(off_cnt) as *mut i32;
+            let ti_dst = hp.add(off_tids) as *mut i32;
+            let tw_dst = hp.add(off_tws) as *mut f32;
             for (wi, &(orig_u, vsl)) in wave.iter().enumerate() {
                 *sl_dst.add(wi) = vsl;
                 *cn_dst.add(wi) = tok_cnt[orig_u];
-                std::ptr::copy_nonoverlapping(tok_ids.as_ptr().add(orig_u * 4), ti_dst.add(wi * 4), 4);
-                std::ptr::copy_nonoverlapping(tok_ws.as_ptr().add(orig_u * 4), tw_dst.add(wi * 4), 4);
+                std::ptr::copy_nonoverlapping(
+                    tok_ids.as_ptr().add(orig_u * MAX_SPEC_VERIFY),
+                    ti_dst.add(wi * MAX_SPEC_VERIFY),
+                    MAX_SPEC_VERIFY,
+                );
+                std::ptr::copy_nonoverlapping(
+                    tok_ws.as_ptr().add(orig_u * MAX_SPEC_VERIFY),
+                    tw_dst.add(wi * MAX_SPEC_VERIFY),
+                    MAX_SPEC_VERIFY,
+                );
             }
         }
-        self.ws.d_ver_meta.copy_from_host_async_at(slot_off, hp, 1600, st)?;
-
-        let d_slots = self.ws.d_ver_meta.byte_ptr(slot_off);
-        let d_cnt   = self.ws.d_ver_meta.byte_ptr(slot_off + 160);
-        let d_tids  = self.ws.d_ver_meta.byte_ptr(slot_off + 320);
-        let d_tws   = self.ws.d_ver_meta.byte_ptr(slot_off + 960);
-
-        self.launch_verify_wave_raw(w_len, d_slots, d_cnt, d_tids, d_tws, self.ws.moe_gd.ptr, self.ws.moe_acc.ptr)
-    }
-
-    fn launch_verify_wave_ptrs(
-        &self,
-        wave: &[(usize, i32)],
-        tok_cnt: &[i32],
-        tok_ids: &[i32],
-        tok_ws: &[f32],
-        slot_off: usize,
-        z_all_ptr: CUdeviceptr,
-        acc_all_ptr: CUdeviceptr,
-    ) -> Result<()> {
-        let w_len = wave.len();
-        if w_len == 0 {
-            return Ok(());
-        }
-        let st = self.ctx.compute_stream;
-        let hp = unsafe { self.ws.h_ver_meta_pin.ptr.add(slot_off) };
-        unsafe {
-            let sl_dst = hp as *mut i32;
-            let cn_dst = hp.add(160) as *mut i32;
-            let ti_dst = hp.add(320) as *mut i32;
-            let tw_dst = hp.add(960) as *mut f32;
-            for (wi, &(orig_u, vsl)) in wave.iter().enumerate() {
-                *sl_dst.add(wi) = vsl;
-                *cn_dst.add(wi) = tok_cnt[orig_u];
-                std::ptr::copy_nonoverlapping(tok_ids.as_ptr().add(orig_u * 4), ti_dst.add(wi * 4), 4);
-                std::ptr::copy_nonoverlapping(tok_ws.as_ptr().add(orig_u * 4), tw_dst.add(wi * 4), 4);
-            }
-        }
-        self.ws.d_ver_meta.copy_from_host_async_at(slot_off, hp, 1600, st)?;
-
-        let d_slots = self.ws.d_ver_meta.byte_ptr(slot_off);
-        let d_cnt   = self.ws.d_ver_meta.byte_ptr(slot_off + 160);
-        let d_tids  = self.ws.d_ver_meta.byte_ptr(slot_off + 320);
-        let d_tws   = self.ws.d_ver_meta.byte_ptr(slot_off + 960);
-        self.launch_verify_wave_raw(w_len, d_slots, d_cnt, d_tids, d_tws, z_all_ptr, acc_all_ptr)
+        (off_cnt, off_tids, off_tws, total)
     }
 
     fn launch_verify_wave_raw(
@@ -2154,44 +2762,22 @@ impl NemoChonkEngine {
             &mut tw_p as *mut _ as *mut c_void,
             &mut acc_p as *mut _ as *mut c_void,
         ];
-        unsafe { self.ctx.launch(self.ctx.k.mxfp4_verify_w2_v3, (24, w_len as u32, 1), (256, 1, 1), 0, st, &mut a2)?; }
+        unsafe { self.ctx.launch(self.ctx.k.mxfp4_verify_w2_sparse, (3, w_len as u32, 2), (128, 1, 1), 0, st, &mut a2)?; }
         Ok(())
     }
 
-    fn launch_verify_wave_q3(
+    fn launch_verify_wave_q3_raw(
         &self,
-        wave: &[(usize, i32)],
-        tok_cnt: &[i32],
-        tok_ids: &[i32],
-        tok_ws: &[f32],
-        slot_off: usize,
+        w_len: usize,
+        d_slots: CUdeviceptr,
+        d_cnt: CUdeviceptr,
+        d_tids: CUdeviceptr,
+        d_tws: CUdeviceptr,
+        z_all_ptr: CUdeviceptr,
+        acc_all_ptr: CUdeviceptr,
     ) -> Result<()> {
-        let w_len = wave.len();
-        if w_len == 0 {
-            return Ok(());
-        }
         let st = self.ctx.compute_stream;
-        let hp = unsafe { self.ws.h_ver_meta_pin.ptr.add(slot_off) };
-        unsafe {
-            let sl_dst = hp as *mut i32;
-            let cn_dst = hp.add(160) as *mut i32;
-            let ti_dst = hp.add(320) as *mut i32;
-            let tw_dst = hp.add(960) as *mut f32;
-            for (wi, &(orig_u, vsl)) in wave.iter().enumerate() {
-                *sl_dst.add(wi) = vsl;
-                *cn_dst.add(wi) = tok_cnt[orig_u];
-                std::ptr::copy_nonoverlapping(tok_ids.as_ptr().add(orig_u * 4), ti_dst.add(wi * 4), 4);
-                std::ptr::copy_nonoverlapping(tok_ws.as_ptr().add(orig_u * 4), tw_dst.add(wi * 4), 4);
-            }
-        }
-        self.ws.d_ver_meta.copy_from_host_async_at(slot_off, hp, 1600, st)?;
-
-        let d_slots = self.ws.d_ver_meta.byte_ptr(slot_off);
-        let d_cnt   = self.ws.d_ver_meta.byte_ptr(slot_off + 160);
-        let d_tids  = self.ws.d_ver_meta.byte_ptr(slot_off + 320);
-        let d_tws   = self.ws.d_ver_meta.byte_ptr(slot_off + 960);
-
-        let mut za_p = self.ws.moe_gd.ptr;
+        let mut za_p = z_all_ptr;
         let mut w1_p = self.expert_cache.q3_w1_slab.as_ref().unwrap().ptr;
         let mut s1_p = self.expert_cache.q3_s1_slab.as_ref().unwrap().ptr;
         let mut sl_p = d_slots;
@@ -2212,7 +2798,7 @@ impl NemoChonkEngine {
         let mut w2_p = self.expert_cache.q3_w2_slab.as_ref().unwrap().ptr;
         let mut s2_p = self.expert_cache.q3_s2_slab.as_ref().unwrap().ptr;
         let mut tw_p = d_tws;
-        let mut acc_p = self.ws.moe_acc.ptr;
+        let mut acc_p = acc_all_ptr;
         let mut a2: [*mut c_void; 8] = [
             &mut mid_p as *mut _ as *mut c_void,
             &mut w2_p as *mut _ as *mut c_void,
@@ -2223,44 +2809,27 @@ impl NemoChonkEngine {
             &mut tw_p as *mut _ as *mut c_void,
             &mut acc_p as *mut _ as *mut c_void,
         ];
-        unsafe { self.ctx.launch(self.ctx.k.q3_verify_w2, (24, w_len as u32, 1), (256, 1, 1), 0, st, &mut a2)?; }
+        let w2_fn = match self.expert_cache.q3_w2_mode {
+            1 => self.ctx.k.q3q2_verify_w2,
+            2 => self.ctx.k.q3d28_verify_w2,
+            _ => self.ctx.k.q3_verify_w2,
+        };
+        unsafe { self.ctx.launch(w2_fn, (24, w_len as u32, 1), (128, 1, 1), 0, st, &mut a2)?; }
         Ok(())
     }
 
-    fn launch_verify_wave_e8p(
+    fn launch_verify_wave_e8p_raw(
         &self,
-        wave: &[(usize, i32)],
-        tok_cnt: &[i32],
-        tok_ids: &[i32],
-        tok_ws: &[f32],
-        slot_off: usize,
+        w_len: usize,
+        d_slots: CUdeviceptr,
+        d_cnt: CUdeviceptr,
+        d_tids: CUdeviceptr,
+        d_tws: CUdeviceptr,
+        z_all_ptr: CUdeviceptr,
+        acc_all_ptr: CUdeviceptr,
     ) -> Result<()> {
-        let w_len = wave.len();
-        if w_len == 0 {
-            return Ok(());
-        }
         let st = self.ctx.compute_stream;
-        let hp = unsafe { self.ws.h_ver_meta_pin.ptr.add(slot_off) };
-        unsafe {
-            let sl_dst = hp as *mut i32;
-            let cn_dst = hp.add(160) as *mut i32;
-            let ti_dst = hp.add(320) as *mut i32;
-            let tw_dst = hp.add(960) as *mut f32;
-            for (wi, &(orig_u, vsl)) in wave.iter().enumerate() {
-                *sl_dst.add(wi) = vsl;
-                *cn_dst.add(wi) = tok_cnt[orig_u];
-                std::ptr::copy_nonoverlapping(tok_ids.as_ptr().add(orig_u * 4), ti_dst.add(wi * 4), 4);
-                std::ptr::copy_nonoverlapping(tok_ws.as_ptr().add(orig_u * 4), tw_dst.add(wi * 4), 4);
-            }
-        }
-        self.ws.d_ver_meta.copy_from_host_async_at(slot_off, hp, 1600, st)?;
-
-        let d_slots = self.ws.d_ver_meta.byte_ptr(slot_off);
-        let d_cnt   = self.ws.d_ver_meta.byte_ptr(slot_off + 160);
-        let d_tids  = self.ws.d_ver_meta.byte_ptr(slot_off + 320);
-        let d_tws   = self.ws.d_ver_meta.byte_ptr(slot_off + 960);
-
-        let mut za_p = self.ws.moe_gd.ptr;
+        let mut za_p = z_all_ptr;
         let mut w1_p = self.expert_cache.e8p_w1_slab.as_ref().unwrap().ptr;
         let mut s1_p = self.expert_cache.e8p_s1_slab.as_ref().unwrap().ptr;
         let mut cb_p = self.expert_cache.e8p_cb_gpu.as_ref().unwrap().ptr;
@@ -2283,7 +2852,7 @@ impl NemoChonkEngine {
         let mut w2_p = self.expert_cache.e8p_w2_slab.as_ref().unwrap().ptr;
         let mut s2_p = self.expert_cache.e8p_s2_slab.as_ref().unwrap().ptr;
         let mut tw_p = d_tws;
-        let mut acc_p = self.ws.moe_acc.ptr;
+        let mut acc_p = acc_all_ptr;
         let mut a2: [*mut c_void; 9] = [
             &mut mid_p as *mut _ as *mut c_void,
             &mut w2_p as *mut _ as *mut c_void,
@@ -2308,6 +2877,29 @@ impl NemoChonkEngine {
         slot_off_4b: usize,
         slot_off_2b: usize,
     ) -> Result<()> {
+        self.launch_verify_wave_mixed_ptrs(
+            wave,
+            tok_cnt,
+            tok_ids,
+            tok_ws,
+            slot_off_4b,
+            slot_off_2b,
+            self.ws.moe_gd.ptr,
+            self.ws.moe_acc.ptr,
+        )
+    }
+
+    fn launch_verify_wave_mixed_ptrs(
+        &self,
+        wave: &[(usize, i32, bool)],
+        tok_cnt: &[i32],
+        tok_ids: &[i32],
+        tok_ws: &[f32],
+        slot_off_4b: usize,
+        _slot_off_2b: usize,
+        z_all_ptr: CUdeviceptr,
+        acc_all_ptr: CUdeviceptr,
+    ) -> Result<()> {
         if wave.is_empty() {
             return Ok(());
         }
@@ -2324,15 +2916,179 @@ impl NemoChonkEngine {
                 n4 += 1;
             }
         }
+        // Pack BOTH 4b and Q3/E8P sub-waves back-to-back into a single tight H2D transfer!
+        let st = self.ctx.compute_stream;
+        let hp_base = unsafe { self.ws.h_ver_meta_pin.ptr.add(slot_off_4b) };
+        let (off4_cnt, off4_tids, off4_tws, tot4) = if n4 > 0 {
+            Self::pack_verify_meta(hp_base, &w4[..n4], tok_cnt, tok_ids, tok_ws)
+        } else {
+            (0, 0, 0, 0)
+        };
+        let off2_base = slot_off_4b + tot4;
+        let (off2_cnt, off2_tids, off2_tws, tot2) = if n2 > 0 {
+            Self::pack_verify_meta(unsafe { hp_base.add(tot4) }, &w2[..n2], tok_cnt, tok_ids, tok_ws)
+        } else {
+            (0, 0, 0, 0)
+        };
+        self.ws.d_ver_meta.copy_from_host_async_at(slot_off_4b, hp_base, tot4 + tot2, st)?;
+
         if n4 > 0 {
-            self.launch_verify_wave(&w4[..n4], tok_cnt, tok_ids, tok_ws, slot_off_4b)?;
+            self.launch_verify_wave_raw(
+                n4,
+                self.ws.d_ver_meta.byte_ptr(slot_off_4b),
+                self.ws.d_ver_meta.byte_ptr(slot_off_4b + off4_cnt),
+                self.ws.d_ver_meta.byte_ptr(slot_off_4b + off4_tids),
+                self.ws.d_ver_meta.byte_ptr(slot_off_4b + off4_tws),
+                z_all_ptr,
+                acc_all_ptr,
+            )?;
         }
         if n2 > 0 {
+            let d_sl = self.ws.d_ver_meta.byte_ptr(off2_base);
+            let d_cn = self.ws.d_ver_meta.byte_ptr(off2_base + off2_cnt);
+            let d_ti = self.ws.d_ver_meta.byte_ptr(off2_base + off2_tids);
+            let d_tw = self.ws.d_ver_meta.byte_ptr(off2_base + off2_tws);
             if self.expert_cache.q3_enabled {
-                self.launch_verify_wave_q3(&w2[..n2], tok_cnt, tok_ids, tok_ws, slot_off_2b)?;
+                self.launch_verify_wave_q3_raw(n2, d_sl, d_cn, d_ti, d_tw, z_all_ptr, acc_all_ptr)?;
             } else {
-                self.launch_verify_wave_e8p(&w2[..n2], tok_cnt, tok_ids, tok_ws, slot_off_2b)?;
+                self.launch_verify_wave_e8p_raw(n2, d_sl, d_cn, d_ti, d_tw, z_all_ptr, acc_all_ptr)?;
             }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn pack_prefill16_meta(
+        hp: *mut u8,
+        wave: &[(usize, i32)],
+        tok_cnt: &[i32],
+        tok_ids: &[i32],
+        tok_ws: &[f32],
+    ) -> (usize, usize, usize, usize) {
+        const M_PF: usize = 16;
+        let w_len = wave.len();
+        let off_cnt  = (w_len * 4 + 15) & !15;
+        let off_tids = off_cnt + ((w_len * 4 + 15) & !15);
+        let off_tws  = off_tids + ((w_len * M_PF * 4 + 15) & !15);
+        let total    = off_tws + ((w_len * M_PF * 4 + 15) & !15);
+        unsafe {
+            let sl_dst = hp as *mut i32;
+            let cn_dst = hp.add(off_cnt) as *mut i32;
+            let ti_dst = hp.add(off_tids) as *mut i32;
+            let tw_dst = hp.add(off_tws) as *mut f32;
+            for (wi, &(orig_u, vsl)) in wave.iter().enumerate() {
+                *sl_dst.add(wi) = vsl;
+                *cn_dst.add(wi) = tok_cnt[orig_u];
+                std::ptr::copy_nonoverlapping(tok_ids.as_ptr().add(orig_u * M_PF), ti_dst.add(wi * M_PF), M_PF);
+                std::ptr::copy_nonoverlapping(tok_ws.as_ptr().add(orig_u * M_PF), tw_dst.add(wi * M_PF), M_PF);
+            }
+        }
+        (off_cnt, off_tids, off_tws, total)
+    }
+
+    /// Batched M<=16 Tensor-Core Prefill W1 + Warp-Split Sparse W2 (max U=16 entries per wave -> 256 token-expert pairs).
+    /// Reads each expert's W1/W2 ONCE across up to 16 tokens (3.2x less GDDR7 traffic than chunks(5)!).
+    fn launch_prefill16_wave_mixed_ptrs(
+        &self,
+        wave: &[(usize, i32, bool)],
+        tok_cnt: &[i32],
+        tok_ids: &[i32],
+        tok_ws: &[f32],
+        slot_off: usize,
+        z_all_ptr: CUdeviceptr,
+        acc_all_ptr: CUdeviceptr,
+    ) -> Result<()> {
+        if wave.is_empty() {
+            return Ok(());
+        }
+        let mut w4 = [(0usize, 0i32); 16];
+        let mut w2 = [(0usize, 0i32); 16];
+        let mut n4 = 0usize;
+        let mut n2 = 0usize;
+        for &(orig_u, vsl, is_q3) in wave {
+            if is_q3 {
+                w2[n2] = (orig_u, vsl);
+                n2 += 1;
+            } else {
+                w4[n4] = (orig_u, vsl);
+                n4 += 1;
+            }
+        }
+        let st = self.ctx.compute_stream;
+        let hp_base = unsafe { self.ws.h_ver_meta_pin.ptr.add(slot_off) };
+        let (off4_cnt, off4_tids, off4_tws, tot4) = if n4 > 0 {
+            Self::pack_prefill16_meta(hp_base, &w4[..n4], tok_cnt, tok_ids, tok_ws)
+        } else {
+            (0, 0, 0, 0)
+        };
+        let off2_base = slot_off + tot4;
+        let (off2_cnt, off2_tids, off2_tws, tot2) = if n2 > 0 {
+            Self::pack_prefill16_meta(unsafe { hp_base.add(tot4) }, &w2[..n2], tok_cnt, tok_ids, tok_ws)
+        } else {
+            (0, 0, 0, 0)
+        };
+        self.ws.d_ver_meta.copy_from_host_async_at(slot_off, hp_base, tot4 + tot2, st)?;
+
+        if n4 > 0 {
+            let mut za_p = z_all_ptr;
+            let mut w1_p = self.expert_cache.w1_slab.ptr;
+            let mut s1_p = self.expert_cache.s1_slab.ptr;
+            let mut sl_p = self.ws.d_ver_meta.byte_ptr(slot_off);
+            let mut cn_p = self.ws.d_ver_meta.byte_ptr(slot_off + off4_cnt);
+            let mut ti_p = self.ws.d_ver_meta.byte_ptr(slot_off + off4_tids);
+            let mut mid_p = self.ws.verify_mid.ptr;
+            let mut a1: [*mut c_void; 7] = [
+                &mut za_p as *mut _ as *mut c_void, &mut w1_p as *mut _ as *mut c_void,
+                &mut s1_p as *mut _ as *mut c_void, &mut sl_p as *mut _ as *mut c_void,
+                &mut cn_p as *mut _ as *mut c_void, &mut ti_p as *mut _ as *mut c_void,
+                &mut mid_p as *mut _ as *mut c_void,
+            ];
+            unsafe { self.ctx.launch(self.ctx.k.mxfp4_prefill_w1_tc16, (64, n4 as u32, 1), (128, 1, 1), 0, st, &mut a1)?; }
+
+            let mut w2_p = self.expert_cache.w2_slab.ptr;
+            let mut s2_p = self.expert_cache.s2_slab.ptr;
+            let mut tw_p = self.ws.d_ver_meta.byte_ptr(slot_off + off4_tws);
+            let mut acc_p = acc_all_ptr;
+            let mut a2: [*mut c_void; 8] = [
+                &mut mid_p as *mut _ as *mut c_void, &mut w2_p as *mut _ as *mut c_void,
+                &mut s2_p as *mut _ as *mut c_void, &mut sl_p as *mut _ as *mut c_void,
+                &mut cn_p as *mut _ as *mut c_void, &mut ti_p as *mut _ as *mut c_void,
+                &mut tw_p as *mut _ as *mut c_void, &mut acc_p as *mut _ as *mut c_void,
+            ];
+            unsafe { self.ctx.launch(self.ctx.k.mxfp4_prefill_w2_sparse16, (12, n4 as u32, 1), (128, 1, 1), 0, st, &mut a2)?; }
+        }
+        if n2 > 0 {
+            let mut za_p = z_all_ptr;
+            let mut w1_p = self.expert_cache.q3_w1_slab.as_ref().unwrap().ptr;
+            let mut s1_p = self.expert_cache.q3_s1_slab.as_ref().unwrap().ptr;
+            let mut sl_p = self.ws.d_ver_meta.byte_ptr(off2_base);
+            let mut cn_p = self.ws.d_ver_meta.byte_ptr(off2_base + off2_cnt);
+            let mut ti_p = self.ws.d_ver_meta.byte_ptr(off2_base + off2_tids);
+            let mut mid_p = self.ws.verify_mid.ptr;
+            let mut a1: [*mut c_void; 7] = [
+                &mut za_p as *mut _ as *mut c_void, &mut w1_p as *mut _ as *mut c_void,
+                &mut s1_p as *mut _ as *mut c_void, &mut sl_p as *mut _ as *mut c_void,
+                &mut cn_p as *mut _ as *mut c_void, &mut ti_p as *mut _ as *mut c_void,
+                &mut mid_p as *mut _ as *mut c_void,
+            ];
+            unsafe { self.ctx.launch(self.ctx.k.q3_prefill_w1_tc16, (64, n2 as u32, 1), (128, 1, 1), 0, st, &mut a1)?; }
+
+            let mut w2_p = self.expert_cache.q3_w2_slab.as_ref().unwrap().ptr;
+            let mut s2_p = self.expert_cache.q3_s2_slab.as_ref().unwrap().ptr;
+            let mut tw_p = self.ws.d_ver_meta.byte_ptr(off2_base + off2_tws);
+            let mut acc_p = acc_all_ptr;
+            let mut a2: [*mut c_void; 8] = [
+                &mut mid_p as *mut _ as *mut c_void, &mut w2_p as *mut _ as *mut c_void,
+                &mut s2_p as *mut _ as *mut c_void, &mut sl_p as *mut _ as *mut c_void,
+                &mut cn_p as *mut _ as *mut c_void, &mut ti_p as *mut _ as *mut c_void,
+                &mut tw_p as *mut _ as *mut c_void, &mut acc_p as *mut _ as *mut c_void,
+            ];
+            let w2_fn = match self.expert_cache.q3_w2_mode {
+                1 => self.ctx.k.q3q2_prefill_w2_sparse16,
+                2 => self.ctx.k.q3d28_prefill_w2_sparse16,
+                _ => self.ctx.k.q3_prefill_w2_sparse16,
+            };
+            unsafe { self.ctx.launch(w2_fn, (24, n2 as u32, 1), (128, 1, 1), 0, st, &mut a2)?; }
         }
         Ok(())
     }
@@ -3002,7 +3758,7 @@ impl NemoChonkEngine {
                             &mut wt_p as *mut _ as *mut c_void,
                             &mut part_p as *mut _ as *mut c_void,
                         ];
-                        unsafe { self.ctx.launch(f_w2, (48, 10, 1), (256, 1, 1), 0, st, &mut args2)?; }
+                        unsafe { self.ctx.launch(f_w2, (3, 10, 1), (128, 1, 1), 0, st, &mut args2)?; }
 
                         // Fused 10-expert sum + RMSNorm(768)
                         let f_red = self.ctx.k.reduce_10x768_rmsnorm;
@@ -3076,48 +3832,60 @@ impl NemoChonkEngine {
                         let mut unique_eids: Vec<u16> = exp_map.keys().copied().collect();
                         unique_eids.sort_unstable_by_key(|eid| (exp_map[eid].0.len(), *eid));
 
-                        // Zero moe_acc and execute batched half2 v3 MXFP4 W1+W2 directly from ws.moe_gd (ZERO D2D copies!)
+                        // Seed RS-LRFU frequencies from short-prefill token counts too!
+                        let pf_counts: Vec<(u16, usize)> = unique_eids.iter().map(|&e| (e, exp_map[&e].0.len())).collect();
+                        self.expert_cache.touch_prefill_counts(moe.layer_idx, &pf_counts);
+
+                        // Zero moe_acc and execute mixed 4b + Warm Q3/2D8/Q2 waves with async next-chunk prefetch!
                         self.ws.moe_acc.zero_async(st)?;
 
                         let mut pf_meta_slot = 0usize;
-                        let mut batch_wave: Vec<(usize, i32)> = Vec::with_capacity(MAX_VERIFY_EXPERTS);
+                        let mut batch_wave: Vec<(usize, i32, bool)> = Vec::with_capacity(MAX_VERIFY_EXPERTS);
                         let mut batch_cnt: Vec<i32> = Vec::with_capacity(MAX_VERIFY_EXPERTS);
-                        let mut batch_tids: Vec<i32> = Vec::with_capacity(MAX_VERIFY_EXPERTS * 4);
-                        let mut batch_tws: Vec<f32> = Vec::with_capacity(MAX_VERIFY_EXPERTS * 4);
+                        let mut batch_tids: Vec<i32> = Vec::with_capacity(MAX_VERIFY_EXPERTS * MAX_SPEC_VERIFY);
+                        let mut batch_tws: Vec<f32> = Vec::with_capacity(MAX_VERIFY_EXPERTS * MAX_SPEC_VERIFY);
 
-                        for chunk in unique_eids.chunks(16) {
-                            let slots = self.expert_cache.fetch_experts(moe.layer_idx, chunk, false)?;
+                        let chunks: Vec<&[u16]> = unique_eids.chunks(16).collect();
+                        for ci in 0..chunks.len() {
+                            let chunk = chunks[ci];
+                            let slots = self.expert_cache.fetch_experts_mixed(moe.layer_idx, chunk, false)?;
+                            // Kick next chunk's NVMe/RAM prefetch BEFORE launching GPU W1/W2 for full overlap!
+                            if ci + 1 < chunks.len() {
+                                self.expert_cache.prefetch_prefill_batch(moe.layer_idx, chunks[ci + 1], chunk)?;
+                            }
                             batch_wave.clear();
                             batch_cnt.clear();
                             batch_tids.clear();
                             batch_tws.clear();
 
-                            for (&eid, &sl) in chunk.iter().zip(slots.iter()) {
+                            for (&eid, &(sl, is_q3)) in chunk.iter().zip(slots.iter()) {
                                 let (toks, ws_e) = &exp_map[&eid];
-                                for (t_sub, w_sub) in toks.chunks(4).zip(ws_e.chunks(4)) {
+                                for (t_sub, w_sub) in toks.chunks(MAX_SPEC_VERIFY).zip(ws_e.chunks(MAX_SPEC_VERIFY)) {
                                     let u = batch_wave.len();
-                                    batch_wave.push((u, sl));
+                                    batch_wave.push((u, sl, is_q3));
                                     batch_cnt.push(t_sub.len() as i32);
-                                    let mut tid4 = [0i32; 4];
-                                    let mut tw4 = [0.0f32; 4];
+                                    let mut tid_s = [0i32; MAX_SPEC_VERIFY];
+                                    let mut tw_s = [0.0f32; MAX_SPEC_VERIFY];
                                     for i in 0..t_sub.len() {
-                                        tid4[i] = t_sub[i];
-                                        tw4[i] = w_sub[i];
+                                        tid_s[i] = t_sub[i];
+                                        tw_s[i] = w_sub[i];
                                     }
-                                    batch_tids.extend_from_slice(&tid4);
-                                    batch_tws.extend_from_slice(&tw4);
+                                    batch_tids.extend_from_slice(&tid_s);
+                                    batch_tws.extend_from_slice(&tw_s);
 
                                     if batch_wave.len() == MAX_VERIFY_EXPERTS {
                                         if pf_meta_slot == 56 {
                                             self.ctx.sync_compute()?;
                                             pf_meta_slot = 0;
                                         }
-                                        self.launch_verify_wave(
+                                        let slot_off = pf_meta_slot * (2 * VER_META_WAVE_BYTES);
+                                        self.launch_verify_wave_mixed(
                                             &batch_wave,
                                             &batch_cnt,
                                             &batch_tids,
                                             &batch_tws,
-                                            pf_meta_slot * 1600,
+                                            slot_off,
+                                            slot_off + VER_META_WAVE_BYTES,
                                         )?;
                                         pf_meta_slot += 1;
                                         batch_wave.clear();
@@ -3132,12 +3900,14 @@ impl NemoChonkEngine {
                                     self.ctx.sync_compute()?;
                                     pf_meta_slot = 0;
                                 }
-                                self.launch_verify_wave(
+                                let slot_off = pf_meta_slot * (2 * VER_META_WAVE_BYTES);
+                                self.launch_verify_wave_mixed(
                                     &batch_wave,
                                     &batch_cnt,
                                     &batch_tids,
                                     &batch_tws,
-                                    pf_meta_slot * 1600,
+                                    slot_off,
+                                    slot_off + VER_META_WAVE_BYTES,
                                 )?;
                                 pf_meta_slot += 1;
                             }
@@ -4000,32 +4770,59 @@ impl NemoChonkEngine {
         let mut host_streams: Vec<f32> = Vec::new();
         self.tok_embeddings.lookup_rows_f32(prompt_ids, &mut host_streams);
         Self::apply_img_embeds_f32(prompt_offset, n, &mut host_streams, img_embeds);
-        let mut host_shared: Vec<u16> = vec![0u16; n * DIM];
-        let d_z_all = self.ctx.alloc(n * 1280 * 2)?;
-        let d_acc_all = self.ctx.alloc(n * 768 * 4)?;
+
+        let streams_bytes = n * 3 * DIM * 4;
+        let shared_bytes  = n * DIM * 2;
+        let z_bytes       = n * 1280 * 2;
+        let acc_bytes     = n * 768 * 4;
+        let rt_bytes      = n * 10 * 4;
+        let (free_vram, _) = self.ctx.mem_get_info().unwrap_or((0, 0));
+        let vram_resident = free_vram >= streams_bytes + shared_bytes + z_bytes + acc_bytes + rt_bytes * 2 + 64 * 1024 * 1024;
+
+        let d_z_all = self.ctx.alloc(z_bytes)?;
+        let d_acc_all = self.ctx.alloc(acc_bytes)?;
+        let (d_streams_all, d_shared_all, d_all_ids, d_all_ws, mut host_shared) = if vram_resident {
+            let ds = self.ctx.alloc(streams_bytes)?;
+            let dsh = self.ctx.alloc(shared_bytes)?;
+            let did = self.ctx.alloc(rt_bytes)?;
+            let dws = self.ctx.alloc(rt_bytes)?;
+            // Upload host_streams ONCE on compute_stream (eliminates 23.4 GB PCIe ping-pong + stream-0 ordering hazard!)
+            ds.copy_from_host_async_at(0, host_streams.as_ptr() as *const u8, streams_bytes, st)?;
+            self.ctx.sync_compute()?;
+            host_streams = Vec::new(); // Free host RAM immediately
+            (Some(ds), Some(dsh), Some(did), Some(dws), Vec::new())
+        } else {
+            (None, None, None, None, vec![0u16; n * DIM])
+        };
 
         let mut all_ids = vec![0i32; n * 10];
         let mut all_ws = vec![0.0f32; n * 10];
-        let mut batch_wave: Vec<(usize, i32)> = Vec::with_capacity(MAX_VERIFY_EXPERTS);
-        let mut batch_cnt: Vec<i32> = Vec::with_capacity(MAX_VERIFY_EXPERTS);
-        let mut batch_tids: Vec<i32> = Vec::with_capacity(MAX_VERIFY_EXPERTS * 4);
-        let mut batch_tws: Vec<f32> = Vec::with_capacity(MAX_VERIFY_EXPERTS * 4);
+        const PF16_MAX_U: usize = 16;
+        const PF16_M: usize = 16;
+        let mut batch_wave: Vec<(usize, i32, bool)> = Vec::with_capacity(PF16_MAX_U);
+        let mut batch_cnt: Vec<i32> = Vec::with_capacity(PF16_MAX_U);
+        let mut batch_tids: Vec<i32> = Vec::with_capacity(PF16_MAX_U * PF16_M);
+        let mut batch_tws: Vec<f32> = Vec::with_capacity(PF16_MAX_U * PF16_M);
 
         for bi in 0..self.blocks.len() {
             let is_moe = matches!(self.blocks[bi].ffn, FfnKind::Moe(_));
             if !is_moe {
-                // Non-MoE block (Dense or Mixer-only): stream 128-tok chunks cleanly
+                // Non-MoE block (Dense or Mixer-only): stream 256-tok chunks cleanly (ZERO PCIe + ZERO syncs when VRAM-resident!)
                 let mut c0 = 0usize;
                 while c0 < n {
                     let t = (n - c0).min(MAX_PREFILL_CHUNK);
                     let f_off = c0 * 3 * DIM;
                     let f_bytes = t * 3 * DIM * 4;
-                    self.ws.streams.copy_from_host_async_at(
-                        0,
-                        unsafe { host_streams.as_ptr().add(f_off) as *const u8 },
-                        f_bytes,
-                        st,
-                    )?;
+                    if let Some(ref ds) = d_streams_all {
+                        self.ws.streams.copy_dtod_async(0, ds.byte_ptr(f_off * 4), f_bytes, st)?;
+                    } else {
+                        self.ws.streams.copy_from_host_async_at(
+                            0,
+                            unsafe { host_streams.as_ptr().add(f_off) as *const u8 },
+                            f_bytes,
+                            st,
+                        )?;
+                    }
                     self.run_prefill_mixer(bi, t, base_pos + c0)?;
                     if let FfnKind::Dense(d) = &self.blocks[bi].ffn {
                         self.launch_wide_read_blk(bi, &d.conn.read_logit, &d.conn.norm_w, self.ws.tmp_d1.ptr, t)?;
@@ -4034,13 +4831,17 @@ impl NemoChonkEngine {
                         self.launch_wide_write(self.ws.tmp_d2.ptr, &d.conn, t)?;
                     }
                     self.launch_control_steer(bi, t)?;
-                    self.ctx.sync_compute()?;
-                    self.ws.streams.copy_to_host(unsafe {
-                        std::slice::from_raw_parts_mut(
-                            host_streams.as_mut_ptr().add(f_off) as *mut u8,
-                            f_bytes,
-                        )
-                    })?;
+                    if let Some(ref ds) = d_streams_all {
+                        ds.copy_dtod_async(f_off * 4, self.ws.streams.ptr, f_bytes, st)?;
+                    } else {
+                        self.ctx.sync_compute()?;
+                        self.ws.streams.copy_to_host(unsafe {
+                            std::slice::from_raw_parts_mut(
+                                host_streams.as_mut_ptr().add(f_off) as *mut u8,
+                                f_bytes,
+                            )
+                        })?;
+                    }
                     c0 += t;
                 }
                 continue;
@@ -4057,12 +4858,16 @@ impl NemoChonkEngine {
                     let t = (n - c0).min(MAX_PREFILL_CHUNK);
                     let f_off = c0 * 3 * DIM;
                     let f_bytes = t * 3 * DIM * 4;
-                    self.ws.streams.copy_from_host_async_at(
-                        0,
-                        unsafe { host_streams.as_ptr().add(f_off) as *const u8 },
-                        f_bytes,
-                        st,
-                    )?;
+                    if let Some(ref ds) = d_streams_all {
+                        self.ws.streams.copy_dtod_async(0, ds.byte_ptr(f_off * 4), f_bytes, st)?;
+                    } else {
+                        self.ws.streams.copy_from_host_async_at(
+                            0,
+                            unsafe { host_streams.as_ptr().add(f_off) as *const u8 },
+                            f_bytes,
+                            st,
+                        )?;
+                    }
                     if let FfnKind::Moe(moe) = &self.blocks[bi].ffn {
                         // Pre-mixer Shortcut-MoE read + gate/down_proj + exact top-10 router
                         self.launch_wide_read_blk(bi, &moe.sc_read_logit, &moe.sc_pre_norm, self.ws.routed_in.ptr, t)?;
@@ -4089,20 +4894,39 @@ impl NemoChonkEngine {
                         self.launch_mxfp8(self.ws.tmp_d1.ptr, &moe.shared_w1, self.ws.shared_h.ptr, t, true)?;
                         self.launch_mxfp8(self.ws.shared_h.ptr, &moe.shared_w2, self.ws.tmp_d2.ptr, t, false)?;
                     }
-                    self.ctx.sync_compute()?;
-                    self.ws.d_pf_ids10.copy_to_host(unsafe {
-                        std::slice::from_raw_parts_mut(all_ids.as_mut_ptr().add(c0 * 10) as *mut u8, t * 40)
-                    })?;
-                    self.ws.d_pf_ws10.copy_to_host(unsafe {
-                        std::slice::from_raw_parts_mut(all_ws.as_mut_ptr().add(c0 * 10) as *mut u8, t * 40)
-                    })?;
-                    self.ws.tmp_d2.copy_to_host(unsafe {
-                        std::slice::from_raw_parts_mut(host_shared.as_mut_ptr().add(c0 * DIM) as *mut u8, t * DIM * 2)
-                    })?;
-                    self.ws.streams.copy_to_host(unsafe {
-                        std::slice::from_raw_parts_mut(host_streams.as_mut_ptr().add(f_off) as *mut u8, f_bytes)
-                    })?;
+                    if let (Some(ref ds), Some(ref dsh), Some(ref did), Some(ref dws)) =
+                        (&d_streams_all, &d_shared_all, &d_all_ids, &d_all_ws)
+                    {
+                        did.copy_dtod_async(c0 * 40, self.ws.d_pf_ids10.ptr, t * 40, st)?;
+                        dws.copy_dtod_async(c0 * 40, self.ws.d_pf_ws10.ptr, t * 40, st)?;
+                        dsh.copy_dtod_async(c0 * DIM * 2, self.ws.tmp_d2.ptr, t * DIM * 2, st)?;
+                        ds.copy_dtod_async(f_off * 4, self.ws.streams.ptr, f_bytes, st)?;
+                    } else {
+                        self.ctx.sync_compute()?;
+                        self.ws.d_pf_ids10.copy_to_host(unsafe {
+                            std::slice::from_raw_parts_mut(all_ids.as_mut_ptr().add(c0 * 10) as *mut u8, t * 40)
+                        })?;
+                        self.ws.d_pf_ws10.copy_to_host(unsafe {
+                            std::slice::from_raw_parts_mut(all_ws.as_mut_ptr().add(c0 * 10) as *mut u8, t * 40)
+                        })?;
+                        self.ws.tmp_d2.copy_to_host(unsafe {
+                            std::slice::from_raw_parts_mut(host_shared.as_mut_ptr().add(c0 * DIM) as *mut u8, t * DIM * 2)
+                        })?;
+                        self.ws.streams.copy_to_host(unsafe {
+                            std::slice::from_raw_parts_mut(host_streams.as_mut_ptr().add(f_off) as *mut u8, f_bytes)
+                        })?;
+                    }
                     c0 += t;
+                }
+                if let (Some(ref did), Some(ref dws)) = (&d_all_ids, &d_all_ws) {
+                    // Single sync per MoE layer to pull tiny router IDs/weights (160 KB at 4K instead of 325 MB!)
+                    self.ctx.sync_compute()?;
+                    did.copy_to_host(unsafe {
+                        std::slice::from_raw_parts_mut(all_ids.as_mut_ptr() as *mut u8, rt_bytes)
+                    })?;
+                    dws.copy_to_host(unsafe {
+                        std::slice::from_raw_parts_mut(all_ws.as_mut_ptr() as *mut u8, rt_bytes)
+                    })?;
                 }
             }
 
@@ -4151,38 +4975,43 @@ impl NemoChonkEngine {
             let chunks: Vec<&[u16]> = unique_eids.chunks(16).collect();
             for ci in 0..chunks.len() {
                 let chunk = chunks[ci];
-                let slots = self.expert_cache.fetch_experts(moe_layer_idx, chunk, false)?;
+                let slots = self.expert_cache.fetch_experts_mixed(moe_layer_idx, chunk, false)?;
+                // Kick next 16-expert chunk's NVMe/RAM prefetch BEFORE launching GPU W1/W2 for full overlap!
+                if ci + 1 < chunks.len() {
+                    self.expert_cache.prefetch_prefill_batch(moe_layer_idx, chunks[ci + 1], chunk)?;
+                }
                 batch_wave.clear();
                 batch_cnt.clear();
                 batch_tids.clear();
                 batch_tws.clear();
 
-                for (&eid, &sl) in chunk.iter().zip(slots.iter()) {
+                for (&eid, &(sl, is_q3)) in chunk.iter().zip(slots.iter()) {
                     let (toks, ws_e) = &exp_map[&eid];
-                    for (t_sub, w_sub) in toks.chunks(4).zip(ws_e.chunks(4)) {
+                    for (t_sub, w_sub) in toks.chunks(PF16_M).zip(ws_e.chunks(PF16_M)) {
                         let u = batch_wave.len();
-                        batch_wave.push((u, sl));
+                        batch_wave.push((u, sl, is_q3));
                         batch_cnt.push(t_sub.len() as i32);
-                        let mut tid4 = [0i32; 4];
-                        let mut tw4 = [0.0f32; 4];
+                        let mut tid_s = [0i32; PF16_M];
+                        let mut tw_s = [0.0f32; PF16_M];
                         for i in 0..t_sub.len() {
-                            tid4[i] = t_sub[i];
-                            tw4[i] = w_sub[i];
+                            tid_s[i] = t_sub[i];
+                            tw_s[i] = w_sub[i];
                         }
-                        batch_tids.extend_from_slice(&tid4);
-                        batch_tws.extend_from_slice(&tw4);
+                        batch_tids.extend_from_slice(&tid_s);
+                        batch_tws.extend_from_slice(&tw_s);
 
-                        if batch_wave.len() == MAX_VERIFY_EXPERTS {
+                        if batch_wave.len() == PF16_MAX_U {
                             if pf_meta_slot == 56 {
                                 self.ctx.sync_compute()?;
                                 pf_meta_slot = 0;
                             }
-                            self.launch_verify_wave_ptrs(
+                            let slot_off = pf_meta_slot * (2 * VER_META_WAVE_BYTES);
+                            self.launch_prefill16_wave_mixed_ptrs(
                                 &batch_wave,
                                 &batch_cnt,
                                 &batch_tids,
                                 &batch_tws,
-                                pf_meta_slot * 1600,
+                                slot_off,
                                 d_z_all.ptr,
                                 d_acc_all.ptr,
                             )?;
@@ -4199,42 +5028,44 @@ impl NemoChonkEngine {
                         self.ctx.sync_compute()?;
                         pf_meta_slot = 0;
                     }
-                    self.launch_verify_wave_ptrs(
+                    let slot_off = pf_meta_slot * (2 * VER_META_WAVE_BYTES);
+                    self.launch_prefill16_wave_mixed_ptrs(
                         &batch_wave,
                         &batch_cnt,
                         &batch_tids,
                         &batch_tws,
-                        pf_meta_slot * 1600,
+                        slot_off,
                         d_z_all.ptr,
                         d_acc_all.ptr,
                     )?;
                     pf_meta_slot += 1;
                 }
-                // Overlap next 16-expert chunk's NVMe/nvCOMP loads with current chunk's GPU W1/W2!
-                if ci + 1 < chunks.len() {
-                    self.expert_cache.prefetch_prefill_batch(moe_layer_idx, chunks[ci + 1], chunk)?;
-                }
             }
 
-            // Pass 3: Chunked RMSNorm(d_acc_all) -> up_proj -> add(host_shared) -> wide_write!
+            // Pass 3: Chunked RMSNorm(d_acc_all) -> up_proj -> add(shared) -> wide_write (ZERO PCIe + ZERO syncs when VRAM-resident!)
             if let FfnKind::Moe(moe) = &self.blocks[bi].ffn {
                 let mut c0 = 0usize;
                 while c0 < n {
                     let t = (n - c0).min(MAX_PREFILL_CHUNK);
                     let f_off = c0 * 3 * DIM;
                     let f_bytes = t * 3 * DIM * 4;
-                    self.ws.streams.copy_from_host_async_at(
-                        0,
-                        unsafe { host_streams.as_ptr().add(f_off) as *const u8 },
-                        f_bytes,
-                        st,
-                    )?;
-                    self.ws.tmp_d2.copy_from_host_async_at(
-                        0,
-                        unsafe { host_shared.as_ptr().add(c0 * DIM) as *const u8 },
-                        t * DIM * 2,
-                        st,
-                    )?;
+                    if let (Some(ref ds), Some(ref dsh)) = (&d_streams_all, &d_shared_all) {
+                        self.ws.streams.copy_dtod_async(0, ds.byte_ptr(f_off * 4), f_bytes, st)?;
+                        self.ws.tmp_d2.copy_dtod_async(0, dsh.byte_ptr(c0 * DIM * 2), t * DIM * 2, st)?;
+                    } else {
+                        self.ws.streams.copy_from_host_async_at(
+                            0,
+                            unsafe { host_streams.as_ptr().add(f_off) as *const u8 },
+                            f_bytes,
+                            st,
+                        )?;
+                        self.ws.tmp_d2.copy_from_host_async_at(
+                            0,
+                            unsafe { host_shared.as_ptr().add(c0 * DIM) as *const u8 },
+                            t * DIM * 2,
+                            st,
+                        )?;
+                    }
                     let f_rn = self.ctx.k.rms_norm_bf16;
                     let mut acc_p = d_acc_all.byte_ptr(c0 * 768 * 4);
                     let mut en_p = moe.exp_norm.ptr;
@@ -4250,10 +5081,14 @@ impl NemoChonkEngine {
                     self.launch_mxfp8(self.ws.moe_normed.ptr, &moe.up_proj, self.ws.tmp_d3.ptr, t, false)?;
                     self.launch_add_wide_write(self.ws.tmp_d3.ptr, self.ws.tmp_d2.ptr, &moe.conn, t)?;
                     self.launch_control_steer(bi, t)?;
-                    self.ctx.sync_compute()?;
-                    self.ws.streams.copy_to_host(unsafe {
-                        std::slice::from_raw_parts_mut(host_streams.as_mut_ptr().add(f_off) as *mut u8, f_bytes)
-                    })?;
+                    if let Some(ref ds) = d_streams_all {
+                        ds.copy_dtod_async(f_off * 4, self.ws.streams.ptr, f_bytes, st)?;
+                    } else {
+                        self.ctx.sync_compute()?;
+                        self.ws.streams.copy_to_host(unsafe {
+                            std::slice::from_raw_parts_mut(host_streams.as_mut_ptr().add(f_off) as *mut u8, f_bytes)
+                        })?;
+                    }
                     c0 += t;
                 }
             }
@@ -4268,12 +5103,16 @@ impl NemoChonkEngine {
             if need_chunk {
                 let f_off = c0 * 3 * DIM;
                 let f_bytes = t * 3 * DIM * 4;
-                self.ws.streams.copy_from_host_async_at(
-                    0,
-                    unsafe { host_streams.as_ptr().add(f_off) as *const u8 },
-                    f_bytes,
-                    st,
-                )?;
+                if let Some(ref ds) = d_streams_all {
+                    self.ws.streams.copy_dtod_async(0, ds.byte_ptr(f_off * 4), f_bytes, st)?;
+                } else {
+                    self.ws.streams.copy_from_host_async_at(
+                        0,
+                        unsafe { host_streams.as_ptr().add(f_off) as *const u8 },
+                        f_bytes,
+                        st,
+                    )?;
+                }
                 self.launch_wide_read(&self.final_read_logit, &self.final_norm_w, self.ws.tmp_d1.ptr, t)?;
                 if sync_mtp && self.mtp.is_some() {
                     let sync_end = (c0 + t).min(n.saturating_sub(1));
@@ -4342,8 +5181,8 @@ impl NemoChonkEngine {
         let mut unique_eids = [0u16; MAX_VERIFY_EXPERTS];
         let mut min_ranks = [9u8; MAX_VERIFY_EXPERTS];
         let mut tok_cnt = [0i32; MAX_VERIFY_EXPERTS];
-        let mut tok_ids = [0i32; MAX_VERIFY_EXPERTS * 4];
-        let mut tok_ws = [0.0f32; MAX_VERIFY_EXPERTS * 4];
+        let mut tok_ids = [0i32; MAX_VERIFY_EXPERTS * MAX_SPEC_VERIFY];
+        let mut tok_ws = [0.0f32; MAX_VERIFY_EXPERTS * MAX_SPEC_VERIFY];
         let mut protect_buf = [(0u16, 0u16); MAX_VERIFY_EXPERTS];
 
         for bi in 0..self.blocks.len() {
@@ -4458,15 +5297,15 @@ impl NemoChonkEngine {
                             min_ranks[nu] = k as u8;
                             eid_to_u[e_idx] = nu as u8;
                             tok_cnt[nu] = 0;
-                            let base4 = nu * 4;
-                            tok_ids[base4..base4 + 4].fill(0);
-                            tok_ws[base4..base4 + 4].fill(0.0);
+                            let base_s = nu * MAX_SPEC_VERIFY;
+                            tok_ids[base_s..base_s + MAX_SPEC_VERIFY].fill(0);
+                            tok_ws[base_s..base_s + MAX_SPEC_VERIFY].fill(0.0);
                             nu
                         };
                         let slot_i = tok_cnt[u] as usize;
-                        if slot_i < 4 {
-                            tok_ids[u * 4 + slot_i] = ti as i32;
-                            tok_ws[u * 4 + slot_i] = w;
+                        if slot_i < MAX_SPEC_VERIFY {
+                            tok_ids[u * MAX_SPEC_VERIFY + slot_i] = ti as i32;
+                            tok_ws[u * MAX_SPEC_VERIFY + slot_i] = w;
                             tok_cnt[u] += 1;
                         }
                     }
@@ -4580,16 +5419,16 @@ impl NemoChonkEngine {
                     &mut self.ver_misses,
                 )?;
                 let ring_idx = bi % 28;
-                let base_off = ring_idx * 6400;
+                let base_off = ring_idx * VER_META_LAYER_BYTES;
 
                 // WAVE 1: Launch ALL already-resident VRAM experts IMMEDIATELY (4b MXFP4 + 2b E8P-512, ZERO wait!)
                 self.launch_verify_wave_mixed(
                     &self.ver_hits,
                     &tok_cnt[..n_unique],
-                    &tok_ids[..n_unique * 4],
-                    &tok_ws[..n_unique * 4],
+                    &tok_ids[..n_unique * MAX_SPEC_VERIFY],
+                    &tok_ws[..n_unique * MAX_SPEC_VERIFY],
                     base_off,
-                    base_off + 1600,
+                    base_off + VER_META_WAVE_BYTES,
                 )?;
 
                 // WAVE 2: Wait for missed experts while Wave 1 computes on RTX 5060 Ti, then accumulate Wave 2!
@@ -4608,10 +5447,10 @@ impl NemoChonkEngine {
                     self.launch_verify_wave_mixed(
                         &self.ver_miss_slots,
                         &tok_cnt[..n_unique],
-                        &tok_ids[..n_unique * 4],
-                        &tok_ws[..n_unique * 4],
-                        base_off + 3200,
-                        base_off + 4800,
+                        &tok_ids[..n_unique * MAX_SPEC_VERIFY],
+                        &tok_ws[..n_unique * MAX_SPEC_VERIFY],
+                        base_off + VER_META_WAVE_BYTES * 2,
+                        base_off + VER_META_WAVE_BYTES * 3,
                     )?;
                 } else {
                     self.expert_cache.unpin_hit_slots(&self.ver_hits);
@@ -4947,8 +5786,21 @@ impl NemoChonkEngine {
                     let c = self.restore_prefix_checkpoint(ck_idx)?;
                     (c, &prompt_ids[c..])
                 } else {
-                    self.reset_state()?;
-                    (0, prompt_ids)
+                    if self.kv_tokens.len() >= 256 {
+                        let _ = self.backup_kv_session("pre_evict_stash");
+                    }
+                    if let Some((hit_id, _, use_rewind)) = self.kv_backup.find_best_prefix_match(prompt_ids, img_sigs) {
+                        match self.restore_kv_session_at(Some(&hit_id), use_rewind) {
+                            Ok(c) => (c, &prompt_ids[c..]),
+                            Err(_) => {
+                                self.reset_state()?;
+                                (0, prompt_ids)
+                            }
+                        }
+                    } else {
+                        self.reset_state()?;
+                        (0, prompt_ids)
+                    }
                 }
             }
         };
@@ -5016,6 +5868,7 @@ impl NemoChonkEngine {
                 let _ = self.save_prefix_checkpoint();
             }
         }
+        self.kv_dirty = true;
         let prefill_s = t_start.elapsed().as_secs_f64();
 
         let mut decoder = if content_only_decoder {
@@ -5073,7 +5926,7 @@ impl NemoChonkEngine {
             while !aborted && !hit_eos && generated.len() < max_gen && self.cur_pos + 1 < self.cfg.max_seq_len {
                 let rem = max_gen - generated.len();
                 let ctx_rem = self.cfg.max_seq_len.saturating_sub(self.cur_pos + 1);
-                let max_k = self.cfg.mtp_draft_k.min(3).min(rem.saturating_sub(1)).min(ctx_rem);
+                let max_k = self.cfg.mtp_draft_k.min(4).min(rem.saturating_sub(1)).min(ctx_rem);
 
                 // If only 1 token left, run fast single-token decode
                 if max_k == 0 {
@@ -5102,7 +5955,7 @@ impl NemoChonkEngine {
 
                 let lm_ref = self.lm_head.as_lm_head_ref();
                 let mtp_vlen = self.mtp.as_ref().unwrap().vocab_limit;
-                for _d in 0..max_k {
+                for d_step in 0..max_k {
                     self.tok_embeddings.lookup_rows_bf16(&[prev_tok], &mut self.host_emb_bf16_tmp);
                     {
                         let m = self.mtp.as_mut().unwrap();
@@ -5119,7 +5972,10 @@ impl NemoChonkEngine {
                         drafts.push(cand_id);
                         draft_margins.push(margin);
                         prev_tok = cand_id;
-                        if cand_id == TekkenTokenizer::EOS_ID || margin < self.cfg.mtp_conf_margin {
+                        // Opt-in K=4 gate: require very high certainty (>=3.5 logit margin) before drafting a 4th token
+                        // so rejected 4th tokens don't pollute MoE NVMe/RAM expert fetches.
+                        let req_margin = if d_step >= 2 { self.cfg.mtp_conf_margin.max(3.5) } else { self.cfg.mtp_conf_margin };
+                        if cand_id == TekkenTokenizer::EOS_ID || margin < req_margin {
                             break;
                         }
                     } else {
@@ -5136,7 +5992,8 @@ impl NemoChonkEngine {
                         draft_margins.push(approx_margin);
                         draft_dists.push(q_dist);
                         prev_tok = cand_id;
-                        if cand_id == TekkenTokenizer::EOS_ID || (self.cfg.mtp_conf_margin > 0.0 && top1_p < 0.65) {
+                        let req_p = if d_step >= 2 { 0.90 } else { 0.65 };
+                        if cand_id == TekkenTokenizer::EOS_ID || (self.cfg.mtp_conf_margin > 0.0 && top1_p < req_p) {
                             break;
                         }
                     }
@@ -5766,5 +6623,1195 @@ impl NemoChonkEngine {
         }
         self.cfg.profile = orig_profile;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sparse_w2_tests {
+    use super::*;
+
+    fn bf16_from_f32(v: f32) -> u16 {
+        (v.to_bits() >> 16) as u16
+    }
+
+    fn f32_from_fp4(nib: u8) -> f32 {
+        const LUT: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let v = LUT[(nib & 7) as usize];
+        if (nib & 8) != 0 { -v } else { v }
+    }
+
+    fn e8m0_f32(s: u8) -> f32 {
+        if s == 0 {
+            5.877471754111438e-39f32
+        } else {
+            f32::from_bits((s as u32) << 23)
+        }
+    }
+
+    fn clamped_relu2_cpu(x: f32) -> f32 {
+        if x <= 0.0 { 0.0 } else {
+            let t = (x * 0.0625f32).tanh();
+            256.0f32 * t * t
+        }
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn gpu_q3_sparse_w2_full_chain_parity_and_bench() {
+        let cache_dir = PathBuf::from(".cuda_cache");
+        let Ok(ctx) = CudaContext::new(0, KERNEL_CU_SRC, &cache_dir) else {
+            println!("[Q3SparseTest] No CUDA GPU available — skipping live GPU kernel check.");
+            return;
+        };
+        let st = ctx.compute_stream;
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+
+        let mut w1_4 = vec![0u8; 4096 * 384];
+        let mut s1_4 = vec![122u8; 4096 * 24];
+        let mut w2_4 = vec![0u8; 768 * 2048];
+        let mut s2_4 = vec![122u8; 768 * 128];
+        for b in &mut w1_4 { *b = (xorshift64(&mut rng) & 0xFF) as u8; }
+        for b in &mut w2_4 { *b = (xorshift64(&mut rng) & 0xFF) as u8; }
+        for s in &mut s1_4 { *s = 120 + ((xorshift64(&mut rng) % 4) as u8); }
+        for s in &mut s2_4 { *s = 120 + ((xorshift64(&mut rng) % 4) as u8); }
+
+        let dw1_4 = ctx.alloc(w1_4.len()).unwrap();
+        let ds1_4 = ctx.alloc(s1_4.len()).unwrap();
+        let dw2_4_row = ctx.alloc(w2_4.len()).unwrap();
+        let ds2_4_row = ctx.alloc(s2_4.len()).unwrap();
+        let dw2_4 = ctx.alloc(w2_4.len()).unwrap();
+        let ds2_4 = ctx.alloc(s2_4.len()).unwrap();
+        dw1_4.copy_from_host(&w1_4).unwrap();
+        ds1_4.copy_from_host(&s1_4).unwrap();
+        dw2_4_row.copy_from_host(&w2_4).unwrap();
+        ds2_4_row.copy_from_host(&s2_4).unwrap();
+        unsafe {
+            let mut ws = dw2_4_row.ptr; let mut ss = ds2_4_row.ptr;
+            let mut wd = dw2_4.ptr; let mut sd = ds2_4.ptr;
+            let mut null_p: u64 = 0;
+            let mut a_tr: [*mut c_void; 5] = [
+                &mut ws as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
+                &mut wd as *mut _ as *mut c_void, &mut sd as *mut _ as *mut c_void,
+                &mut null_p as *mut _ as *mut c_void,
+            ];
+            ctx.launch(ctx.k.transpose_mxfp4_w2, (128, 12, 1), (256, 1, 1), 0, st, &mut a_tr).unwrap();
+        }
+
+        let dqw1 = ctx.alloc(crate::expert_cache::Q3_W1_BYTES).unwrap();
+        let dqs1 = ctx.alloc(crate::expert_cache::Q3_S1_BYTES).unwrap();
+        let dqw2 = ctx.alloc(crate::expert_cache::Q3_W2_BYTES).unwrap();
+        let dqs2 = ctx.alloc(crate::expert_cache::Q3_S2_BYTES).unwrap();
+
+        let mut p_w14 = dw1_4.ptr;
+        let mut p_s14 = ds1_4.ptr;
+        let mut p_w24 = dw2_4.ptr;
+        let mut p_s24 = ds2_4.ptr;
+        let mut p_qw1 = dqw1.ptr;
+        let mut p_qs1 = dqs1.ptr;
+        let mut p_qw2 = dqw2.ptr;
+        let mut p_qs2 = dqs2.ptr;
+        let mut src_i = 0i32;
+        let mut dst_i = 0i32;
+
+        unsafe {
+            let mut a_ev: [*mut c_void; 10] = [
+                &mut p_w14 as *mut _ as *mut c_void, &mut p_s14 as *mut _ as *mut c_void,
+                &mut p_w24 as *mut _ as *mut c_void, &mut p_s24 as *mut _ as *mut c_void,
+                &mut p_qw1 as *mut _ as *mut c_void, &mut p_qs1 as *mut _ as *mut c_void,
+                &mut p_qw2 as *mut _ as *mut c_void, &mut p_qs2 as *mut _ as *mut c_void,
+                &mut src_i as *mut _ as *mut c_void, &mut dst_i as *mut _ as *mut c_void,
+            ];
+            ctx.launch(ctx.k.evict_mxfp4_to_q3, (1792, 1, 1), (128, 1, 1), 0, st, &mut a_ev).unwrap();
+        }
+        ctx.sync_compute().unwrap();
+
+        // Full 2-layer end-to-end check: z -> q3_verify_w1 (clamped_ReLU^2) -> q3_verify_w2 (sparse H32) for M=1 & M=5!
+        let mut h_z_all = vec![0u16; 5 * 1280];
+        let mut z_f32 = vec![vec![0.0f32; 768]; 5];
+        for mi in 0..5 {
+            for c in 0..768 {
+                let raw = ((xorshift64(&mut rng) % 2000) as f32 - 1000.0) * 0.0012;
+                let h = bf16_from_f32(raw);
+                h_z_all[mi * 1280 + 512 + c] = h;
+                z_f32[mi][c] = f32::from_bits((h as u32) << 16);
+            }
+        }
+        let d_z = ctx.alloc(h_z_all.len() * 2).unwrap();
+        d_z.copy_from_host(unsafe { std::slice::from_raw_parts(h_z_all.as_ptr() as *const u8, h_z_all.len() * 2) }).unwrap();
+
+        let d_mid = ctx.alloc(5 * 4096 * 2).unwrap();
+        let d_slots = ctx.alloc(4).unwrap();
+        let d_cnt = ctx.alloc(4).unwrap();
+        let d_tids = ctx.alloc(20).unwrap();
+        let d_tws = ctx.alloc(20).unwrap();
+        let d_acc = ctx.alloc(5 * 768 * 4).unwrap();
+        let tids_h: [i32; 5] = [0, 1, 2, 3, 4];
+        let tws_h: [f32; 5] = [0.75, 0.55, 0.40, 0.25, 0.20];
+        d_slots.copy_from_host(&0i32.to_le_bytes()).unwrap();
+        d_tids.copy_from_host(unsafe { std::slice::from_raw_parts(tids_h.as_ptr() as *const u8, 20) }).unwrap();
+        d_tws.copy_from_host(unsafe { std::slice::from_raw_parts(tws_h.as_ptr() as *const u8, 20) }).unwrap();
+
+        for &m_cnt in &[1i32, 4i32, 5i32] {
+            d_cnt.copy_from_host(&m_cnt.to_le_bytes()).unwrap();
+            d_acc.zero_async(st).unwrap();
+            let mut p_z = d_z.ptr;
+            let mut p_mid = d_mid.ptr;
+            let mut p_sl = d_slots.ptr;
+            let mut p_cn = d_cnt.ptr;
+            let mut p_ti = d_tids.ptr;
+            let mut p_tw = d_tws.ptr;
+            let mut p_ac = d_acc.ptr;
+            unsafe {
+                let mut a1: [*mut c_void; 7] = [
+                    &mut p_z as *mut _ as *mut c_void, &mut p_qw1 as *mut _ as *mut c_void,
+                    &mut p_qs1 as *mut _ as *mut c_void, &mut p_sl as *mut _ as *mut c_void,
+                    &mut p_cn as *mut _ as *mut c_void, &mut p_ti as *mut _ as *mut c_void,
+                    &mut p_mid as *mut _ as *mut c_void,
+                ];
+                ctx.launch(ctx.k.q3_verify_w1, (64, 1, 1), (256, 1, 1), 0, st, &mut a1).unwrap();
+                let mut a2: [*mut c_void; 8] = [
+                    &mut p_mid as *mut _ as *mut c_void, &mut p_qw2 as *mut _ as *mut c_void,
+                    &mut p_qs2 as *mut _ as *mut c_void, &mut p_sl as *mut _ as *mut c_void,
+                    &mut p_cn as *mut _ as *mut c_void, &mut p_ti as *mut _ as *mut c_void,
+                    &mut p_tw as *mut _ as *mut c_void, &mut p_ac as *mut _ as *mut c_void,
+                ];
+                ctx.launch(ctx.k.q3_verify_w2, (24, 1, 1), (128, 1, 1), 0, st, &mut a2).unwrap();
+            }
+            ctx.sync_compute().unwrap();
+
+            let mut y_q3 = vec![0.0f32; (m_cnt as usize) * 768];
+            d_acc.copy_to_host(unsafe { std::slice::from_raw_parts_mut(y_q3.as_mut_ptr() as *mut u8, y_q3.len() * 4) }).unwrap();
+
+            // Exact FP32 reference W2 * clamped_relu2(W1 * z)
+            let mut sig_p = 0.0f64;
+            let mut err_p = 0.0f64;
+            for mi in 0..(m_cnt as usize) {
+                let mut mid_ref = vec![0.0f32; 4096];
+                for j in 0..4096 {
+                    let mut s = 0.0f32;
+                    for c in 0..768 {
+                        let byte = w1_4[j * 384 + (c >> 1)];
+                        let nib = if (c & 1) != 0 { byte >> 4 } else { byte & 0xF };
+                        let sc = e8m0_f32(s1_4[j * 24 + (c >> 5)]);
+                        s += f32_from_fp4(nib) * sc * z_f32[mi][c];
+                    }
+                    mid_ref[j] = clamped_relu2_cpu(s);
+                }
+                for r in 0..768 {
+                    let mut s = 0.0f32;
+                    for j in 0..4096 {
+                        if mid_ref[j] == 0.0 { continue; }
+                        let byte = w2_4[r * 2048 + (j >> 1)];
+                        let nib = if (j & 1) != 0 { byte >> 4 } else { byte & 0xF };
+                        let sc = e8m0_f32(s2_4[r * 128 + (j >> 5)]);
+                        s += f32_from_fp4(nib) * sc * mid_ref[j];
+                    }
+                    let yref = s * tws_h[mi];
+                    let ygot = y_q3[mi * 768 + r];
+                    sig_p += (yref as f64) * (yref as f64);
+                    let e = (yref - ygot) as f64;
+                    err_p += e * e;
+                }
+            }
+            let sqnr = 10.0 * (sig_p / err_p.max(1e-12)).log10();
+            println!("[Q3 Full Chain W1->clamped_ReLU2->SparseW2 M={}] End-to-end SQNR = {:.2} dB", m_cnt, sqnr);
+            // Each Q3 layer is ~14.8 dB; squaring in ReLU^2 doubles relative noise (~-5 dB), yielding ~9.3 dB exact theoretical 2-layer chain SQNR!
+            assert!(sqnr > 8.5, "Expected 2-layer Q3 chain SQNR > 8.5 dB, got {:.2} dB", sqnr);
+        }
+
+        // Cold-VRAM Q3 sparse W2 sweep across U=32 experts (~39.3 MB > 32 MB L2!) for M=1 and M=4
+        const U_EXPS: usize = 32;
+        let dqw2_big = ctx.alloc(U_EXPS * crate::expert_cache::Q3_W2_BYTES).unwrap();
+        let dqs2_big = ctx.alloc(U_EXPS * crate::expert_cache::Q3_S2_BYTES).unwrap();
+        let d_mid_big = ctx.alloc(U_EXPS * 5 * 4096 * 2).unwrap();
+        let d_sl_big = ctx.alloc(U_EXPS * 4).unwrap();
+        let d_cn_big = ctx.alloc(U_EXPS * 4).unwrap();
+        let d_ti_big = ctx.alloc(U_EXPS * 20).unwrap();
+        let d_tw_big = ctx.alloc(U_EXPS * 20).unwrap();
+        let sl_h: Vec<i32> = (0..U_EXPS as i32).collect();
+        let ti_h: Vec<i32> = vec![0i32; U_EXPS * 5];
+        let tw_h: Vec<f32> = vec![0.3f32; U_EXPS * 5];
+        d_sl_big.copy_from_host(unsafe { std::slice::from_raw_parts(sl_h.as_ptr() as *const u8, sl_h.len() * 4) }).unwrap();
+        d_ti_big.copy_from_host(unsafe { std::slice::from_raw_parts(ti_h.as_ptr() as *const u8, ti_h.len() * 4) }).unwrap();
+        d_tw_big.copy_from_host(unsafe { std::slice::from_raw_parts(tw_h.as_ptr() as *const u8, tw_h.len() * 4) }).unwrap();
+
+        for &m_cnt in &[1i32, 4i32, 5i32] {
+            let cn_h: Vec<i32> = vec![m_cnt; U_EXPS];
+            d_cn_big.copy_from_host(unsafe { std::slice::from_raw_parts(cn_h.as_ptr() as *const u8, cn_h.len() * 4) }).unwrap();
+            for &zp in &[75usize, 85, 90, 95, 97] {
+                let mut m_h = vec![0u16; U_EXPS * 5 * 4096];
+                for v in &mut m_h {
+                    if (xorshift64(&mut rng) % 100) as usize >= zp {
+                        *v = 0x3C00;
+                    }
+                }
+                d_mid_big.copy_from_host(unsafe { std::slice::from_raw_parts(m_h.as_ptr() as *const u8, m_h.len() * 2) }).unwrap();
+                let mut pm = d_mid_big.ptr;
+                let mut pw = dqw2_big.ptr;
+                let mut ps = dqs2_big.ptr;
+                let mut psl = d_sl_big.ptr;
+                let mut pcn = d_cn_big.ptr;
+                let mut pti = d_ti_big.ptr;
+                let mut ptw = d_tw_big.ptr;
+                let mut pac = d_acc.ptr;
+                let tq = Instant::now();
+                for _ in 0..20 {
+                    unsafe {
+                        let mut a2: [*mut c_void; 8] = [
+                            &mut pm as *mut _ as *mut c_void, &mut pw as *mut _ as *mut c_void,
+                            &mut ps as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                            &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                            &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                        ];
+                        ctx.launch(ctx.k.q3_verify_w2, (24, U_EXPS as u32, 1), (128, 1, 1), 0, st, &mut a2).unwrap();
+                    }
+                }
+                ctx.sync_compute().unwrap();
+                let us_per_exp = tq.elapsed().as_secs_f64() * 1e6 / (20.0 * U_EXPS as f64);
+                println!("[COLD-VRAM Q3 Sparse W2 (U=32, M={})] zeros={:2}% -> {:5.2} us/expert", m_cnt, zp, us_per_exp);
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_mxfp4_sparse_w2_parity_and_bench() {
+        let cache_dir = PathBuf::from(".cuda_cache");
+        let Ok(ctx) = CudaContext::new(0, KERNEL_CU_SRC, &cache_dir) else { return };
+        let st = ctx.compute_stream;
+        const U_EXPS: usize = 32; // 32 * 1.67 MB = 53.5 MB > 32 MB L2 (true cold VRAM!)
+
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u8 = || -> u8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 56) as u8
+        };
+        let mut w2_src = vec![0u8; 768 * 2048];
+        let mut s2_src = vec![0u8; 768 * 128];
+        for b in &mut w2_src { *b = next_u8(); }
+        for s in &mut s2_src { *s = 124 + (next_u8() & 7); }
+
+        let d_w2_src = ctx.alloc(U_EXPS * 1572864).unwrap();
+        let d_s2_src = ctx.alloc(U_EXPS * 98304).unwrap();
+        let d_w2_dst = ctx.alloc(U_EXPS * 1572864).unwrap();
+        let d_s2_dst = ctx.alloc(U_EXPS * 98304).unwrap();
+        d_w2_src.copy_from_host(&w2_src).unwrap();
+        d_s2_src.copy_from_host(&s2_src).unwrap();
+
+        unsafe {
+            let mut ws = d_w2_src.ptr; let mut ss = d_s2_src.ptr;
+            let mut wd = d_w2_dst.ptr; let mut sd = d_s2_dst.ptr;
+            let mut null_p: u64 = 0;
+            let mut args: [*mut c_void; 5] = [
+                &mut ws as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
+                &mut wd as *mut _ as *mut c_void, &mut sd as *mut _ as *mut c_void,
+                &mut null_p as *mut _ as *mut c_void,
+            ];
+            ctx.launch(ctx.k.transpose_mxfp4_w2, (128, 12, U_EXPS as u32), (256, 1, 1), 0, st, &mut args).unwrap();
+        }
+        ctx.sync_compute().unwrap();
+        let t_tr = Instant::now();
+        for _ in 0..20 {
+            let mut ws = d_w2_src.ptr; let mut ss = d_s2_src.ptr;
+            let mut wd = d_w2_dst.ptr; let mut sd = d_s2_dst.ptr;
+            let mut null_p: u64 = 0;
+            let mut args: [*mut c_void; 5] = [
+                &mut ws as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
+                &mut wd as *mut _ as *mut c_void, &mut sd as *mut _ as *mut c_void,
+                &mut null_p as *mut _ as *mut c_void,
+            ];
+            unsafe { ctx.launch(ctx.k.transpose_mxfp4_w2, (128, 12, U_EXPS as u32), (256, 1, 1), 0, st, &mut args).unwrap(); }
+        }
+        ctx.sync_compute().unwrap();
+        let tr_us = t_tr.elapsed().as_secs_f64() * 1e6 / (20 * U_EXPS) as f64;
+        println!("[MXFP4 W2 Transpose] {:.2} us/expert ({:.1} GB/s)", tr_us, (2.0 * 1.671168e-3) / (tr_us * 1e-6));
+
+        let d_mid = ctx.alloc(U_EXPS * 5 * 4096 * 2).unwrap();
+        let d_sl  = ctx.alloc(U_EXPS * 4).unwrap();
+        let d_cn  = ctx.alloc(U_EXPS * 4).unwrap();
+        let d_ti  = ctx.alloc(U_EXPS * 20).unwrap();
+        let d_tw  = ctx.alloc(U_EXPS * 20).unwrap();
+        let d_acc_dense  = ctx.alloc(5 * 768 * 4).unwrap();
+        let d_acc_sparse = ctx.alloc(5 * 768 * 4).unwrap();
+
+        let sl_h: Vec<i32> = (0..U_EXPS as i32).collect();
+        let ti_h: Vec<i32> = (0..U_EXPS).flat_map(|_| [0i32, 1, 2, 3, 4]).collect();
+        let tw_h: Vec<f32> = vec![0.35f32; U_EXPS * 5];
+        d_sl.copy_from_host(unsafe { std::slice::from_raw_parts(sl_h.as_ptr() as *const u8, sl_h.len() * 4) }).unwrap();
+        d_ti.copy_from_host(unsafe { std::slice::from_raw_parts(ti_h.as_ptr() as *const u8, ti_h.len() * 4) }).unwrap();
+        d_tw.copy_from_host(unsafe { std::slice::from_raw_parts(tw_h.as_ptr() as *const u8, tw_h.len() * 4) }).unwrap();
+
+        for &m_cnt in &[1i32, 4i32, 5i32] {
+            let mut mid_h = vec![0u16; 5 * 4096];
+            for v in &mut mid_h {
+                let r = next_u8();
+                if r >= 200 { *v = 0x3800 + ((r & 7) as u16) * 0x0100; }
+            }
+            d_mid.copy_from_host(unsafe { std::slice::from_raw_parts(mid_h.as_ptr() as *const u8, mid_h.len() * 2) }).unwrap();
+            let cn_h = vec![m_cnt; 1];
+            d_cn.copy_from_host(unsafe { std::slice::from_raw_parts(cn_h.as_ptr() as *const u8, 4) }).unwrap();
+            d_acc_dense.zero_async(st).unwrap();
+            d_acc_sparse.zero_async(st).unwrap();
+
+            unsafe {
+                let mut pm = d_mid.ptr; let mut pw = d_w2_src.ptr; let mut ps = d_s2_src.ptr;
+                let mut psl = d_sl.ptr; let mut pcn = d_cn.ptr; let mut pti = d_ti.ptr;
+                let mut ptw = d_tw.ptr; let mut pac = d_acc_dense.ptr;
+                let mut a_d: [*mut c_void; 8] = [
+                    &mut pm as *mut _ as *mut c_void, &mut pw as *mut _ as *mut c_void,
+                    &mut ps as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                ];
+                ctx.launch(ctx.k.mxfp4_verify_w2_v3, (24, 1, 1), (256, 1, 1), 0, st, &mut a_d).unwrap();
+
+                let mut pw2 = d_w2_dst.ptr; let mut ps2 = d_s2_dst.ptr; let mut pac2 = d_acc_sparse.ptr;
+                let mut a_s: [*mut c_void; 8] = [
+                    &mut pm as *mut _ as *mut c_void, &mut pw2 as *mut _ as *mut c_void,
+                    &mut ps2 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void, &mut pac2 as *mut _ as *mut c_void,
+                ];
+                ctx.launch(ctx.k.mxfp4_verify_w2_sparse, (3, 1, 2), (128, 1, 1), 0, st, &mut a_s).unwrap();
+            }
+            ctx.sync_compute().unwrap();
+            let mut y_d = vec![0.0f32; (m_cnt as usize) * 768];
+            let mut y_s = vec![0.0f32; (m_cnt as usize) * 768];
+            d_acc_dense.copy_to_host(unsafe { std::slice::from_raw_parts_mut(y_d.as_mut_ptr() as *mut u8, y_d.len() * 4) }).unwrap();
+            d_acc_sparse.copy_to_host(unsafe { std::slice::from_raw_parts_mut(y_s.as_mut_ptr() as *mut u8, y_s.len() * 4) }).unwrap();
+            let mut max_abs = 0.0f32;
+            let mut sig = 0.0f64;
+            let mut err = 0.0f64;
+            for i in 0..y_d.len() {
+                let d = (y_d[i] - y_s[i]).abs();
+                if d > max_abs { max_abs = d; }
+                sig += (y_d[i] as f64) * (y_d[i] as f64);
+                err += (d as f64) * (d as f64);
+            }
+            let sqnr = 10.0 * (sig / err.max(1e-18)).log10();
+            println!("[MXFP4 Sparse W2 Parity M={}] max_abs={:.6}, SQNR={:.2} dB", m_cnt, max_abs, sqnr);
+            assert!(sqnr > 55.0, "Sparse MXFP4 W2 parity mismatch! SQNR={:.2} dB, max_abs={:.6}", sqnr, max_abs);
+        }
+
+        println!("[MXFP4 W2 Cold-VRAM Head-to-Head (U=32, 53.5MB > L2)]");
+        for &(m_cnt, union_zero) in &[(1i32, 0.84f32), (1, 0.95), (1, 0.97), (4, 0.687), (4, 0.866), (4, 0.911), (5, 0.942)] {
+            let mut mid_h = vec![0u16; U_EXPS * 5 * 4096];
+            let mut st_rng = 0x1234_5678u64 ^ ((m_cnt as u64) << 16) ^ ((union_zero * 10000.0) as u64);
+            for u in 0..U_EXPS {
+                for j in 0..4096 {
+                    st_rng = st_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let r = ((st_rng >> 32) as f32) / 4294967296.0;
+                    if r >= union_zero {
+                        for mi in 0..(m_cnt as usize) {
+                            mid_h[(u * 5 + mi) * 4096 + j] = 0x3C00;
+                        }
+                    }
+                }
+            }
+            d_mid.copy_from_host(unsafe { std::slice::from_raw_parts(mid_h.as_ptr() as *const u8, mid_h.len() * 2) }).unwrap();
+            let cn_h = vec![m_cnt; U_EXPS];
+            d_cn.copy_from_host(unsafe { std::slice::from_raw_parts(cn_h.as_ptr() as *const u8, cn_h.len() * 4) }).unwrap();
+
+            const ITERS: usize = 30;
+            for _ in 0..5 {
+                let mut pm = d_mid.ptr; let mut pw = d_w2_src.ptr; let mut ps = d_s2_src.ptr;
+                let mut psl = d_sl.ptr; let mut pcn = d_cn.ptr; let mut pti = d_ti.ptr;
+                let mut ptw = d_tw.ptr; let mut pac = d_acc_dense.ptr;
+                let mut a_d: [*mut c_void; 8] = [
+                    &mut pm as *mut _ as *mut c_void, &mut pw as *mut _ as *mut c_void,
+                    &mut ps as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                ];
+                unsafe { ctx.launch(ctx.k.mxfp4_verify_w2_v3, (24, U_EXPS as u32, 1), (256, 1, 1), 0, st, &mut a_d).unwrap(); }
+            }
+            ctx.sync_compute().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                let mut pm = d_mid.ptr; let mut pw = d_w2_src.ptr; let mut ps = d_s2_src.ptr;
+                let mut psl = d_sl.ptr; let mut pcn = d_cn.ptr; let mut pti = d_ti.ptr;
+                let mut ptw = d_tw.ptr; let mut pac = d_acc_dense.ptr;
+                let mut a_d: [*mut c_void; 8] = [
+                    &mut pm as *mut _ as *mut c_void, &mut pw as *mut _ as *mut c_void,
+                    &mut ps as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                ];
+                unsafe { ctx.launch(ctx.k.mxfp4_verify_w2_v3, (24, U_EXPS as u32, 1), (256, 1, 1), 0, st, &mut a_d).unwrap(); }
+            }
+            ctx.sync_compute().unwrap();
+            let dense_us = t0.elapsed().as_secs_f64() * 1e6 / (ITERS * U_EXPS) as f64;
+
+            for _ in 0..5 {
+                let mut pm = d_mid.ptr; let mut pw = d_w2_dst.ptr; let mut ps = d_s2_dst.ptr;
+                let mut psl = d_sl.ptr; let mut pcn = d_cn.ptr; let mut pti = d_ti.ptr;
+                let mut ptw = d_tw.ptr; let mut pac = d_acc_sparse.ptr;
+                let mut a_s: [*mut c_void; 8] = [
+                    &mut pm as *mut _ as *mut c_void, &mut pw as *mut _ as *mut c_void,
+                    &mut ps as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                ];
+                unsafe { ctx.launch(ctx.k.mxfp4_verify_w2_sparse, (3, U_EXPS as u32, 2), (128, 1, 1), 0, st, &mut a_s).unwrap(); }
+            }
+            ctx.sync_compute().unwrap();
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                let mut pm = d_mid.ptr; let mut pw = d_w2_dst.ptr; let mut ps = d_s2_dst.ptr;
+                let mut psl = d_sl.ptr; let mut pcn = d_cn.ptr; let mut pti = d_ti.ptr;
+                let mut ptw = d_tw.ptr; let mut pac = d_acc_sparse.ptr;
+                let mut a_s: [*mut c_void; 8] = [
+                    &mut pm as *mut _ as *mut c_void, &mut pw as *mut _ as *mut c_void,
+                    &mut ps as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                ];
+                unsafe { ctx.launch(ctx.k.mxfp4_verify_w2_sparse, (3, U_EXPS as u32, 2), (128, 1, 1), 0, st, &mut a_s).unwrap(); }
+            }
+            ctx.sync_compute().unwrap();
+            let sparse_us = t1.elapsed().as_secs_f64() * 1e6 / (ITERS * U_EXPS) as f64;
+            println!(
+                "  M={} union_zero={:5.1}% | Dense={:5.2} us | Sparse={:5.2} us | Speedup={:.2}x",
+                m_cnt, union_zero * 100.0, dense_us, sparse_us, dense_us / sparse_us
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_q3_alt_w2_parity_and_bench() {
+        let cache_dir = PathBuf::from(".cuda_cache");
+        let Ok(ctx) = CudaContext::new(0, KERNEL_CU_SRC, &cache_dir) else { return };
+        let st = ctx.compute_stream;
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+
+        let mut w1_4 = vec![0u8; 4096 * 384];
+        let s1_4 = vec![122u8; 4096 * 24];
+        let mut w2_4 = vec![0u8; 768 * 2048];
+        let s2_4 = vec![122u8; 768 * 128];
+        for b in &mut w1_4 { *b = (xorshift64(&mut rng) & 0xFF) as u8; }
+        for b in &mut w2_4 { *b = (xorshift64(&mut rng) & 0xFF) as u8; }
+
+        let dw1_4 = ctx.alloc(w1_4.len()).unwrap();
+        let ds1_4 = ctx.alloc(s1_4.len()).unwrap();
+        let dw2_4_row = ctx.alloc(w2_4.len()).unwrap();
+        let ds2_4_row = ctx.alloc(s2_4.len()).unwrap();
+        let dw2_4 = ctx.alloc(w2_4.len()).unwrap();
+        let ds2_4 = ctx.alloc(s2_4.len()).unwrap();
+        dw1_4.copy_from_host(&w1_4).unwrap();
+        ds1_4.copy_from_host(&s1_4).unwrap();
+        dw2_4_row.copy_from_host(&w2_4).unwrap();
+        ds2_4_row.copy_from_host(&s2_4).unwrap();
+        unsafe {
+            let mut ws = dw2_4_row.ptr; let mut ss = ds2_4_row.ptr;
+            let mut wd = dw2_4.ptr; let mut sd = ds2_4.ptr;
+            let mut null_p: u64 = 0;
+            let mut a_tr: [*mut c_void; 5] = [
+                &mut ws as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
+                &mut wd as *mut _ as *mut c_void, &mut sd as *mut _ as *mut c_void,
+                &mut null_p as *mut _ as *mut c_void,
+            ];
+            ctx.launch(ctx.k.transpose_mxfp4_w2, (128, 12, 1), (256, 1, 1), 0, st, &mut a_tr).unwrap();
+        }
+
+        // Shared inputs for W2-only + Full-Chain SQNR checks (M=1, 4, 5)
+        let mut h_z_all = vec![0u16; 5 * 1280];
+        let mut z_f32 = vec![vec![0.0f32; 768]; 5];
+        for mi in 0..5 {
+            for c in 0..768 {
+                let raw = ((xorshift64(&mut rng) % 2000) as f32 - 1000.0) * 0.0012;
+                let h = bf16_from_f32(raw);
+                h_z_all[mi * 1280 + 512 + c] = h;
+                z_f32[mi][c] = f32::from_bits((h as u32) << 16);
+            }
+        }
+        let d_z = ctx.alloc(h_z_all.len() * 2).unwrap();
+        d_z.copy_from_host(unsafe { std::slice::from_raw_parts(h_z_all.as_ptr() as *const u8, h_z_all.len() * 2) }).unwrap();
+        let d_mid = ctx.alloc(5 * 4096 * 2).unwrap();
+        let d_sl  = ctx.alloc(4).unwrap();
+        let d_cn  = ctx.alloc(4).unwrap();
+        let d_ti  = ctx.alloc(20).unwrap();
+        let d_tw  = ctx.alloc(20).unwrap();
+        let d_acc = ctx.alloc(5 * 768 * 4).unwrap();
+        let sl_h = [0i32];
+        let tids_h = [0i32, 1, 2, 3, 4];
+        let tws_h = [0.4f32, 0.3, 0.2, 0.1, 0.15];
+        d_sl.copy_from_host(unsafe { std::slice::from_raw_parts(sl_h.as_ptr() as *const u8, 4) }).unwrap();
+        d_ti.copy_from_host(unsafe { std::slice::from_raw_parts(tids_h.as_ptr() as *const u8, 20) }).unwrap();
+        d_tw.copy_from_host(unsafe { std::slice::from_raw_parts(tws_h.as_ptr() as *const u8, 20) }).unwrap();
+
+        let mut mid_test = vec![0u16; 5 * 4096];
+        let mut mid_f32 = vec![0.0f32; 4096];
+        for j in 0..4096 {
+            if (xorshift64(&mut rng) % 10) == 0 {
+                let v = ((xorshift64(&mut rng) % 100) as f32 + 1.0) * 0.02;
+                let bits = (v / 32.0).to_bits();
+                let sign = (bits >> 16) & 0x8000;
+                let exp = ((bits >> 23) & 0xFF) as i32 - 112;
+                let mant = (bits >> 13) & 0x3FF;
+                let h = if exp <= 0 { 0u16 } else { (sign | ((exp as u32) << 10) | mant) as u16 };
+                mid_test[j] = h;
+                mid_f32[j] = v;
+            }
+        }
+        let mut y_w2_ref = vec![0.0f32; 768];
+        for r in 0..768 {
+            let mut s = 0.0f32;
+            for j in 0..4096 {
+                if mid_f32[j] == 0.0 { continue; }
+                let byte = w2_4[r * 2048 + (j >> 1)];
+                let nib = if (j & 1) != 0 { byte >> 4 } else { byte & 0xF };
+                let sc = e8m0_f32(s2_4[r * 128 + (j >> 5)]);
+                s += f32_from_fp4(nib) * sc * mid_f32[j];
+            }
+            y_w2_ref[r] = s * tws_h[0];
+        }
+
+        let mut y_chain_ref = vec![vec![0.0f32; 768]; 5];
+        for mi in 0..5 {
+            let mut mid_ref = vec![0.0f32; 4096];
+            for j in 0..4096 {
+                let mut s = 0.0f32;
+                for c in 0..768 {
+                    let byte = w1_4[j * 384 + (c >> 1)];
+                    let nib = if (c & 1) != 0 { byte >> 4 } else { byte & 0xF };
+                    let sc = e8m0_f32(s1_4[j * 24 + (c >> 5)]);
+                    s += f32_from_fp4(nib) * sc * z_f32[mi][c];
+                }
+                mid_ref[j] = clamped_relu2_cpu(s);
+            }
+            for r in 0..768 {
+                let mut s = 0.0f32;
+                for j in 0..4096 {
+                    if mid_ref[j] == 0.0 { continue; }
+                    let byte = w2_4[r * 2048 + (j >> 1)];
+                    let nib = if (j & 1) != 0 { byte >> 4 } else { byte & 0xF };
+                    let sc = e8m0_f32(s2_4[r * 128 + (j >> 5)]);
+                    s += f32_from_fp4(nib) * sc * mid_ref[j];
+                }
+                y_chain_ref[mi][r] = s * tws_h[mi];
+            }
+        }
+
+        const U_EXPS: usize = 32;
+        let d_mid_b = ctx.alloc(U_EXPS * 5 * 4096 * 2).unwrap();
+        let d_sl_b  = ctx.alloc(U_EXPS * 4).unwrap();
+        let d_cn_b  = ctx.alloc(U_EXPS * 4).unwrap();
+        let d_ti_b  = ctx.alloc(U_EXPS * 20).unwrap();
+        let d_tw_b  = ctx.alloc(U_EXPS * 20).unwrap();
+        let sl_hb: Vec<i32> = (0..U_EXPS as i32).collect();
+        let ti_hb: Vec<i32> = vec![0i32; U_EXPS * 5];
+        let tw_hb: Vec<f32> = vec![0.3f32; U_EXPS * 5];
+        d_sl_b.copy_from_host(unsafe { std::slice::from_raw_parts(sl_hb.as_ptr() as *const u8, sl_hb.len() * 4) }).unwrap();
+        d_ti_b.copy_from_host(unsafe { std::slice::from_raw_parts(ti_hb.as_ptr() as *const u8, ti_hb.len() * 4) }).unwrap();
+        d_tw_b.copy_from_host(unsafe { std::slice::from_raw_parts(tw_hb.as_ptr() as *const u8, tw_hb.len() * 4) }).unwrap();
+
+        let variants = [
+            ("Q2-BitPlanar (2.00 bpw)", crate::expert_cache::Q3Q2_W2_BYTES, ctx.k.evict_mxfp4_to_q3q2, ctx.k.q3q2_verify_w2, 8.2f64),
+            ("2D-Abs8 (2.50 bpw)",      crate::expert_cache::Q3D28_W2_BYTES, ctx.k.evict_mxfp4_to_q3d28, ctx.k.q3d28_verify_w2, 11.0f64),
+        ];
+
+        for &(label, w2_bytes, k_evict, k_verify, min_w2_sqnr) in &variants {
+            let dqw1 = ctx.alloc(crate::expert_cache::Q3_W1_BYTES).unwrap();
+            let dqs1 = ctx.alloc(crate::expert_cache::Q3_S1_BYTES).unwrap();
+            let dqw2 = ctx.alloc(w2_bytes).unwrap();
+            let dqs2 = ctx.alloc(crate::expert_cache::Q3_S2_BYTES).unwrap();
+            let t_ev = Instant::now();
+            unsafe {
+                let mut p_w14 = dw1_4.ptr; let mut p_s14 = ds1_4.ptr;
+                let mut p_w24 = dw2_4.ptr; let mut p_s24 = ds2_4.ptr;
+                let mut p_qw1 = dqw1.ptr; let mut p_qs1 = dqs1.ptr;
+                let mut p_qw2 = dqw2.ptr; let mut p_qs2 = dqs2.ptr;
+                let mut src_i = 0i32; let mut dst_i = 0i32;
+                let mut a_ev: [*mut c_void; 10] = [
+                    &mut p_w14 as *mut _ as *mut c_void, &mut p_s14 as *mut _ as *mut c_void,
+                    &mut p_w24 as *mut _ as *mut c_void, &mut p_s24 as *mut _ as *mut c_void,
+                    &mut p_qw1 as *mut _ as *mut c_void, &mut p_qs1 as *mut _ as *mut c_void,
+                    &mut p_qw2 as *mut _ as *mut c_void, &mut p_qs2 as *mut _ as *mut c_void,
+                    &mut src_i as *mut _ as *mut c_void, &mut dst_i as *mut _ as *mut c_void,
+                ];
+                ctx.launch(k_evict, (1792, 1, 1), (128, 1, 1), 0, st, &mut a_ev).unwrap();
+            }
+            ctx.sync_compute().unwrap();
+            let ev_us = t_ev.elapsed().as_secs_f64() * 1e6;
+
+            // Measure warm eviction latency (20 iters)
+            let t_ev2 = Instant::now();
+            for _ in 0..20 {
+                unsafe {
+                    let mut p_w14 = dw1_4.ptr; let mut p_s14 = ds1_4.ptr;
+                    let mut p_w24 = dw2_4.ptr; let mut p_s24 = ds2_4.ptr;
+                    let mut p_qw1 = dqw1.ptr; let mut p_qs1 = dqs1.ptr;
+                    let mut p_qw2 = dqw2.ptr; let mut p_qs2 = dqs2.ptr;
+                    let mut src_i = 0i32; let mut dst_i = 0i32;
+                    let mut a_ev: [*mut c_void; 10] = [
+                        &mut p_w14 as *mut _ as *mut c_void, &mut p_s14 as *mut _ as *mut c_void,
+                        &mut p_w24 as *mut _ as *mut c_void, &mut p_s24 as *mut _ as *mut c_void,
+                        &mut p_qw1 as *mut _ as *mut c_void, &mut p_qs1 as *mut _ as *mut c_void,
+                        &mut p_qw2 as *mut _ as *mut c_void, &mut p_qs2 as *mut _ as *mut c_void,
+                        &mut src_i as *mut _ as *mut c_void, &mut dst_i as *mut _ as *mut c_void,
+                    ];
+                    ctx.launch(k_evict, (1792, 1, 1), (128, 1, 1), 0, st, &mut a_ev).unwrap();
+                }
+            }
+            ctx.sync_compute().unwrap();
+            let ev_warm_us = t_ev2.elapsed().as_secs_f64() * 1e6 / 20.0;
+
+            // 1) Standalone W2-only SQNR
+            d_mid.copy_from_host(unsafe { std::slice::from_raw_parts(mid_test.as_ptr() as *const u8, mid_test.len() * 2) }).unwrap();
+            let one = 1i32;
+            d_cn.copy_from_host(unsafe { std::slice::from_raw_parts(&one as *const i32 as *const u8, 4) }).unwrap();
+            d_acc.zero_async(st).unwrap();
+            unsafe {
+                let mut pm = d_mid.ptr; let mut pq2 = dqw2.ptr; let mut ps2 = dqs2.ptr;
+                let mut psl = d_sl.ptr; let mut pcn = d_cn.ptr; let mut pti = d_ti.ptr;
+                let mut ptw = d_tw.ptr; let mut pac = d_acc.ptr;
+                let mut a2: [*mut c_void; 8] = [
+                    &mut pm as *mut _ as *mut c_void, &mut pq2 as *mut _ as *mut c_void,
+                    &mut ps2 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                ];
+                ctx.launch(k_verify, (24, 1, 1), (128, 1, 1), 0, st, &mut a2).unwrap();
+            }
+            ctx.sync_compute().unwrap();
+            let mut y_w2 = vec![0.0f32; 768];
+            d_acc.copy_to_host(unsafe { std::slice::from_raw_parts_mut(y_w2.as_mut_ptr() as *mut u8, 768 * 4) }).unwrap();
+            let mut sig = 0.0f64; let mut err = 0.0f64;
+            for r in 0..768 {
+                sig += (y_w2_ref[r] as f64).powi(2);
+                err += ((y_w2_ref[r] - y_w2[r]) as f64).powi(2);
+            }
+            let w2_sqnr = 10.0 * (sig / err.max(1e-12)).log10();
+            println!(
+                "[{} W2-ONLY] SQNR = {:.2} dB | Evict = {:.1} us (1st {:.0} us) | ref={:.4?} vs got={:.4?}",
+                label, w2_sqnr, ev_warm_us, ev_us, &y_w2_ref[..4], &y_w2[..4]
+            );
+            assert!(w2_sqnr >= min_w2_sqnr, "{} W2 SQNR {:.2} dB < {:.2} dB", label, w2_sqnr, min_w2_sqnr);
+
+            // 2) Full 2-layer chain SQNR (M=1, M=4, and M=5)
+            for &m_cnt in &[1i32, 4i32, 5i32] {
+                d_cn.copy_from_host(unsafe { std::slice::from_raw_parts(&m_cnt as *const i32 as *const u8, 4) }).unwrap();
+                d_acc.zero_async(st).unwrap();
+                unsafe {
+                    let mut pz = d_z.ptr; let mut pq1 = dqw1.ptr; let mut ps1 = dqs1.ptr;
+                    let mut psl = d_sl.ptr; let mut pcn = d_cn.ptr; let mut pti = d_ti.ptr; let mut pm = d_mid.ptr;
+                    let mut a1: [*mut c_void; 7] = [
+                        &mut pz as *mut _ as *mut c_void, &mut pq1 as *mut _ as *mut c_void,
+                        &mut ps1 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                        &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                        &mut pm as *mut _ as *mut c_void,
+                    ];
+                    ctx.launch(ctx.k.q3_verify_w1, (64, 1, 1), (256, 1, 1), 0, st, &mut a1).unwrap();
+                    let mut pq2 = dqw2.ptr; let mut ps2 = dqs2.ptr; let mut ptw = d_tw.ptr; let mut pac = d_acc.ptr;
+                    let mut a2: [*mut c_void; 8] = [
+                        &mut pm as *mut _ as *mut c_void, &mut pq2 as *mut _ as *mut c_void,
+                        &mut ps2 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                        &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                        &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                    ];
+                    ctx.launch(k_verify, (24, 1, 1), (128, 1, 1), 0, st, &mut a2).unwrap();
+                }
+                ctx.sync_compute().unwrap();
+                let mut y_got = vec![0.0f32; (m_cnt as usize) * 768];
+                d_acc.copy_to_host(unsafe { std::slice::from_raw_parts_mut(y_got.as_mut_ptr() as *mut u8, y_got.len() * 4) }).unwrap();
+                let mut sig_p = 0.0f64; let mut err_p = 0.0f64;
+                for mi in 0..(m_cnt as usize) {
+                    for r in 0..768 {
+                        let yref = y_chain_ref[mi][r];
+                        sig_p += (yref as f64).powi(2);
+                        err_p += ((yref - y_got[mi * 768 + r]) as f64).powi(2);
+                    }
+                }
+                let sqnr = 10.0 * (sig_p / err_p.max(1e-12)).log10();
+                println!("[{} Full Chain M={}] SQNR = {:.2} dB", label, m_cnt, sqnr);
+                assert!(sqnr > 6.5, "{} chain SQNR {:.2} dB too low!", label, sqnr);
+            }
+
+            // 3) Cold-VRAM W2 Latency Sweep (U=32 experts -> 25..31 MB, forces real GDDR7 reads!)
+            let dqw2_b = ctx.alloc(U_EXPS * w2_bytes).unwrap();
+            let dqs2_b = ctx.alloc(U_EXPS * crate::expert_cache::Q3_S2_BYTES).unwrap();
+            for &(m_cnt, zp) in &[(1i32, 97usize), (4i32, 97usize), (5i32, 97usize)] {
+                let cn_h = vec![m_cnt; U_EXPS];
+                d_cn_b.copy_from_host(unsafe { std::slice::from_raw_parts(cn_h.as_ptr() as *const u8, cn_h.len() * 4) }).unwrap();
+                let mut m_h = vec![0u16; U_EXPS * 5 * 4096];
+                for v in &mut m_h {
+                    if (xorshift64(&mut rng) % 100) as usize >= zp { *v = 0x3C00; }
+                }
+                d_mid_b.copy_from_host(unsafe { std::slice::from_raw_parts(m_h.as_ptr() as *const u8, m_h.len() * 2) }).unwrap();
+                let mut pm = d_mid_b.ptr; let mut pw = dqw2_b.ptr; let mut ps = dqs2_b.ptr;
+                let mut psl = d_sl_b.ptr; let mut pcn = d_cn_b.ptr; let mut pti = d_ti_b.ptr;
+                let mut ptw = d_tw_b.ptr; let mut pac = d_acc.ptr;
+                for _ in 0..5 {
+                    let mut a2: [*mut c_void; 8] = [
+                        &mut pm as *mut _ as *mut c_void, &mut pw as *mut _ as *mut c_void,
+                        &mut ps as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                        &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                        &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                    ];
+                    unsafe { ctx.launch(k_verify, (24, U_EXPS as u32, 1), (128, 1, 1), 0, st, &mut a2).unwrap(); }
+                }
+                ctx.sync_compute().unwrap();
+                let tq = Instant::now();
+                for _ in 0..20 {
+                    let mut a2: [*mut c_void; 8] = [
+                        &mut pm as *mut _ as *mut c_void, &mut pw as *mut _ as *mut c_void,
+                        &mut ps as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                        &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                        &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                    ];
+                    unsafe { ctx.launch(k_verify, (24, U_EXPS as u32, 1), (128, 1, 1), 0, st, &mut a2).unwrap(); }
+                }
+                ctx.sync_compute().unwrap();
+                let us = tq.elapsed().as_secs_f64() * 1e6 / (20.0 * U_EXPS as f64);
+                println!("[COLD-VRAM {} (U=32, M={})] zeros={:2}% -> {:5.2} us/expert", label, m_cnt, zp, us);
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_mxfp8_m4_and_q3_w1_parity_and_bench() {
+        let cache_dir = std::env::temp_dir().join("nemochonk_test_cache");
+        let Ok(ctx) = CudaContext::new(0, KERNEL_CU_SRC, &cache_dir) else { return };
+        let st = ctx.compute_stream;
+        let mut rng = 0x55AA_1234_9876_CAFEu64;
+
+        // 1) MXFP8 M=2..5 f16x2+SMEM parity vs exact M=1 mxfp8_gemv + real w_gdp_in (18528x3072) GB/s!
+        const N_GDP: usize = 18528;
+        const K_DIM: usize = 3072;
+        const M_MAX: usize = 5;
+        let mut h_x = vec![0u16; M_MAX * K_DIM];
+        for v in &mut h_x {
+            let f = ((xorshift64(&mut rng) % 2001) as f32 - 1000.0) * 0.004;
+            *v = (f.to_bits() >> 16) as u16;
+        }
+        let mut h_w = vec![0u8; N_GDP * K_DIM];
+        let mut h_s = vec![127u8; N_GDP * (K_DIM / 32)];
+        // Random valid OCP FP8 E4M3FN codes (avoid 0x7F/0xFF NaN)
+        for v in &mut h_w {
+            let b = (xorshift64(&mut rng) & 0xFF) as u8;
+            *v = if (b & 0x7F) == 0x7F { b & 0xFE } else { b };
+        }
+        for s in &mut h_s {
+            *s = 123 + (xorshift64(&mut rng) % 7) as u8;
+        }
+        let dx = ctx.alloc(h_x.len() * 2).unwrap();
+        let dw = ctx.alloc(h_w.len()).unwrap();
+        let ds = ctx.alloc(h_s.len()).unwrap();
+        let do_ref = ctx.alloc(M_MAX * N_GDP * 2).unwrap();
+        let do_new = ctx.alloc(M_MAX * N_GDP * 2).unwrap();
+        dx.copy_from_host_async_at(0, h_x.as_ptr() as *const u8, h_x.len() * 2, st).unwrap();
+        dw.copy_from_host_async_at(0, h_w.as_ptr(), h_w.len(), st).unwrap();
+        ds.copy_from_host_async_at(0, h_s.as_ptr(), h_s.len(), st).unwrap();
+        ctx.sync_compute().unwrap();
+
+        let grid_n = ((N_GDP + 3) / 4) as u32;
+        // Reference: run mxfp8_gemv row-by-row for m = 0..5
+        for mi in 0..M_MAX {
+            let mut xp = dx.byte_ptr(mi * K_DIM * 2);
+            let mut wp = dw.ptr;
+            let mut sp = ds.ptr;
+            let mut op = do_ref.byte_ptr(mi * N_GDP * 2);
+            let mut ni = N_GDP as i32;
+            let mut ki = K_DIM as i32;
+            let mut ri = 0i32;
+            let mut args: [*mut c_void; 7] = [
+                &mut xp as *mut _ as *mut c_void, &mut wp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void, &mut op as *mut _ as *mut c_void,
+                &mut ni as *mut _ as *mut c_void, &mut ki as *mut _ as *mut c_void,
+                &mut ri as *mut _ as *mut c_void,
+            ];
+            unsafe { ctx.launch(ctx.k.mxfp8_gemv, (grid_n, 1, 1), (128, 1, 1), 0, st, &mut args).unwrap(); }
+        }
+        ctx.sync_compute().unwrap();
+        let mut h_ref = vec![0u16; M_MAX * N_GDP];
+        do_ref.copy_to_host(unsafe { std::slice::from_raw_parts_mut(h_ref.as_mut_ptr() as *mut u8, h_ref.len() * 2) }).unwrap();
+
+        for &m_cnt in &[2usize, 3, 4, 5] {
+            let mut xp = dx.ptr; let mut wp = dw.ptr; let mut sp = ds.ptr; let mut op = do_new.ptr;
+            let mut mi = m_cnt as i32; let mut ni = N_GDP as i32; let mut ki = K_DIM as i32; let mut ri = 0i32;
+            let mut args: [*mut c_void; 8] = [
+                &mut xp as *mut _ as *mut c_void, &mut wp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void, &mut op as *mut _ as *mut c_void,
+                &mut mi as *mut _ as *mut c_void, &mut ni as *mut _ as *mut c_void,
+                &mut ki as *mut _ as *mut c_void, &mut ri as *mut _ as *mut c_void,
+            ];
+            for _ in 0..5 {
+                unsafe { ctx.launch(ctx.k.mxfp8_gemm_prefill, (grid_n, 1, 1), (128, 1, 1), 0, st, &mut args).unwrap(); }
+            }
+            ctx.sync_compute().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..30 {
+                unsafe { ctx.launch(ctx.k.mxfp8_gemm_prefill, (grid_n, 1, 1), (128, 1, 1), 0, st, &mut args).unwrap(); }
+            }
+            ctx.sync_compute().unwrap();
+            let us = t0.elapsed().as_secs_f64() * 1e6 / 30.0;
+            let gbps = ((N_GDP * K_DIM + N_GDP * (K_DIM / 32)) as f64) / (us * 1e3);
+
+            let mut h_got = vec![0u16; m_cnt * N_GDP];
+            do_new.copy_to_host(unsafe { std::slice::from_raw_parts_mut(h_got.as_mut_ptr() as *mut u8, h_got.len() * 2) }).unwrap();
+            let mut sig = 0.0f64; let mut err = 0.0f64;
+            for i in 0..(m_cnt * N_GDP) {
+                let r = f32::from_bits((h_ref[i] as u32) << 16) as f64;
+                let g = f32::from_bits((h_got[i] as u32) << 16) as f64;
+                sig += r * r;
+                err += (r - g) * (r - g);
+            }
+            let sqnr = 10.0 * (sig / err.max(1e-18)).log10();
+            println!("[MXFP8 GEMM 18528x3072 M={}] {:6.1} us ({:5.1} GB/s) | SQNR vs FP32-ref = {:.1} dB", m_cnt, us, gbps, sqnr);
+            assert!(sqnr > 42.0, "MXFP8 M={} SQNR {:.1} dB too low!", m_cnt, sqnr);
+        }
+
+        // 2) Cold-VRAM W1 speed: mxfp4_verify_w1_v3 vs q3_verify_w1 (U=32 experts, M=4)
+        const U_EXPS: usize = 32;
+        let dz = ctx.alloc(5 * 1280 * 2).unwrap();
+        let dmid = ctx.alloc(U_EXPS * 5 * 4096 * 2).unwrap();
+        let dsl = ctx.alloc(U_EXPS * 4).unwrap();
+        let dcn = ctx.alloc(U_EXPS * 4).unwrap();
+        let dti = ctx.alloc(U_EXPS * 5 * 4).unwrap();
+        let sl_h: Vec<i32> = (0..U_EXPS as i32).collect();
+        let cn_h = vec![4i32; U_EXPS];
+        let ti_h: Vec<i32> = (0..U_EXPS).flat_map(|_| [0i32, 1, 2, 3, 4]).collect();
+        dsl.copy_from_host(unsafe { std::slice::from_raw_parts(sl_h.as_ptr() as *const u8, sl_h.len() * 4) }).unwrap();
+        dcn.copy_from_host(unsafe { std::slice::from_raw_parts(cn_h.as_ptr() as *const u8, cn_h.len() * 4) }).unwrap();
+        dti.copy_from_host(unsafe { std::slice::from_raw_parts(ti_h.as_ptr() as *const u8, ti_h.len() * 4) }).unwrap();
+
+        let dw1_4 = ctx.alloc(U_EXPS * 4096 * 384).unwrap();
+        let ds1_4 = ctx.alloc(U_EXPS * 4096 * 24).unwrap();
+        let dw1_3 = ctx.alloc(U_EXPS * crate::expert_cache::Q3_W1_BYTES).unwrap();
+        let ds1_3 = ctx.alloc(U_EXPS * crate::expert_cache::Q3_S1_BYTES).unwrap();
+
+        for (name, k_fn, pw, ps, bytes_per_exp) in [
+            ("MXFP4 W1 (4b)", ctx.k.mxfp4_verify_w1_v3, dw1_4.ptr, ds1_4.ptr, (4096 * (384 + 24)) as f64),
+            ("Q3 W1 (3b)   ", ctx.k.q3_verify_w1,       dw1_3.ptr, ds1_3.ptr, (crate::expert_cache::Q3_W1_BYTES + crate::expert_cache::Q3_S1_BYTES) as f64),
+        ] {
+            let mut pz = dz.ptr; let mut pw_p = pw; let mut ps_p = ps;
+            let mut psl = dsl.ptr; let mut pcn = dcn.ptr; let mut pti = dti.ptr; let mut pm = dmid.ptr;
+            for _ in 0..5 {
+                let mut a1: [*mut c_void; 7] = [
+                    &mut pz as *mut _ as *mut c_void, &mut pw_p as *mut _ as *mut c_void,
+                    &mut ps_p as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                ];
+                unsafe { ctx.launch(k_fn, (64, U_EXPS as u32, 1), (256, 1, 1), 0, st, &mut a1).unwrap(); }
+            }
+            ctx.sync_compute().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..20 {
+                let mut a1: [*mut c_void; 7] = [
+                    &mut pz as *mut _ as *mut c_void, &mut pw_p as *mut _ as *mut c_void,
+                    &mut ps_p as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                ];
+                unsafe { ctx.launch(k_fn, (64, U_EXPS as u32, 1), (256, 1, 1), 0, st, &mut a1).unwrap(); }
+            }
+            ctx.sync_compute().unwrap();
+            let us = t0.elapsed().as_secs_f64() * 1e6 / (20.0 * U_EXPS as f64);
+            let gbps = bytes_per_exp / (us * 1e3);
+            println!("[COLD-VRAM {} (U=32, M=4)] {:5.2} us/expert ({:5.1} GB/s)", name, us, gbps);
+        }
+    }
+
+    #[test]
+    fn gpu_prefill16_tc_parity_and_bench() {
+        let cache_dir = std::env::temp_dir().join("nemochonk_test_cache");
+        let Ok(ctx) = CudaContext::new(0, KERNEL_CU_SRC, &cache_dir) else { return };
+        let st = ctx.compute_stream;
+        let mut rng = 0x1616_BEEF_CAFE_2026u64;
+
+        // Build 1 random MXFP4 expert (W1 + transposed W2) and evict into Q3, Q2, and 2D-Abs8
+        let mut h_w1 = vec![0u8; 4096 * 384];
+        let mut h_s1 = vec![125u8; 4096 * 24];
+        let mut h_w2_row = vec![0u8; 768 * 2048];
+        let mut h_s2_row = vec![125u8; 768 * 128];
+        for b in &mut h_w1 { *b = (xorshift64(&mut rng) & 0xFF) as u8; }
+        for s in &mut h_s1 { *s = 123 + (xorshift64(&mut rng) % 5) as u8; }
+        for b in &mut h_w2_row { *b = (xorshift64(&mut rng) & 0xFF) as u8; }
+        for s in &mut h_s2_row { *s = 123 + (xorshift64(&mut rng) % 5) as u8; }
+
+        let dw1_4 = ctx.alloc(h_w1.len()).unwrap();
+        let ds1_4 = ctx.alloc(h_s1.len()).unwrap();
+        let dw2_row = ctx.alloc(h_w2_row.len()).unwrap();
+        let ds2_row = ctx.alloc(h_s2_row.len()).unwrap();
+        let dw2_4 = ctx.alloc(h_w2_row.len()).unwrap();
+        let ds2_4 = ctx.alloc(h_s2_row.len()).unwrap();
+        dw1_4.copy_from_host_async_at(0, h_w1.as_ptr(), h_w1.len(), st).unwrap();
+        ds1_4.copy_from_host_async_at(0, h_s1.as_ptr(), h_s1.len(), st).unwrap();
+        dw2_row.copy_from_host_async_at(0, h_w2_row.as_ptr(), h_w2_row.len(), st).unwrap();
+        ds2_row.copy_from_host_async_at(0, h_s2_row.as_ptr(), h_s2_row.len(), st).unwrap();
+        unsafe {
+            let mut ws = dw2_row.ptr; let mut ss = ds2_row.ptr;
+            let mut wd = dw2_4.ptr; let mut sd = ds2_4.ptr;
+            let mut null_p: u64 = 0;
+            let mut a_tr: [*mut c_void; 5] = [
+                &mut ws as *mut _ as *mut c_void, &mut ss as *mut _ as *mut c_void,
+                &mut wd as *mut _ as *mut c_void, &mut sd as *mut _ as *mut c_void,
+                &mut null_p as *mut _ as *mut c_void,
+            ];
+            ctx.launch(ctx.k.transpose_mxfp4_w2, (128, 12, 1), (256, 1, 1), 0, st, &mut a_tr).unwrap();
+        }
+
+        // 16 random latent tokens z_all (16, 1280) bf16
+        let mut h_z = vec![0u16; 16 * 1280];
+        for mi in 0..16 {
+            for c in 0..768 {
+                let f = ((xorshift64(&mut rng) % 2001) as f32 - 1000.0) * 0.002;
+                h_z[mi * 1280 + 512 + c] = (f.to_bits() >> 16) as u16;
+            }
+        }
+        let d_z = ctx.alloc(h_z.len() * 2).unwrap();
+        d_z.copy_from_host_async_at(0, h_z.as_ptr() as *const u8, h_z.len() * 2, st).unwrap();
+        let d_mid = ctx.alloc(16 * 16 * 4096 * 2).unwrap();
+        let d_acc_ref = ctx.alloc(16 * 768 * 4).unwrap();
+        let d_acc_pf  = ctx.alloc(16 * 768 * 4).unwrap();
+
+        let d_sl1 = ctx.alloc(64).unwrap();
+        let d_cn1 = ctx.alloc(64).unwrap();
+        let d_ti1 = ctx.alloc(16 * 4).unwrap();
+        let d_tw1 = ctx.alloc(16 * 4).unwrap();
+        let sl0 = [0i32];
+        let tids16: Vec<i32> = (0..16).collect();
+        let tws16: Vec<f32> = (0..16).map(|i| 0.15 + 0.03 * (i as f32)).collect();
+        d_sl1.copy_from_host_async_at(0, sl0.as_ptr() as *const u8, 4, st).unwrap();
+        d_ti1.copy_from_host_async_at(0, tids16.as_ptr() as *const u8, 64, st).unwrap();
+        d_tw1.copy_from_host_async_at(0, tws16.as_ptr() as *const u8, 64, st).unwrap();
+
+        // Check MXFP4 M=16, 11, 3 vs verify_w1_v3 + verify_w2_sparse (run in chunks of 4)
+        for &m_test in &[16usize, 11, 3] {
+            d_acc_ref.zero_async(st).unwrap();
+            let mut off = 0usize;
+            while off < m_test {
+                let c = (m_test - off).min(4);
+                let cn_c = [c as i32];
+                let mut ti_c = [0i32; 5];
+                let mut tw_c = [0.0f32; 5];
+                for i in 0..c { ti_c[i] = tids16[off + i]; tw_c[i] = tws16[off + i]; }
+                d_cn1.copy_from_host_async_at(0, cn_c.as_ptr() as *const u8, 4, st).unwrap();
+                let d_ti5 = ctx.alloc(20).unwrap();
+                let d_tw5 = ctx.alloc(20).unwrap();
+                d_ti5.copy_from_host_async_at(0, ti_c.as_ptr() as *const u8, 20, st).unwrap();
+                d_tw5.copy_from_host_async_at(0, tw_c.as_ptr() as *const u8, 20, st).unwrap();
+                let mut pz = d_z.ptr; let mut pw1 = dw1_4.ptr; let mut ps1 = ds1_4.ptr;
+                let mut psl = d_sl1.ptr; let mut pcn = d_cn1.ptr; let mut pti = d_ti5.ptr; let mut pm = d_mid.ptr;
+                let mut a1: [*mut c_void; 7] = [
+                    &mut pz as *mut _ as *mut c_void, &mut pw1 as *mut _ as *mut c_void,
+                    &mut ps1 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                ];
+                unsafe { ctx.launch(ctx.k.mxfp4_verify_w1_v3, (64, 1, 1), (256, 1, 1), 0, st, &mut a1).unwrap(); }
+                let mut pw2 = dw2_4.ptr; let mut ps2 = ds2_4.ptr; let mut ptw = d_tw5.ptr; let mut pac = d_acc_ref.ptr;
+                let mut a2: [*mut c_void; 8] = [
+                    &mut pm as *mut _ as *mut c_void, &mut pw2 as *mut _ as *mut c_void,
+                    &mut ps2 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                ];
+                unsafe { ctx.launch(ctx.k.mxfp4_verify_w2_sparse, (3, 1, 2), (128, 1, 1), 0, st, &mut a2).unwrap(); }
+                ctx.sync_compute().unwrap();
+                off += c;
+            }
+            d_acc_pf.zero_async(st).unwrap();
+            let cn_m = [m_test as i32];
+            d_cn1.copy_from_host_async_at(0, cn_m.as_ptr() as *const u8, 4, st).unwrap();
+            let mut pz = d_z.ptr; let mut pw1 = dw1_4.ptr; let mut ps1 = ds1_4.ptr;
+            let mut psl = d_sl1.ptr; let mut pcn = d_cn1.ptr; let mut pti = d_ti1.ptr; let mut pm = d_mid.ptr;
+            let mut a1: [*mut c_void; 7] = [
+                &mut pz as *mut _ as *mut c_void, &mut pw1 as *mut _ as *mut c_void,
+                &mut ps1 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                &mut pm as *mut _ as *mut c_void,
+            ];
+            unsafe { ctx.launch(ctx.k.mxfp4_prefill_w1_tc16, (64, 1, 1), (128, 1, 1), 0, st, &mut a1).unwrap(); }
+            let mut pw2 = dw2_4.ptr; let mut ps2 = ds2_4.ptr; let mut ptw = d_tw1.ptr; let mut pac = d_acc_pf.ptr;
+            let mut a2: [*mut c_void; 8] = [
+                &mut pm as *mut _ as *mut c_void, &mut pw2 as *mut _ as *mut c_void,
+                &mut ps2 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+            ];
+            unsafe { ctx.launch(ctx.k.mxfp4_prefill_w2_sparse16, (12, 1, 1), (128, 1, 1), 0, st, &mut a2).unwrap(); }
+            ctx.sync_compute().unwrap();
+            let mut y_ref = vec![0.0f32; m_test * 768];
+            let mut y_pf  = vec![0.0f32; m_test * 768];
+            d_acc_ref.copy_to_host(unsafe { std::slice::from_raw_parts_mut(y_ref.as_mut_ptr() as *mut u8, y_ref.len() * 4) }).unwrap();
+            d_acc_pf.copy_to_host(unsafe { std::slice::from_raw_parts_mut(y_pf.as_mut_ptr() as *mut u8, y_pf.len() * 4) }).unwrap();
+            let mut sig = 0.0f64; let mut err = 0.0f64;
+            for i in 0..y_ref.len() {
+                sig += (y_ref[i] as f64).powi(2);
+                err += ((y_ref[i] - y_pf[i]) as f64).powi(2);
+            }
+            let sqnr = 10.0 * (sig / err.max(1e-18)).log10();
+            println!("[MXFP4 Prefill-TC16 M={:2}] Parity SQNR vs M=4 ref = {:.1} dB", m_test, sqnr);
+            assert!(sqnr > 50.0, "MXFP4 Prefill-TC16 M={} SQNR {:.1} dB too low!", m_test, sqnr);
+        }
+
+        // Check Q3, Q2, and 2D-Abs8 M=16 parity vs verify_w1 + verify_w2 (chunks of 4)
+        for &(name, w2_b, k_ev, k_ver_w2, k_pf_w2) in &[
+            ("Q3     ", crate::expert_cache::Q3_W2_BYTES,    ctx.k.evict_mxfp4_to_q3,    ctx.k.q3_verify_w2,    ctx.k.q3_prefill_w2_sparse16),
+            ("Q2     ", crate::expert_cache::Q3Q2_W2_BYTES,  ctx.k.evict_mxfp4_to_q3q2,  ctx.k.q3q2_verify_w2,  ctx.k.q3q2_prefill_w2_sparse16),
+            ("2D-Abs8", crate::expert_cache::Q3D28_W2_BYTES, ctx.k.evict_mxfp4_to_q3d28, ctx.k.q3d28_verify_w2, ctx.k.q3d28_prefill_w2_sparse16),
+        ] {
+            let dqw1 = ctx.alloc(crate::expert_cache::Q3_W1_BYTES).unwrap();
+            let dqs1 = ctx.alloc(crate::expert_cache::Q3_S1_BYTES).unwrap();
+            let dqw2 = ctx.alloc(w2_b).unwrap();
+            let dqs2 = ctx.alloc(crate::expert_cache::Q3_S2_BYTES).unwrap();
+            unsafe {
+                let mut p_w14 = dw1_4.ptr; let mut p_s14 = ds1_4.ptr;
+                let mut p_w24 = dw2_4.ptr; let mut p_s24 = ds2_4.ptr;
+                let mut p_qw1 = dqw1.ptr; let mut p_qs1 = dqs1.ptr;
+                let mut p_qw2 = dqw2.ptr; let mut p_qs2 = dqs2.ptr;
+                let mut src_i = 0i32; let mut dst_i = 0i32;
+                let mut a_ev: [*mut c_void; 10] = [
+                    &mut p_w14 as *mut _ as *mut c_void, &mut p_s14 as *mut _ as *mut c_void,
+                    &mut p_w24 as *mut _ as *mut c_void, &mut p_s24 as *mut _ as *mut c_void,
+                    &mut p_qw1 as *mut _ as *mut c_void, &mut p_qs1 as *mut _ as *mut c_void,
+                    &mut p_qw2 as *mut _ as *mut c_void, &mut p_qs2 as *mut _ as *mut c_void,
+                    &mut src_i as *mut _ as *mut c_void, &mut dst_i as *mut _ as *mut c_void,
+                ];
+                ctx.launch(k_ev, (1792, 1, 1), (128, 1, 1), 0, st, &mut a_ev).unwrap();
+            }
+            d_acc_ref.zero_async(st).unwrap();
+            for off in (0..16).step_by(4) {
+                let cn_c = [4i32];
+                let mut ti_c = [0i32; 5];
+                let mut tw_c = [0.0f32; 5];
+                for i in 0..4 { ti_c[i] = tids16[off + i]; tw_c[i] = tws16[off + i]; }
+                d_cn1.copy_from_host_async_at(0, cn_c.as_ptr() as *const u8, 4, st).unwrap();
+                let d_ti5 = ctx.alloc(20).unwrap();
+                let d_tw5 = ctx.alloc(20).unwrap();
+                d_ti5.copy_from_host_async_at(0, ti_c.as_ptr() as *const u8, 20, st).unwrap();
+                d_tw5.copy_from_host_async_at(0, tw_c.as_ptr() as *const u8, 20, st).unwrap();
+                let mut pz = d_z.ptr; let mut pw1 = dqw1.ptr; let mut ps1 = dqs1.ptr;
+                let mut psl = d_sl1.ptr; let mut pcn = d_cn1.ptr; let mut pti = d_ti5.ptr; let mut pm = d_mid.ptr;
+                let mut a1: [*mut c_void; 7] = [
+                    &mut pz as *mut _ as *mut c_void, &mut pw1 as *mut _ as *mut c_void,
+                    &mut ps1 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                ];
+                unsafe { ctx.launch(ctx.k.q3_verify_w1, (64, 1, 1), (256, 1, 1), 0, st, &mut a1).unwrap(); }
+                let mut pw2 = dqw2.ptr; let mut ps2 = dqs2.ptr; let mut ptw = d_tw5.ptr; let mut pac = d_acc_ref.ptr;
+                let mut a2: [*mut c_void; 8] = [
+                    &mut pm as *mut _ as *mut c_void, &mut pw2 as *mut _ as *mut c_void,
+                    &mut ps2 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                    &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                ];
+                unsafe { ctx.launch(k_ver_w2, (24, 1, 1), (128, 1, 1), 0, st, &mut a2).unwrap(); }
+                ctx.sync_compute().unwrap();
+            }
+            d_acc_pf.zero_async(st).unwrap();
+            let cn16 = [16i32];
+            d_cn1.copy_from_host_async_at(0, cn16.as_ptr() as *const u8, 4, st).unwrap();
+            let mut pz = d_z.ptr; let mut pw1 = dqw1.ptr; let mut ps1 = dqs1.ptr;
+            let mut psl = d_sl1.ptr; let mut pcn = d_cn1.ptr; let mut pti = d_ti1.ptr; let mut pm = d_mid.ptr;
+            let mut a1: [*mut c_void; 7] = [
+                &mut pz as *mut _ as *mut c_void, &mut pw1 as *mut _ as *mut c_void,
+                &mut ps1 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                &mut pm as *mut _ as *mut c_void,
+            ];
+            unsafe { ctx.launch(ctx.k.q3_prefill_w1_tc16, (64, 1, 1), (128, 1, 1), 0, st, &mut a1).unwrap(); }
+            let mut pw2 = dqw2.ptr; let mut ps2 = dqs2.ptr; let mut ptw = d_tw1.ptr; let mut pac = d_acc_pf.ptr;
+            let mut a2: [*mut c_void; 8] = [
+                &mut pm as *mut _ as *mut c_void, &mut pw2 as *mut _ as *mut c_void,
+                &mut ps2 as *mut _ as *mut c_void, &mut psl as *mut _ as *mut c_void,
+                &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+            ];
+            unsafe { ctx.launch(k_pf_w2, (24, 1, 1), (128, 1, 1), 0, st, &mut a2).unwrap(); }
+            ctx.sync_compute().unwrap();
+            let mut y_ref = vec![0.0f32; 16 * 768];
+            let mut y_pf  = vec![0.0f32; 16 * 768];
+            d_acc_ref.copy_to_host(unsafe { std::slice::from_raw_parts_mut(y_ref.as_mut_ptr() as *mut u8, y_ref.len() * 4) }).unwrap();
+            d_acc_pf.copy_to_host(unsafe { std::slice::from_raw_parts_mut(y_pf.as_mut_ptr() as *mut u8, y_pf.len() * 4) }).unwrap();
+            let mut sig = 0.0f64; let mut err = 0.0f64;
+            for i in 0..y_ref.len() {
+                sig += (y_ref[i] as f64).powi(2);
+                err += ((y_ref[i] - y_pf[i]) as f64).powi(2);
+            }
+            let sqnr = 10.0 * (sig / err.max(1e-18)).log10();
+            println!("[{} Prefill-TC16 M=16] Parity SQNR vs M=4 ref = {:.1} dB", name, sqnr);
+            assert!(sqnr > 50.0, "{} Prefill-TC16 SQNR {:.1} dB too low!", name, sqnr);
+        }
+
+        // Cold-VRAM Speedup Benchmark (U=16 experts x 16 tokens = 256 token-expert pairs: M=16 vs 4x M=4!)
+        const U_PF: usize = 16;
+        let dw1_b = ctx.alloc(U_PF * 4096 * 384).unwrap();
+        let ds1_b = ctx.alloc(U_PF * 4096 * 24).unwrap();
+        let dw2_b = ctx.alloc(U_PF * 768 * 2048).unwrap();
+        let ds2_b = ctx.alloc(U_PF * 768 * 128).unwrap();
+        let dqw1_b = ctx.alloc(U_PF * crate::expert_cache::Q3_W1_BYTES).unwrap();
+        let dqs1_b = ctx.alloc(U_PF * crate::expert_cache::Q3_S1_BYTES).unwrap();
+        let dqw2_b = ctx.alloc(U_PF * crate::expert_cache::Q3D28_W2_BYTES).unwrap();
+        let dqs2_b = ctx.alloc(U_PF * crate::expert_cache::Q3_S2_BYTES).unwrap();
+        let dsl_b = ctx.alloc(U_PF * 4).unwrap();
+        let dcn_b = ctx.alloc(U_PF * 4).unwrap();
+        let dti_b = ctx.alloc(U_PF * 16 * 4).unwrap();
+        let dtw_b = ctx.alloc(U_PF * 16 * 4).unwrap();
+        let sl_h: Vec<i32> = (0..U_PF as i32).collect();
+        let cn16_h = vec![16i32; U_PF];
+        let ti_h: Vec<i32> = (0..U_PF).flat_map(|_| 0..16i32).collect();
+        let tw_h: Vec<f32> = vec![0.1f32; U_PF * 16];
+        dsl_b.copy_from_host_async_at(0, sl_h.as_ptr() as *const u8, sl_h.len() * 4, st).unwrap();
+        dcn_b.copy_from_host_async_at(0, cn16_h.as_ptr() as *const u8, cn16_h.len() * 4, st).unwrap();
+        dti_b.copy_from_host_async_at(0, ti_h.as_ptr() as *const u8, ti_h.len() * 4, st).unwrap();
+        dtw_b.copy_from_host_async_at(0, tw_h.as_ptr() as *const u8, tw_h.len() * 4, st).unwrap();
+        ctx.sync_compute().unwrap();
+
+        for (label, k_w1, k_w2, w2_gx, pw1, ps1, pw2, ps2) in [
+            ("MXFP4  W1+W2 TC16", ctx.k.mxfp4_prefill_w1_tc16, ctx.k.mxfp4_prefill_w2_sparse16, 12u32, dw1_b.ptr, ds1_b.ptr, dw2_b.ptr, ds2_b.ptr),
+            ("2D-Abs8 W1+W2 TC16", ctx.k.q3_prefill_w1_tc16,   ctx.k.q3d28_prefill_w2_sparse16, 24u32, dqw1_b.ptr, dqs1_b.ptr, dqw2_b.ptr, dqs2_b.ptr),
+        ] {
+            let mut pz = d_z.ptr; let mut p1 = pw1; let mut s1 = ps1; let mut p2 = pw2; let mut s2 = ps2;
+            let mut psl = dsl_b.ptr; let mut pcn = dcn_b.ptr; let mut pti = dti_b.ptr; let mut ptw = dtw_b.ptr;
+            let mut pm = d_mid.ptr; let mut pac = d_acc_pf.ptr;
+            for _ in 0..5 {
+                let mut a1: [*mut c_void; 7] = [
+                    &mut pz as *mut _ as *mut c_void, &mut p1 as *mut _ as *mut c_void, &mut s1 as *mut _ as *mut c_void,
+                    &mut psl as *mut _ as *mut c_void, &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                ];
+                let mut a2: [*mut c_void; 8] = [
+                    &mut pm as *mut _ as *mut c_void, &mut p2 as *mut _ as *mut c_void, &mut s2 as *mut _ as *mut c_void,
+                    &mut psl as *mut _ as *mut c_void, &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    ctx.launch(k_w1, (64, U_PF as u32, 1), (128, 1, 1), 0, st, &mut a1).unwrap();
+                    ctx.launch(k_w2, (w2_gx, U_PF as u32, 1), (128, 1, 1), 0, st, &mut a2).unwrap();
+                }
+            }
+            ctx.sync_compute().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..20 {
+                let mut a1: [*mut c_void; 7] = [
+                    &mut pz as *mut _ as *mut c_void, &mut p1 as *mut _ as *mut c_void, &mut s1 as *mut _ as *mut c_void,
+                    &mut psl as *mut _ as *mut c_void, &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                ];
+                let mut a2: [*mut c_void; 8] = [
+                    &mut pm as *mut _ as *mut c_void, &mut p2 as *mut _ as *mut c_void, &mut s2 as *mut _ as *mut c_void,
+                    &mut psl as *mut _ as *mut c_void, &mut pcn as *mut _ as *mut c_void, &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void, &mut pac as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    ctx.launch(k_w1, (64, U_PF as u32, 1), (128, 1, 1), 0, st, &mut a1).unwrap();
+                    ctx.launch(k_w2, (w2_gx, U_PF as u32, 1), (128, 1, 1), 0, st, &mut a2).unwrap();
+                }
+            }
+            ctx.sync_compute().unwrap();
+            let us = t0.elapsed().as_secs_f64() * 1e6 / (20.0 * U_PF as f64);
+            println!("[COLD-VRAM {} (U=16, M=16)] {:5.2} us/expert ({:.2} us/tok-exp)", label, us, us / 16.0);
+        }
     }
 }

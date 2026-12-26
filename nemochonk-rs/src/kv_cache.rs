@@ -456,6 +456,7 @@ struct KvSwapInner {
     write_pos: u64,
     ram_used_bytes: usize,
     ram_budget_bytes: usize,
+    fp8_k_demote_tokens: usize,
     fp8_k_pages: usize,
 }
 
@@ -469,10 +470,28 @@ impl KvSwapPool {
                 write_pos: 0,
                 ram_used_bytes: 0,
                 ram_budget_bytes: ram_budget_mb * 1024 * 1024,
+                fp8_k_demote_tokens: FP8_K_DEMOTE_TOKENS,
                 fp8_k_pages: 0,
             }),
             read_handles: OnceLock::new(),
         })
+    }
+
+    pub fn set_ram_budget_mb(&self, mb: usize) {
+        let mut g = self.inner.lock().unwrap();
+        g.ram_budget_bytes = mb.max(64) * 1024 * 1024;
+    }
+
+    pub fn ram_budget_mb(&self) -> usize {
+        self.inner.lock().unwrap().ram_budget_bytes / (1024 * 1024)
+    }
+
+    pub fn set_fp8_k_demote_tokens(&self, thresh: usize) {
+        self.inner.lock().unwrap().fp8_k_demote_tokens = thresh;
+    }
+
+    pub fn fp8_k_demote_tokens(&self) -> usize {
+        self.inner.lock().unwrap().fp8_k_demote_tokens
     }
 
     fn note_ram_alloc(&self, bytes: usize) -> bool {
@@ -861,7 +880,7 @@ impl MqaLayerKv {
         if count == 0 {
             return Ok(());
         }
-        let use_fp8_k = start_pos + count > FP8_K_DEMOTE_TOKENS;
+        let use_fp8_k = start_pos + count > self.swap.fp8_k_demote_tokens();
         let first_pid = start_pos / KV_PAGE_TOKENS;
         let last_pid = (start_pos + count - 1) / KV_PAGE_TOKENS;
         for pid in first_pid..=last_pid {
@@ -1379,7 +1398,7 @@ impl MqaLayerKv {
         }
 
         let grew = self.ensure_k_idx_vram(target_len, st)?;
-        let use_fp8_k = target_len > FP8_K_DEMOTE_TOKENS;
+        let use_fp8_k = target_len > self.swap.fp8_k_demote_tokens();
 
         // 1. Populate `k_idx` for [cur_len .. target_len)
         let mut h_kidx_chunk: Vec<u8> = Vec::new();
@@ -1492,6 +1511,234 @@ pub struct SeedKvPages {
     pub raw_kidx_sc: Vec<f32>,
     pub raw_k_bytes: usize,
     pub comp_k_bytes: usize,
+}
+
+impl MqaLayerKv {
+    /// Export an exact snapshot of this MQA layer's GPU hot ring + RAM cold pages + DSA `k_idx`.
+    /// Returns `Ok(None)` if any page has spilled to NVMe swap (>~384K tokens).
+    pub fn snapshot_export(&self, cur_pos: usize) -> Result<Option<MqaLayerSnapshot>> {
+        for loc in self.archived.values() {
+            if matches!(loc, PageLoc::SwapFp8 { .. }) {
+                return Ok(None);
+            }
+        }
+        self.ctx.sync_compute()?;
+        let k_len = KV_PAGE_TOKENS * KV_HEAD_DIM;
+        let v_len = KV_PAGE_TOKENS * KV_HEAD_DIM;
+        let s_len = KV_PAGE_TOKENS * KV_V_GROUPS;
+
+        let mut hot_slots = Vec::new();
+        for slot in 0..HOT_KV_PAGES {
+            let pid = self.hot_slot_page[slot];
+            if pid >= 0 {
+                let mut k_bf16 = vec![0u8; k_len * 2];
+                let mut v_fp8 = vec![0u8; v_len];
+                let mut v_sc = vec![0u8; s_len * 2];
+                self.k_hot.copy_to_host_at(slot * k_len * 2, &mut k_bf16)?;
+                self.v_hot_fp8.copy_to_host_at(slot * v_len, &mut v_fp8)?;
+                self.v_hot_sc.copy_to_host_at(slot * s_len * 2, &mut v_sc)?;
+                hot_slots.push(HotSlotSnap {
+                    slot: slot as u16,
+                    pid,
+                    k_bf16,
+                    v_fp8,
+                    v_sc,
+                });
+            }
+        }
+
+        let mut ram_pages = Vec::with_capacity(self.archived.len());
+        let mut pids: Vec<usize> = self.archived.keys().copied().collect();
+        pids.sort_unstable();
+        for pid in pids {
+            if let Some(PageLoc::Ram(page)) = self.archived.get(&pid) {
+                let (is_fp8, k_bytes) = match &page.k {
+                    ArchivedK::SplitZip(sz) => {
+                        let mut buf = Vec::with_capacity(sz.byte_size() + 8);
+                        buf.extend_from_slice(&sz.lut);
+                        buf.extend_from_slice(&(sz.escapes.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(&sz.exp_codes);
+                        buf.extend_from_slice(&sz.sm_bytes);
+                        for &eo in &sz.esc_offsets {
+                            buf.extend_from_slice(&eo.to_le_bytes());
+                        }
+                        buf.extend_from_slice(&sz.escapes);
+                        (false, buf)
+                    }
+                    ArchivedK::Fp8(fp) => {
+                        let mut buf = Vec::with_capacity(fp.byte_size());
+                        buf.extend_from_slice(&fp.k_fp8);
+                        for &sc in &fp.k_sc {
+                            buf.extend_from_slice(&sc.to_le_bytes());
+                        }
+                        (true, buf)
+                    }
+                };
+                let mut v_sc_bytes = Vec::with_capacity(page.v_sc.len() * 2);
+                for &sc in &page.v_sc {
+                    v_sc_bytes.extend_from_slice(&sc.to_le_bytes());
+                }
+                ram_pages.push(RamPageSnap {
+                    pid: pid as u32,
+                    is_fp8,
+                    k_bytes,
+                    v_fp8: page.v_fp8.clone(),
+                    v_sc: v_sc_bytes,
+                });
+            }
+        }
+
+        let vram_kidx_len = cur_pos.min(DSA_VRAM_MAX_TOKENS).min(self.k_idx_vram_cap);
+        let mut k_idx_vram_fp8 = vec![0u8; vram_kidx_len * DSA_IDX_DIM];
+        let mut k_idx_vram_sc = vec![0u8; vram_kidx_len * 4];
+        if vram_kidx_len > 0 {
+            self.k_idx_fp8.copy_to_host_at(0, &mut k_idx_vram_fp8)?;
+            self.k_idx_sc.copy_to_host_at(0, &mut k_idx_vram_sc)?;
+        }
+
+        let mut k_idx_ram_sc_bytes = Vec::with_capacity(self.k_idx_ram_sc.len() * 4);
+        for &v in &self.k_idx_ram_sc {
+            k_idx_ram_sc_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        Ok(Some(MqaLayerSnapshot {
+            hot_slots,
+            ram_pages,
+            k_idx_vram_len: vram_kidx_len as u32,
+            k_idx_vram_fp8,
+            k_idx_vram_sc,
+            k_idx_ram_fp8: self.k_idx_ram_fp8.clone(),
+            k_idx_ram_sc: k_idx_ram_sc_bytes,
+        }))
+    }
+
+    /// Restore this MQA layer bit-exactly from a snapshot (re-uploading GPU hot slots, RAM archive, and DSA `k_idx`).
+    pub fn snapshot_import(&mut self, snap: &MqaLayerSnapshot) -> Result<()> {
+        self.reset();
+        let k_len = KV_PAGE_TOKENS * KV_HEAD_DIM;
+        let v_len = KV_PAGE_TOKENS * KV_HEAD_DIM;
+        let s_len = KV_PAGE_TOKENS * KV_V_GROUPS;
+
+        for hs in &snap.hot_slots {
+            let slot = hs.slot as usize;
+            if slot < HOT_KV_PAGES {
+                self.k_hot.copy_from_host_at(slot * k_len * 2, &hs.k_bf16)?;
+                self.v_hot_fp8.copy_from_host_at(slot * v_len, &hs.v_fp8)?;
+                self.v_hot_sc.copy_from_host_at(slot * s_len * 2, &hs.v_sc)?;
+                self.hot_slot_page[slot] = hs.pid;
+            }
+        }
+
+        for rp in &snap.ram_pages {
+            let pid = rp.pid as usize;
+            let arch_k = if rp.is_fp8 {
+                let k_fp8 = rp.k_bytes[..KV_PAGE_TOKENS * KV_HEAD_DIM].to_vec();
+                let sc_raw = &rp.k_bytes[KV_PAGE_TOKENS * KV_HEAD_DIM..];
+                let mut k_sc = Vec::with_capacity(KV_PAGE_TOKENS * KV_V_GROUPS);
+                for ch in sc_raw.chunks_exact(2) {
+                    k_sc.push(u16::from_le_bytes([ch[0], ch[1]]));
+                }
+                ArchivedK::Fp8(Fp8KPage { k_fp8, k_sc })
+            } else {
+                let b = &rp.k_bytes;
+                let mut lut = [0u8; 15];
+                lut.copy_from_slice(&b[0..15]);
+                let esc_len = u32::from_le_bytes([b[15], b[16], b[17], b[18]]) as usize;
+                let mut off = 19usize;
+                let ec_len = (KV_PAGE_TOKENS * KV_HEAD_DIM) / 2;
+                let exp_codes = b[off..off + ec_len].to_vec();
+                off += ec_len;
+                let sm_len = KV_PAGE_TOKENS * KV_HEAD_DIM;
+                let sm_bytes = b[off..off + sm_len].to_vec();
+                off += sm_len;
+                let mut esc_offsets = Vec::with_capacity(KV_PAGE_TOKENS);
+                for i in 0..KV_PAGE_TOKENS {
+                    esc_offsets.push(u16::from_le_bytes([b[off + i * 2], b[off + i * 2 + 1]]));
+                }
+                off += KV_PAGE_TOKENS * 2;
+                let escapes = b[off..off + esc_len].to_vec();
+                ArchivedK::SplitZip(SplitZipKPage {
+                    lut,
+                    exp_codes,
+                    sm_bytes,
+                    esc_offsets,
+                    escapes,
+                })
+            };
+            let mut v_sc = Vec::with_capacity(KV_PAGE_TOKENS * KV_V_GROUPS);
+            for ch in rp.v_sc.chunks_exact(2) {
+                v_sc.push(u16::from_le_bytes([ch[0], ch[1]]));
+            }
+            let page = ArchivedKvPage {
+                k: arch_k,
+                v_fp8: rp.v_fp8.clone(),
+                v_sc,
+            };
+            let sz = page.byte_size();
+            self.archived.insert(pid, PageLoc::Ram(page));
+            if rp.is_fp8 {
+                self.ram_fp8_order.push(pid);
+                self.swap.note_fp8_k_page(1);
+            } else {
+                self.ram_splitzip_order.push(pid);
+            }
+            let _ = self.swap.note_ram_alloc(sz);
+        }
+
+        let vram_len = snap.k_idx_vram_len as usize;
+        if vram_len > 0 {
+            let st = self.ctx.compute_stream;
+            self.ensure_k_idx_vram(vram_len, st)?;
+            self.ctx.sync_compute()?;
+            self.k_idx_fp8.copy_from_host_at(0, &snap.k_idx_vram_fp8)?;
+            self.k_idx_sc.copy_from_host_at(0, &snap.k_idx_vram_sc)?;
+        }
+
+        if !snap.k_idx_ram_fp8.is_empty() {
+            let mut ram_sc = Vec::with_capacity(snap.k_idx_ram_sc.len() / 4);
+            for ch in snap.k_idx_ram_sc.chunks_exact(4) {
+                ram_sc.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+            self.k_idx_ram_fp8 = snap.k_idx_ram_fp8.clone();
+            self.k_idx_ram_sc = ram_sc;
+            // Rebuild coarse blocks for overflow RAM k_idx!
+            let total_ram_toks = self.k_idx_ram_sc.len();
+            let total_blks = (total_ram_toks + DSA_COARSE_BLK - 1) / DSA_COARSE_BLK;
+            self.coarse_num_blocks = 0;
+            if total_blks > 0 {
+                let st = self.ctx.compute_stream;
+                self.upload_coarse_blocks(0, total_blks, st)?;
+                self.ctx.sync_compute()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct HotSlotSnap {
+    pub slot: u16,
+    pub pid: i32,
+    pub k_bf16: Vec<u8>,
+    pub v_fp8: Vec<u8>,
+    pub v_sc: Vec<u8>,
+}
+
+pub struct RamPageSnap {
+    pub pid: u32,
+    pub is_fp8: bool,
+    pub k_bytes: Vec<u8>,
+    pub v_fp8: Vec<u8>,
+    pub v_sc: Vec<u8>,
+}
+
+pub struct MqaLayerSnapshot {
+    pub hot_slots: Vec<HotSlotSnap>,
+    pub ram_pages: Vec<RamPageSnap>,
+    pub k_idx_vram_len: u32,
+    pub k_idx_vram_fp8: Vec<u8>,
+    pub k_idx_vram_sc: Vec<u8>,
+    pub k_idx_ram_fp8: Vec<u8>,
+    pub k_idx_ram_sc: Vec<u8>,
 }
 
 #[cfg(test)]

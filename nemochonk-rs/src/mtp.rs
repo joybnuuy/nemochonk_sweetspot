@@ -1209,4 +1209,47 @@ impl MtpDrafter {
         self.draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
+
+    /// Export exact MTP drafter state (`d_h_prev`, `mtp_pos`, and occupied `k_cache`/`v_cache` window).
+    pub fn snapshot_export(&self) -> Result<MtpSnapshot> {
+        self.ctx.sync_compute()?;
+        let mut h_prev = vec![0u8; self.d_h_prev.len];
+        self.d_h_prev.copy_to_host(&mut h_prev)?;
+        let cap_toks = self.k_cache.len / (256 * 2);
+        let save_toks = self.mtp_pos.min(cap_toks);
+        let bytes = save_toks * 256 * 2;
+        let mut k_bytes = vec![0u8; bytes];
+        let mut v_bytes = vec![0u8; bytes];
+        if bytes > 0 {
+            self.k_cache.copy_to_host_at(0, &mut k_bytes)?;
+            self.v_cache.copy_to_host_at(0, &mut v_bytes)?;
+        }
+        Ok(MtpSnapshot {
+            mtp_pos: self.mtp_pos,
+            h_prev,
+            k_bytes,
+            v_bytes,
+        })
+    }
+
+    /// Restore exact MTP drafter state from snapshot.
+    pub fn snapshot_import(&mut self, snap: &MtpSnapshot) -> Result<()> {
+        self.reset_state();
+        if !snap.h_prev.is_empty() && snap.h_prev.len() == self.d_h_prev.len {
+            self.d_h_prev.copy_from_host(&snap.h_prev)?;
+        }
+        if !snap.k_bytes.is_empty() && snap.k_bytes.len() <= self.k_cache.len {
+            self.k_cache.copy_from_host_at(0, &snap.k_bytes)?;
+            self.v_cache.copy_from_host_at(0, &snap.v_bytes)?;
+        }
+        self.mtp_pos = snap.mtp_pos;
+        Ok(())
+    }
+}
+
+pub struct MtpSnapshot {
+    pub mtp_pos: usize,
+    pub h_prev: Vec<u8>,
+    pub k_bytes: Vec<u8>,
+    pub v_bytes: Vec<u8>,
 }

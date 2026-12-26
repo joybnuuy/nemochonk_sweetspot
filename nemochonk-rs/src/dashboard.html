@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>NemoChonk-Nano-95B Control Panel</title>
+<style>
+  :root {
+    --bg: #0f1117; --card: #171a23; --card2: #1e2230; --border: #2b3144;
+    --fg: #e7eaf3; --muted: #939bb4; --accent: #5b8cff; --accent2: #3dd68c;
+    --warn: #f5b942; --danger: #f05a67; --mono: "Consolas", "Cascadia Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px; background: var(--bg); color: var(--fg);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif; font-size: 14px;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+  .top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+  .title { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent2); box-shadow: 0 0 8px var(--accent2); }
+  .dot.offline { background: var(--danger); box-shadow: 0 0 8px var(--danger); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  .stat { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .stat .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .stat .v { font-size: 18px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
+  .stat .s { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+  .card h2 { margin: 0 0 12px 0; font-size: 15px; display: flex; align-items: center; justify-content: space-between; }
+  .presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+  .preset {
+    background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px;
+    cursor: pointer; text-align: left; color: var(--fg); transition: border-color .15s, background .15s;
+  }
+  .preset:hover { border-color: var(--accent); }
+  .preset.active { border-color: var(--accent2); background: #182924; }
+  .preset .pn { font-weight: 700; font-size: 14px; }
+  .preset .pd { font-size: 12px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
+  .knobs { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-top: 14px; }
+  .knob { display: flex; flex-direction: column; gap: 5px; }
+  .knob label { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--muted); }
+  .knob label b { color: var(--fg); font-family: var(--mono); }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  select, input[type=text], input[type=number] {
+    background: var(--card2); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 9px; font-size: 13px;
+  }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  button.btn {
+    background: var(--accent); color: #fff; border: none; border-radius: 8px;
+    padding: 7px 14px; font-weight: 600; font-size: 13px; cursor: pointer;
+  }
+  button.btn:hover { filter: brightness(1.1); }
+  button.btn.sec { background: var(--card2); border: 1px solid var(--border); color: var(--fg); }
+  button.btn.ok { background: #1e7f52; }
+  button.btn.danger { background: #9b2c37; }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; background: #1c2438; border: 1px solid var(--accent);
+    color: var(--fg); padding: 10px 14px; border-radius: 9px; font-size: 13px; display: none;
+    box-shadow: 0 8px 24px rgba(0,0,0,.45);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 7px 8px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; }
+  td.mono { font-family: var(--mono); }
+  .pill {
+    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px;
+    font-family: var(--mono); background: var(--card2); border: 1px solid var(--border);
+  }
+  .pill.dirty { border-color: var(--warn); color: var(--warn); }
+  .pill.clean { border-color: var(--accent2); color: var(--accent2); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="title">
+      <span id="dot" class="dot"></span>
+      NemoChonk-Nano-95B Control Panel
+      <span id="presetBadge" class="pill">balanced</span>
+    </div>
+    <div class="row">
+      <button class="btn sec" onclick="refreshAll()">Refresh</button>
+      <button class="btn ok" onclick="backupNow()">Backup KV Now</button>
+      <button class="btn danger" onclick="shutdownServer()">Flush KV &amp; Unload</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="stat">
+      <div class="k">VRAM Free / Total</div>
+      <div class="v" id="stVram">—</div>
+      <div class="s" id="stSlots">—</div>
+    </div>
+    <div class="stat">
+      <div class="k">Active Session KV</div>
+      <div class="v" id="stKvTok">—</div>
+      <div class="s" id="stKvMem">—</div>
+    </div>
+    <div class="stat">
+      <div class="k">NVMe KV Stash</div>
+      <div class="v" id="stStash">—</div>
+      <div class="s" id="stDirty">—</div>
+    </div>
+    <div class="stat">
+      <div class="k">Control Vector / Vision</div>
+      <div class="v" id="stCv">—</div>
+      <div class="s" id="stVision">—</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Live Policy Presets <span class="s" style="font-weight:400;color:var(--muted)">Applies live without restarting or losing KV cache</span></h2>
+    <div class="presets">
+      <button class="preset" id="p_balanced" onclick="applyPreset('balanced')">
+        <div class="pn">Balanced (Default)</div>
+        <div class="pd">2D-Abs8 W2 · r=0.45 · PSR protect-4 · SplitZip 256K<br/>~37–43 tok/s · KL ~0.008–0.009</div>
+      </button>
+      <button class="preset" id="p_max_speed" onclick="applyPreset('max_speed')">
+        <div class="pn">Max Speed</div>
+        <div class="pd">Q2 W2 (4,270+ slots) · r=0.50 · PSR protect-2 · Eager FP8-K<br/>~43–50 tok/s · KL ~0.013</div>
+      </button>
+      <button class="preset" id="p_ultra_fidelity" onclick="applyPreset('ultra_fidelity')">
+        <div class="pn">Ultra-Fidelity</div>
+        <div class="pd">r=0.00 (Pure 4b) · PSR protect-4<br/>~25–27 tok/s · KL ~0.003</div>
+      </button>
+      <button class="preset" id="p_bit_exact" onclick="applyPreset('bit_exact')">
+        <div class="pn">Bit-Exact Routing</div>
+        <div class="pd">r=0.00 · PSR OFF · Lossless BF16-K<br/>~17 tok/s · KL ~0.0006</div>
+      </button>
+    </div>
+
+    <div class="knobs">
+      <div class="knob">
+        <label>Evicted Warm Slab Ratio (0 = Pure 4-bit) <b id="v_q3">0.45</b></label>
+        <input type="range" id="k_q3" min="0" max="0.75" step="0.05" value="0.45" oninput="v_q3.textContent=Number(this.value).toFixed(2)"/>
+      </div>
+      <div class="knob">
+        <label>Evicted W2 Quantization Mode</label>
+        <select id="k_w2mode">
+          <option value="2d8">2D-Abs8 (2.5b, 12.2dB, 2.16 MiB — Best KL/Slot)</option>
+          <option value="q2">Q2 Bit-Planar (2.0b, 1.97 MiB — Max Slots &amp; Speed)</option>
+          <option value="q3">Q3-LM (3.0b, 14.8dB, 2.34 MiB — Highest W2 SQNR)</option>
+        </select>
+      </div>
+      <div class="knob">
+        <label>PSR Protected Top-K Ranks <b id="v_pk">4</b></label>
+        <input type="range" id="k_pk" min="0" max="10" step="1" value="4" oninput="v_pk.textContent=this.value"/>
+      </div>
+      <div class="knob">
+        <label>PSR Substitution Delta (0 = Off) <b id="v_pd">0.12</b></label>
+        <input type="range" id="k_pd" min="0" max="0.30" step="0.01" value="0.12" oninput="v_pd.textContent=Number(this.value).toFixed(2)"/>
+      </div>
+      <div class="knob">
+        <label>MTP Speculative Depth (K) <b id="v_mtp">3</b></label>
+        <input type="range" id="k_mtp" min="0" max="4" step="1" value="3" oninput="v_mtp.textContent=this.value"/>
+      </div>
+      <div class="knob">
+        <label>Expert Lookahead Depth <b id="v_la">2</b></label>
+        <input type="range" id="k_la" min="0" max="2" step="1" value="2" oninput="v_la.textContent=this.value"/>
+      </div>
+      <div class="knob">
+        <label>DSA Sparse Threshold (tokens) <b id="v_dsa">16384</b></label>
+        <input type="range" id="k_dsa" min="4096" max="65536" step="4096" value="16384" oninput="v_dsa.textContent=this.value"/>
+      </div>
+      <div class="knob">
+        <label>Cold KV Key Compression Mode</label>
+        <select id="k_kvmode">
+          <option value="splitzip_256k">SplitZip-BF16 K (&le;256K) &rarr; FP8 K (&gt;256K)</option>
+          <option value="eager_fp8">Eager FP8(g32) K (&gt;16K, lowest RAM)</option>
+          <option value="lossless_bf16">Lossless SplitZip-BF16 K (never demote)</option>
+        </select>
+      </div>
+      <div class="knob">
+        <label>Min Expert RAM Floor (GB) <b id="v_rammin">6.0</b></label>
+        <input type="range" id="k_rammin" min="0" max="24.0" step="0.5" value="6.0" oninput="v_rammin.textContent=Number(this.value).toFixed(1)"/>
+      </div>
+      <div class="knob">
+        <label>Dynamic Free OS RAM Target (GB, 0 = Static) <b id="v_ramh">2.0</b></label>
+        <input type="range" id="k_ramh" min="0" max="16.0" step="0.5" value="2.0" oninput="v_ramh.textContent=Number(this.value).toFixed(1)"/>
+      </div>
+      <div class="knob">
+        <label>Control Vector Scale <b id="v_cv">0.00</b></label>
+        <input type="range" id="k_cv" min="-2.0" max="2.5" step="0.05" value="0.0" oninput="v_cv.textContent=Number(this.value).toFixed(2)"/>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:14px">
+      <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="k_psr" checked/> PSR Enabled</label>
+      <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="k_think" checked/> Default [THINK]</label>
+      <div style="flex:1"></div>
+      <button class="btn" onclick="applyCustom()">Apply Tweaks Live</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
+      <span>NVMe KV + GDP Session Stash <span style="font-weight:400;color:var(--muted);font-size:12px">(Subagent protection + 10-min / idle auto-backup)</span></span>
+      <span class="row">
+        <button class="btn sec" onclick="backupNow()">Save Current</button>
+        <button class="btn danger" onclick="clearStash()">Clear Stash</button>
+      </span>
+    </h2>
+    <table>
+      <thead><tr><th>Session ID</th><th>Tokens</th><th>Size</th><th>Updated</th><th>Tail Preview</th><th>Action</th></tr></thead>
+      <tbody id="stashBody"><tr><td colspan="6" style="color:var(--muted)">Loading...</td></tr></tbody>
+    </table>
+  </div>
+</div>
+<div id="toast" class="toast"></div>
+<script>
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.style.display = 'block';
+  clearTimeout(window._tt); window._tt = setTimeout(() => el.style.display = 'none', 2800);
+}
+function fmtAge(unix) {
+  if (!unix) return '—';
+  const s = Math.max(0, Math.floor(Date.now()/1000 - unix));
+  if (s < 60) return s + 's ago';
+  if (s < 3600) return Math.floor(s/60) + 'm ago';
+  return (s/3600).toFixed(1) + 'h ago';
+}
+async function refreshAll() {
+  try {
+    const [h, p, kv] = await Promise.all([
+      fetch('/health').then(r => r.json()),
+      fetch('/v1/policy').then(r => r.json()),
+      fetch('/v1/kv/status').then(r => r.json()),
+    ]);
+    document.getElementById('dot').className = 'dot';
+    document.getElementById('presetBadge').textContent = p.preset;
+    document.getElementById('stVram').textContent = `${h.vram_free_gb.toFixed(2)} / ${h.vram_total_gb.toFixed(2)} GB`;
+    const wmLabel = (h.evict_w2_mode || p.evict_w2_mode || '2d8').toUpperCase();
+    const ramTag = h.ram_exclusive_warm ? `excl-${wmLabel}` : 'MX4A';
+    const ramMb = h.ram_used_mb ? `${(h.ram_used_mb/1024).toFixed(2)}/${(h.ram_budget_mb/1024).toFixed(1)}G` : `${h.ram_slots}sl`;
+    document.getElementById('stSlots').textContent = `${h.vram_4b_slots}×4b + ${h.vram_warm_slots}×${wmLabel} · RAM ${h.ram_used_slots||0}/${h.ram_slots} (${ramTag} ${ramMb})`;
+    document.getElementById('stKvTok').textContent = `${h.cached_prefix_tokens.toLocaleString()} tok`;
+    document.getElementById('stKvMem').textContent = `RAM ${h.kv_archive_ram_mb.toFixed(1)} MB · Swap ${h.kv_archive_swap_mb.toFixed(1)} MB`;
+    document.getElementById('stStash').textContent = `${kv.slots.length} slot(s) · ${kv.total_mb.toFixed(1)} MB`;
+    document.getElementById('stDirty').innerHTML = kv.dirty
+      ? '<span class="pill dirty">dirty (pending backup)</span>'
+      : '<span class="pill clean">clean / backed up</span>';
+    const cv = h.control_vector || {};
+    document.getElementById('stCv').textContent = cv.loaded ? `${cv.mode} (scale=${cv.scale.toFixed(2)})` : 'none';
+    document.getElementById('stVision').textContent = h.vision_ready ? 'Vision: on-demand ready (0 MB idle)' : 'Vision: unavailable';
+
+    for (const id of ['balanced','max_speed','ultra_fidelity','bit_exact']) {
+      document.getElementById('p_' + id).classList.toggle('active', p.preset === id);
+    }
+    k_q3.value = p.evict_q3_ratio; v_q3.textContent = Number(p.evict_q3_ratio).toFixed(2);
+    k_w2mode.value = p.evict_w2_mode || '2d8';
+    k_pk.value = p.psr_protect_k; v_pk.textContent = p.psr_protect_k;
+    k_pd.value = p.psr_delta; v_pd.textContent = Number(p.psr_delta).toFixed(2);
+    k_mtp.value = p.mtp_draft_k; v_mtp.textContent = p.mtp_draft_k;
+    k_la.value = p.lookahead; v_la.textContent = p.lookahead;
+    k_dsa.value = p.dsa_thresh; v_dsa.textContent = p.dsa_thresh;
+    k_kvmode.value = p.kv_fp8_k_mode;
+    if (p.ram_min_gb !== undefined) { k_rammin.value = p.ram_min_gb; v_rammin.textContent = Number(p.ram_min_gb).toFixed(1); }
+    if (p.ram_headroom_gb !== undefined) { k_ramh.value = p.ram_headroom_gb; v_ramh.textContent = Number(p.ram_headroom_gb).toFixed(1); }
+    k_psr.checked = p.psr_enabled;
+    k_think.checked = p.default_thinking;
+    if (cv.loaded) { k_cv.value = cv.scale; v_cv.textContent = Number(cv.scale).toFixed(2); }
+
+    const tb = document.getElementById('stashBody');
+    if (!kv.slots.length) {
+      tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">No stashed sessions yet (auto-saves on subagent switch, idle 45s, 10m timer, or tray unload).</td></tr>';
+    } else {
+      tb.innerHTML = kv.slots.map(s => `
+        <tr>
+          <td class="mono">${s.id}</td>
+          <td class="mono">${s.tokens.toLocaleString()}${s.num_images ? ' (+img)' : ''}</td>
+          <td class="mono">${(s.file_bytes/1048576).toFixed(1)} MB</td>
+          <td>${fmtAge(s.updated_unix)}</td>
+          <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${s.preview.replace(/</g,'&lt;')}</td>
+          <td><button class="btn sec" style="padding:4px 9px;font-size:12px" onclick="restoreSlot('${s.id}')">Revive</button></td>
+        </tr>`).join('');
+    }
+  } catch (e) {
+    document.getElementById('dot').className = 'dot offline';
+  }
+}
+async function applyPreset(name) {
+  toast('Applying preset ' + name + '...');
+  const r = await fetch('/v1/policy', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({preset: name}) });
+  if (r.ok) { toast('Preset active: ' + name); refreshAll(); } else { toast('Error: ' + await r.text()); }
+}
+async function applyCustom() {
+  const body = {
+    evict_q3_ratio: parseFloat(k_q3.value),
+    evict_w2_mode: k_w2mode.value,
+    psr_enabled: k_psr.checked,
+    psr_protect_k: parseInt(k_pk.value),
+    psr_delta: parseFloat(k_pd.value),
+    mtp_draft_k: parseInt(k_mtp.value),
+    lookahead: parseInt(k_la.value),
+    dsa_thresh: parseInt(k_dsa.value),
+    kv_fp8_k_mode: k_kvmode.value,
+    ram_min_gb: parseFloat(k_rammin.value),
+    ram_headroom_gb: parseFloat(k_ramh.value),
+    default_thinking: k_think.checked,
+  };
+  toast('Applying live tweaks...');
+  const r = await fetch('/v1/policy', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  if (r.ok) {
+    const h = await fetch('/health').then(x => x.json());
+    if (h.control_vector && h.control_vector.loaded) {
+      await fetch('/v1/control-vector', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({scale: parseFloat(k_cv.value)}) });
+    }
+    toast('Live policy updated!');
+    refreshAll();
+  } else { toast('Error: ' + await r.text()); }
+}
+async function backupNow() {
+  const r = await fetch('/v1/kv/backup', { method:'POST' });
+  const j = await r.json();
+  toast(j.saved ? `Saved ${j.slot.tokens} tok (${(j.slot.file_bytes/1048576).toFixed(1)} MB)` : (j.message || 'Nothing to save'));
+  refreshAll();
+}
+async function restoreSlot(id) {
+  const r = await fetch('/v1/kv/restore', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id}) });
+  const j = await r.json();
+  toast(r.ok ? `Revived ${j.restored_tokens} tok into VRAM!` : ('Error: ' + (j.error?.message || 'failed')));
+  refreshAll();
+}
+async function clearStash() {
+  const r = await fetch('/v1/kv/stash', { method:'DELETE' });
+  const j = await r.json();
+  toast(`Cleared ${j.removed} stashed session(s)`);
+  refreshAll();
+}
+async function shutdownServer() {
+  if (!confirm('Flush dirty KV backup to NVMe and unload NemoChonk from GPU?')) return;
+  toast('Flushing KV & unloading...');
+  await fetch('/v1/shutdown', { method:'POST' });
+  document.getElementById('dot').className = 'dot offline';
+  toast('Unloaded cleanly — VRAM freed.');
+}
+refreshAll();
+setInterval(refreshAll, 5000);
+</script>
+</body>
+</html>

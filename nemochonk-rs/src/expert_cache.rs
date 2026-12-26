@@ -24,16 +24,99 @@ const OFF_S1: usize = TOTAL_W_BYTES;
 const OFF_S2: usize = TOTAL_W_BYTES + W1_SCALE_BYTES;
 
 const NUM_H2D_STAGING: usize = 48;
+const NUM_D2H_STAGING: usize = 8;           // 8 pinned slots (~16-19 MB) for full-duplex D2H warm victim RAM saves!
 const ANS_STAGING_BYTES: usize = 3_670_016; // 3.5 MiB (exact multiple of 4096 B for direct NVMe DMA!)
 const NUM_TRANSIENT_E8P: usize = 32;        // 32 zero-pollution transient 2-bit slots (~50 MB)
 const NUM_TRANSIENT_4B: usize = 32;         // 32 zero-pollution 4-bit bypass ring slots (~107 MB; covers 16+12 prefill overlap!)
 
-// On-GPU Q3-LM + H32 + g128 VRAM slab geometry (2,457,600 B/expert = 2.34375 MiB, 1.36x slots, 14.68 dB SQNR!)
+/// Query current OS `(available_physical_bytes, total_physical_bytes)` via Win32 `GlobalMemoryStatusEx`.
+#[cfg(windows)]
+pub fn query_system_ram_bytes() -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    unsafe {
+        let mut ms: MemoryStatusEx = std::mem::zeroed();
+        ms.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+        if GlobalMemoryStatusEx(&mut ms) != 0 && ms.ull_total_phys > 0 {
+            Some((ms.ull_avail_phys, ms.ull_total_phys))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_system_ram_bytes() -> Option<(u64, u64)> {
+    None
+}
+
+/// Pure hysteresis controller for Dynamic Target-Free-RAM budgeting with a guaranteed minimum floor:
+/// - Always guarantees at least `min_ram_gb` (`floor`) even when OS free RAM is below `headroom_gb`.
+/// - Under pressure (`avail_phys < target_free`): immediately shrinks extra RAM above `floor`
+///   by `deficit + 64 MiB` back to the OS (never dropping below `floor`).
+/// - Surplus (`avail_phys > target_free + 256 MiB`): allows organic growth above `floor` up to
+///   `avail_phys - target_free - 256 MiB` above `ram_used`, capped at `max_cap_bytes`.
+/// - Deadband (`target_free .. target_free + 256 MiB`): holds steady to prevent thrashing.
+pub fn compute_dynamic_ram_budget(
+    avail_phys: u64,
+    total_phys: u64,
+    ram_used: usize,
+    cur_budget: usize,
+    min_ram_gb: f64,
+    headroom_gb: f64,
+    max_cap_bytes: usize,
+) -> usize {
+    let floor = ((min_ram_gb.max(0.0) * 1e9) as usize).min(max_cap_bytes);
+    if headroom_gb <= 0.0 {
+        return cur_budget.max(floor).min(max_cap_bytes);
+    }
+    let target_free = (headroom_gb.max(0.25) * 1e9) as u64;
+    let hysteresis: u64 = 256 * 1024 * 1024;
+    let shrink_margin: u64 = 64 * 1024 * 1024;
+    let hard_cap = (total_phys.saturating_sub(target_free) as usize)
+        .max(floor)
+        .min(max_cap_bytes);
+
+    let raw = if avail_phys < target_free {
+        let deficit = (target_free - avail_phys).saturating_add(shrink_margin) as usize;
+        ram_used.saturating_sub(deficit)
+    } else if avail_phys > target_free.saturating_add(hysteresis) {
+        let surplus = (avail_phys - target_free - hysteresis) as usize;
+        ram_used.saturating_add(surplus)
+    } else {
+        cur_budget.min(ram_used.saturating_add(shrink_margin as usize))
+    };
+    raw.clamp(floor, hard_cap)
+}
+
+// On-GPU Q3-LM + H32 + g128 VRAM slab geometry (2,457,600 B/expert = 2.34375 MiB, 14.85 dB SQNR!)
 pub const Q3_W1_BYTES: usize = 4096 * 24 * 3 * 4;  // 1,179,648 B
 pub const Q3_W2_BYTES: usize = 768 * 128 * 3 * 4;  // 1,179,648 B
 pub const Q3_S1_BYTES: usize = 4096 * 6 * 2;       //    49,152 B
 pub const Q3_S2_BYTES: usize = 768 * 32 * 2;       //    49,152 B
 pub const Q3_PAYLOAD_BYTES: usize = Q3_W1_BYTES + Q3_W2_BYTES + Q3_S1_BYTES + Q3_S2_BYTES; // 2,457,600 B
+
+// Asymmetric sub-Q3 W2 slab geometries (0 extra disk files, zero-shuffle bit-planar!)
+// Mode 1: Q3 W1 + Bit-Planar Q2 W2 (2.00 bpw W2 -> 1.96875 MiB/slot, -16% vs Q3!)
+pub const Q3Q2_W2_BYTES: usize = 6 * 4096 * 8 * 4;  //   786,432 B
+pub const Q3Q2_PAYLOAD_BYTES: usize = Q3_W1_BYTES + Q3Q2_W2_BYTES + Q3_S1_BYTES + Q3_S2_BYTES; // 2,064,384 B
+// Mode 2: Q3 W1 + Bit-Planar 2D-Abs8 W2 (2.50 bpw W2, 12.37 dB -> 2.15625 MiB/slot, -8% vs Q3!)
+pub const Q3D28_W2_BYTES: usize = 6 * 4096 * 10 * 4; //  983,040 B
+pub const Q3D28_PAYLOAD_BYTES: usize = Q3_W1_BYTES + Q3D28_W2_BYTES + Q3_S1_BYTES + Q3_S2_BYTES; // 2,260,992 B
 
 const LRFU_EXP_STEP: f32 = 1.0001116134; // exp(1.0 / (32.0 * 280.0)) -> 32-token half-life, ZERO exp() calls!
 const EV_RING_LEN: usize = 128;          // Pre-allocated CudaEvent pool (>2.5x NUM_H2D_STAGING -> ZERO cuEventCreate!)
@@ -82,6 +165,7 @@ pub struct CacheStats {
     pub transient_loads: u64,
     pub upgrades_2to4: u64,
     pub q3_evict_quants: u64,
+    pub d2h_saves: u64,
     pub q3_mode: bool,
     pub psr_subs: u64,
     pub la_submitted: u64,
@@ -116,12 +200,13 @@ impl CacheStats {
         let nvme_tot = self.nvme_misses + self.nvme2_misses;
         if self.q3_mode {
             format!(
-                "VRAM={:.1}% (4b={:.1}%+Q3={:.1}%) | RAM={:.1}% ({}sl) | NVMe={:.1}% (tr={}, q3ev={}, LA-hid={}) | PSR-Sub={:.1}% | LA={}/{} ({:.0}%) | Stall={:.2} ms/tok",
+                "VRAM={:.1}% (4b={:.1}%+Q3={:.1}%) | RAM={:.1}% ({}sl, d2h={}) | NVMe={:.1}% (tr={}, q3ev={}, LA-hid={}) | PSR-Sub={:.1}% | LA={}/{} ({:.0}%) | Stall={:.2} ms/tok",
                 vram_tot as f64 / c * 100.0,
                 self.vram_hits as f64 / c * 100.0,
                 self.vram2_hits as f64 / c * 100.0,
                 ram_tot as f64 / c * 100.0,
                 self.ram_used,
+                self.d2h_saves,
                 nvme_tot as f64 / c * 100.0,
                 self.transient_loads,
                 self.q3_evict_quants,
@@ -190,6 +275,7 @@ struct RamPromoteJob {
     src_buf: Arc<Vec<u8>>,
     high_prio: bool,
     is_e8p: bool,
+    is_q3_revive: bool,
     ev_before_write: Option<Arc<CudaEvent>>,
     q3_demote: Option<(usize, usize)>,
 }
@@ -200,6 +286,8 @@ struct RamSaveJob {
     staging_ptr: usize,
     comp_len: usize,
     is_e8p: bool,
+    is_q3: bool,
+    from_d2h: bool,
     dst_buf: Option<Vec<u8>>,
 }
 
@@ -207,11 +295,14 @@ struct RamSaveDone {
     key: (u16, u16),
     staging_idx: usize,
     is_e8p: bool,
+    is_q3: bool,
+    from_d2h: bool,
     buf: Vec<u8>,
 }
 
 struct RamEntry {
     is_e8p: bool,
+    is_q3: bool,
     buf: Arc<Vec<u8>>,
 }
 
@@ -223,8 +314,16 @@ struct H2dJob {
     staging_ptr: usize,
     ok: bool,
     is_e8p: bool,
+    is_q3_revive: bool,
     ev_before_write: Option<Arc<CudaEvent>>,
     q3_demote: Option<(usize, usize)>,
+}
+
+struct RetiringD2h {
+    key: (u16, u16),
+    d2h_idx: usize,
+    payload_len: usize,
+    event: Arc<CudaEvent>,
 }
 
 struct H2dKicked {
@@ -298,10 +397,14 @@ pub struct TieredExpertCache {
     pub e8p_lru_cap: usize,
     pub ram_cap: usize,
     pub ram_budget_bytes: usize,
+    pub ram_min_gb: f64,
+    pub ram_headroom_gb: f64,
+    last_ram_check: Instant,
     ram_used_bytes: usize,
     pub is_ans_gpu: bool,
     pub e8p_enabled: bool,
     pub q3_enabled: bool,
+    pub q3_w2_mode: u8, // 0=Q3 (14.8dB), 1=Q2 bit-planar (2.0b, 1.97M), 2=2D-Abs8 bit-planar (2.5b, 12.4dB, 2.16M)
     pub use_rs_lrfu: bool,
     pub e8p_rank_thresh: usize,
     pub e8p_policy: E8pPolicy,
@@ -330,6 +433,14 @@ pub struct TieredExpertCache {
     staging_bufs: Vec<PinnedBuf>,
     free_staging: Vec<usize>,
     retiring_staging: Vec<RetiringStaging>,
+
+    // Pinned host D2H staging ring (8 slots, ~16-19 MB) for full-duplex exclusive warm victim RAM saves!
+    d2h_staging_bufs: Vec<PinnedBuf>,
+    d2h_free_staging: Vec<usize>,
+    retiring_d2h: Vec<RetiringD2h>,
+    d2h_ev_ring: Vec<Arc<CudaEvent>>,
+    d2h_ev_cursor: usize,
+    ram_saving_d2h_count: usize,
 
     // Hot 4-bit VRAM LRU + Warm 2-bit E8P VRAM LRU + Zero-Pollution Transient 2-bit Ring + Byte-Budgeted RAM Warm Cache!
     vram_lru: LruCache<(u16, u16), usize>,
@@ -401,6 +512,8 @@ impl TieredExpertCache {
         vram_slots: usize,
         vram_headroom_gb: f64,
         ram_slots: usize,
+        ram_min_gb: f64,
+        ram_headroom_gb: f64,
         io_threads: usize,
         unbuffered_io: bool,
         psr_enabled: bool,
@@ -414,6 +527,7 @@ impl TieredExpertCache {
         e8p_promote_hits: u16,
         e8p_psr_scale: f32,
         evict_q3_ratio: f64,
+        q3_w2_mode: u8,
         rs_lrfu: bool,
     ) -> Result<Self> {
         let is_ans_gpu = pack.is_ans_pack;
@@ -424,6 +538,12 @@ impl TieredExpertCache {
         };
 
         let q3_enabled = evict_q3_ratio > 0.0;
+        let q3_w2_mode = if q3_enabled { q3_w2_mode } else { 0 };
+        let (q3_payload_bytes, q3_w2_bytes) = match q3_w2_mode {
+            1 => (Q3Q2_PAYLOAD_BYTES, Q3Q2_W2_BYTES),
+            2 => (Q3D28_PAYLOAD_BYTES, Q3D28_W2_BYTES),
+            _ => (Q3_PAYLOAD_BYTES, Q3_W2_BYTES),
+        };
         let e8p_enabled = !q3_enabled && e8p_vram_ratio > 0.0 && pack.e8p.is_some();
         let use_rs_lrfu = rs_lrfu || q3_enabled;
 
@@ -431,8 +551,8 @@ impl TieredExpertCache {
             if q3_enabled {
                 let r = evict_q3_ratio.clamp(0.05, 0.85);
                 let tot_bytes = vram_slots * EXPERT_UNPACKED_BYTES;
-                let q3 = ((tot_bytes as f64 * r) as usize / Q3_PAYLOAD_BYTES).clamp(64, 4096);
-                let e4 = (tot_bytes.saturating_sub(q3 * Q3_PAYLOAD_BYTES) / EXPERT_UNPACKED_BYTES).clamp(64, 4096);
+                let q3 = ((tot_bytes as f64 * r) as usize / q3_payload_bytes).clamp(64, 6144);
+                let e4 = (tot_bytes.saturating_sub(q3 * q3_payload_bytes) / EXPERT_UNPACKED_BYTES).clamp(64, 4096);
                 (e4, q3)
             } else if e8p_enabled {
                 let r = e8p_vram_ratio.clamp(0.05, 0.95);
@@ -450,8 +570,8 @@ impl TieredExpertCache {
             if q3_enabled {
                 let r = evict_q3_ratio.clamp(0.05, 0.85);
                 let q3_bytes = (usable as f64 * r) as usize;
-                let q3 = (q3_bytes / Q3_PAYLOAD_BYTES).clamp(64, 4096);
-                let rem = usable.saturating_sub(q3 * Q3_PAYLOAD_BYTES);
+                let q3 = (q3_bytes / q3_payload_bytes).clamp(64, 6144);
+                let rem = usable.saturating_sub(q3 * q3_payload_bytes);
                 let e4 = (rem / EXPERT_UNPACKED_BYTES).clamp(64, 4096);
                 (e4, q3)
             } else if e8p_enabled {
@@ -500,7 +620,7 @@ impl TieredExpertCache {
 
         let (q3_w1_slab, q3_w2_slab, q3_s1_slab, q3_s2_slab) = if q3_enabled && e8p_vram_cap > 0 {
             let qw1 = ctx.alloc(e8p_vram_cap * Q3_W1_BYTES)?;
-            let qw2 = ctx.alloc(e8p_vram_cap * Q3_W2_BYTES)?;
+            let qw2 = ctx.alloc(e8p_vram_cap * q3_w2_bytes)?;
             let qs1 = ctx.alloc(e8p_vram_cap * Q3_S1_BYTES)?;
             let qs2 = ctx.alloc(e8p_vram_cap * Q3_S2_BYTES)?;
             (Some(qw1), Some(qw2), Some(qs1), Some(qs2))
@@ -516,7 +636,24 @@ impl TieredExpertCache {
             free_staging.push(NUM_H2D_STAGING - 1 - i);
         }
 
-        // Dedicated 2-Priority GPU H2D + nvCOMP-rANS (4-bit) & Direct E8P-512 (2-bit) Dispatcher Thread!
+        let ram_enabled = ram_slots > 0 || ram_min_gb > 0.0 || ram_headroom_gb > 0.0;
+        let mut d2h_staging_bufs = Vec::new();
+        let mut d2h_free_staging = Vec::new();
+        let mut d2h_ev_ring = Vec::new();
+        if q3_enabled && e8p_vram_cap > 0 && ram_enabled {
+            d2h_staging_bufs.reserve(NUM_D2H_STAGING);
+            d2h_free_staging.reserve(NUM_D2H_STAGING);
+            for i in 0..NUM_D2H_STAGING {
+                d2h_staging_bufs.push(ctx.alloc_pinned(q3_payload_bytes)?);
+                d2h_free_staging.push(NUM_D2H_STAGING - 1 - i);
+            }
+            d2h_ev_ring.reserve(16);
+            for _ in 0..16 {
+                d2h_ev_ring.push(Arc::new(ctx.create_event()?));
+            }
+        }
+
+        // Dedicated 2-Priority GPU H2D + nvCOMP-rANS (4-bit) & Direct E8P-512 / Q3-Revive Dispatcher Thread!
         let (h2d_hi_tx, h2d_hi_rx) = bounded::<H2dJob>(128);
         let (h2d_lo_tx, h2d_lo_rx) = bounded::<H2dJob>(128);
         let (h2d_kicked_tx, h2d_kicked_rx) = bounded::<H2dKicked>(128);
@@ -548,6 +685,11 @@ impl TieredExpertCache {
                     }
                 }
                 let mut h2d_ev_cur: usize = 0;
+                // Reusable 6.7 MB staging buffer on transfer_stream for lossless row-major -> neuron-major W2 transpose
+                let d_w2_tmp = match ctx_t.alloc(MAX_ANS_BATCH * W2_DATA_BYTES) { Ok(b) => b, Err(_) => return };
+                let d_s2_tmp = match ctx_t.alloc(MAX_ANS_BATCH * W2_SCALE_BYTES) { Ok(b) => b, Err(_) => return };
+                let d_dst_slots = match ctx_t.alloc(EV_RING_LEN * MAX_ANS_BATCH * 4) { Ok(b) => b, Err(_) => return };
+                let h_dst_slots = match ctx_t.alloc_pinned(EV_RING_LEN * MAX_ANS_BATCH * 4) { Ok(b) => b, Err(_) => return };
                 let mut batch: Vec<H2dJob> = Vec::with_capacity(MAX_ANS_BATCH);
                 let mut ans_items: Vec<AnsBatchItem> = Vec::with_capacity(MAX_ANS_BATCH);
                 let mut pending_other: Option<(H2dJob, bool)> = None;
@@ -573,50 +715,46 @@ impl TieredExpertCache {
                         continue;
                     }
 
-                    // Fast path: 2-bit E8P-512 requires ZERO nvCOMP decode — direct 1.582 MB async H2D (~0.26 ms)!
+                    // Fast path A: Direct Full-Duplex Q3/2D8/Q2 Warm Victim RAM Revive (~0.37 ms H2D, 0 nvCOMP, 0 transpose!)
+                    if first.is_q3_revive {
+                        if let Some(ref ev) = first.ev_before_write {
+                            let _ = ev.stream_wait(st);
+                        }
+                        let ptr = first.staging_ptr as *const u8;
+                        let sl = first.vram_slot;
+                        let res = unsafe {
+                            let api = &ctx_t.api;
+                            let r1 = (api.cu_memcpy_htod_async)(qw1_base + (sl * Q3_W1_BYTES) as u64, ptr as _, Q3_W1_BYTES, st);
+                            let r2 = (api.cu_memcpy_htod_async)(qw2_base + (sl * q3_w2_bytes) as u64, ptr.add(Q3_W1_BYTES) as _, q3_w2_bytes, st);
+                            let r3 = (api.cu_memcpy_htod_async)(qs1_base + (sl * Q3_S1_BYTES) as u64, ptr.add(Q3_W1_BYTES + q3_w2_bytes) as _, Q3_S1_BYTES, st);
+                            let r4 = (api.cu_memcpy_htod_async)(qs2_base + (sl * Q3_S2_BYTES) as u64, ptr.add(Q3_W1_BYTES + q3_w2_bytes + Q3_S1_BYTES) as _, Q3_S2_BYTES, st);
+                            if r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 {
+                                Ok(())
+                            } else {
+                                Err(anyhow!("Async Q3/2D8/Q2 revive H2D failed"))
+                            }
+                        };
+                        let kicked = match res.and_then(|_| {
+                            let ev = Arc::clone(&h2d_ev_ring[h2d_ev_cur & (EV_RING_LEN - 1)]);
+                            h2d_ev_cur = h2d_ev_cur.wrapping_add(1);
+                            ev.record(st)?;
+                            Ok(ev)
+                        }) {
+                            Ok(ev) => H2dKicked { key: first.key, ok: true, event: Some(ev) },
+                            Err(_) => H2dKicked { key: first.key, ok: false, event: None },
+                        };
+                        let _ = h2d_kicked_tx.send(kicked);
+                        continue;
+                    }
+
+                    // Fast path B: 2-bit E8P-512 requires ZERO nvCOMP decode — direct 1.582 MB async H2D (~0.26 ms)!
                     if first.is_e8p {
                         if let Some(ref ev) = first.ev_before_write {
                             let _ = ev.stream_wait(st);
                         }
                         let ptr = first.staging_ptr as *const u8;
                         let sl = first.vram_slot;
-                        // Wait on compute-stream eviction events, then run On-GPU Q3 eviction quantization
-                    // asynchronously on `transfer_stream` (100% overlapped with `compute_stream`!) BEFORE
-                    // nvCOMP overwrites the evicted 4-bit slot!
-                    for job in &batch {
-                        if let Some(ref ev) = job.ev_before_write {
-                            let _ = ev.stream_wait(st);
-                        }
-                        if let Some((src_4b, dst_q3)) = job.q3_demote {
-                            let mut w1_4 = w1_base;
-                            let mut s1_4 = s1_base;
-                            let mut w2_4 = w2_base;
-                            let mut s2_4 = s2_base;
-                            let mut qw1 = qw1_base;
-                            let mut qs1 = qs1_base;
-                            let mut qw2 = qw2_base;
-                            let mut qs2 = qs2_base;
-                            let mut src_i = src_4b as i32;
-                            let mut dst_i = dst_q3 as i32;
-                            let mut args: [*mut std::ffi::c_void; 10] = [
-                                &mut w1_4 as *mut _ as *mut std::ffi::c_void,
-                                &mut s1_4 as *mut _ as *mut std::ffi::c_void,
-                                &mut w2_4 as *mut _ as *mut std::ffi::c_void,
-                                &mut s2_4 as *mut _ as *mut std::ffi::c_void,
-                                &mut qw1 as *mut _ as *mut std::ffi::c_void,
-                                &mut qs1 as *mut _ as *mut std::ffi::c_void,
-                                &mut qw2 as *mut _ as *mut std::ffi::c_void,
-                                &mut qs2 as *mut _ as *mut std::ffi::c_void,
-                                &mut src_i as *mut _ as *mut std::ffi::c_void,
-                                &mut dst_i as *mut _ as *mut std::ffi::c_void,
-                            ];
-                            let _ = unsafe {
-                                ctx_t.launch(ctx_t.k.evict_mxfp4_to_q3, (49152, 1, 1), (128, 1, 1), 0, st, &mut args)
-                            };
-                        }
-                    }
-
-                    let res = unsafe {
+                        let res = unsafe {
                             let api = &ctx_t.api;
                             let r1 = (api.cu_memcpy_htod_async)(ew1_base + (sl * E8P_W1_BYTES) as u64, ptr as _, E8P_W1_BYTES, st);
                             let r2 = (api.cu_memcpy_htod_async)(ew2_base + (sl * E8P_W2_BYTES) as u64, ptr.add(E8P_W1_BYTES) as _, E8P_W2_BYTES, st);
@@ -652,11 +790,11 @@ impl TieredExpertCache {
                                 Err(_) => None,
                             };
                             match next_opt {
-                                Some((j, j_hi)) if j.ok && !j.is_e8p => {
+                                Some((j, j_hi)) if j.ok && !j.is_e8p && !j.is_q3_revive => {
                                     let _ = j_hi;
                                     batch.push(j);
                                 }
-                                Some((j, j_hi)) if j.ok && j.is_e8p => {
+                                Some((j, j_hi)) if j.ok && (j.is_e8p || j.is_q3_revive) => {
                                     pending_other = Some((j, j_hi));
                                     break;
                                 }
@@ -702,23 +840,31 @@ impl TieredExpertCache {
                                 &mut src_i as *mut _ as *mut std::ffi::c_void,
                                 &mut dst_i as *mut _ as *mut std::ffi::c_void,
                             ];
+                            let ev_k = match q3_w2_mode {
+                                1 => ctx_t.k.evict_mxfp4_to_q3q2,
+                                2 => ctx_t.k.evict_mxfp4_to_q3d28,
+                                _ => ctx_t.k.evict_mxfp4_to_q3,
+                            };
                             let _ = unsafe {
-                                ctx_t.launch(ctx_t.k.evict_mxfp4_to_q3, (49152, 1, 1), (128, 1, 1), 0, st, &mut args)
+                                ctx_t.launch(ev_k, (1792, 1, 1), (128, 1, 1), 0, st, &mut args)
                             };
                         }
                     }
 
+                    let ring_idx = h2d_ev_cur & (EV_RING_LEN - 1);
+                    let sl_off_bytes = ring_idx * MAX_ANS_BATCH * 4;
+                    let batch_n = if ans_dec.is_some() { batch.len() } else { 1 };
                     let res = unsafe {
-                        if let Some(dec) = ans_dec.as_mut() {
+                        let up_res = if let Some(dec) = ans_dec.as_mut() {
                             ans_items.clear();
-                            for job in &batch {
+                            for (bi, job) in batch.iter().enumerate() {
                                 let sl = job.vram_slot;
                                 ans_items.push(AnsBatchItem {
                                     h_rec_ptr: job.staging_ptr as *const u8,
                                     w1_dst: w1_base + (sl * W1_DATA_BYTES) as u64,
-                                    w2_dst: w2_base + (sl * W2_DATA_BYTES) as u64,
+                                    w2_dst: d_w2_tmp.ptr + (bi * W2_DATA_BYTES) as u64,
                                     s1_dst: s1_base + (sl * W1_SCALE_BYTES) as u64,
-                                    s2_dst: s2_base + (sl * W2_SCALE_BYTES) as u64,
+                                    s2_dst: d_s2_tmp.ptr + (bi * W2_SCALE_BYTES) as u64,
                                 });
                             }
                             dec.upload_and_decompress_batch_async(&ans_items, st)
@@ -728,15 +874,39 @@ impl TieredExpertCache {
                             let sl = job.vram_slot;
                             let api = &ctx_t.api;
                             let r1 = (api.cu_memcpy_htod_async)(w1_base + (sl * W1_DATA_BYTES) as u64, ptr.add(OFF_W1) as _, W1_DATA_BYTES, st);
-                            let r2 = (api.cu_memcpy_htod_async)(w2_base + (sl * W2_DATA_BYTES) as u64, ptr.add(OFF_W2) as _, W2_DATA_BYTES, st);
+                            let r2 = (api.cu_memcpy_htod_async)(d_w2_tmp.ptr, ptr.add(OFF_W2) as _, W2_DATA_BYTES, st);
                             let r3 = (api.cu_memcpy_htod_async)(s1_base + (sl * W1_SCALE_BYTES) as u64, ptr.add(OFF_S1) as _, W1_SCALE_BYTES, st);
-                            let r4 = (api.cu_memcpy_htod_async)(s2_base + (sl * W2_SCALE_BYTES) as u64, ptr.add(OFF_S2) as _, W2_SCALE_BYTES, st);
+                            let r4 = (api.cu_memcpy_htod_async)(d_s2_tmp.ptr, ptr.add(OFF_S2) as _, W2_SCALE_BYTES, st);
                             if r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 {
                                 Ok(())
                             } else {
                                 Err(anyhow!("Async H2D failed"))
                             }
-                        }
+                        };
+                        up_res.and_then(|_| {
+                            let h_sl = h_dst_slots.ptr.add(sl_off_bytes) as *mut i32;
+                            for bi in 0..batch_n {
+                                *h_sl.add(bi) = batch[bi].vram_slot as i32;
+                            }
+                            let d_sl_ptr = d_dst_slots.ptr + sl_off_bytes as u64;
+                            let rc = (ctx_t.api.cu_memcpy_htod_async)(d_sl_ptr, h_sl as _, batch_n * 4, st);
+                            if rc != 0 {
+                                return Err(anyhow!("Async dst_slots H2D failed"));
+                            }
+                            let mut ws = d_w2_tmp.ptr;
+                            let mut ss = d_s2_tmp.ptr;
+                            let mut wd = w2_base;
+                            let mut sd = s2_base;
+                            let mut slp = d_sl_ptr;
+                            let mut t_args: [*mut std::ffi::c_void; 5] = [
+                                &mut ws as *mut _ as *mut std::ffi::c_void,
+                                &mut ss as *mut _ as *mut std::ffi::c_void,
+                                &mut wd as *mut _ as *mut std::ffi::c_void,
+                                &mut sd as *mut _ as *mut std::ffi::c_void,
+                                &mut slp as *mut _ as *mut std::ffi::c_void,
+                            ];
+                            ctx_t.launch(ctx_t.k.transpose_mxfp4_w2, (128, 12, batch_n as u32), (256, 1, 1), 0, st, &mut t_args)
+                        })
                     };
                     match res.and_then(|_| {
                         let ev = Arc::clone(&h2d_ev_ring[h2d_ev_cur & (EV_RING_LEN - 1)]);
@@ -767,9 +937,9 @@ impl TieredExpertCache {
             })
         };
 
-        // Background RAM Promoter + Zero-D2H Compressed RAM Saver threads
+        // Background RAM Promoter + Zero-D2H / Full-Duplex D2H RAM Saver threads
         let (ram_promote_tx, ram_promote_thread, ram_save_tx, ram_save_done_rx, ram_saver_thread) =
-            if ram_slots > 0 {
+            if ram_enabled {
                 let (ptx, prx) = bounded::<RamPromoteJob>(64);
                 let h2d_hi_p = h2d_hi_tx.clone();
                 let h2d_lo_p = h2d_lo_tx.clone();
@@ -785,6 +955,7 @@ impl TieredExpertCache {
                             staging_ptr: job.staging_ptr,
                             ok: true,
                             is_e8p: job.is_e8p,
+                            is_q3_revive: job.is_q3_revive,
                             ev_before_write: job.ev_before_write,
                             q3_demote: job.q3_demote,
                         };
@@ -810,6 +981,8 @@ impl TieredExpertCache {
                             key: job.key,
                             staging_idx: job.staging_idx,
                             is_e8p: job.is_e8p,
+                            is_q3: job.is_q3,
+                            from_d2h: job.from_d2h,
                             buf,
                         });
                     }
@@ -903,6 +1076,7 @@ impl TieredExpertCache {
                         staging_ptr: job.staging_ptr,
                         ok,
                         is_e8p: job.is_e8p,
+                        is_q3_revive: false,
                         ev_before_write: job.ev_before_write,
                         q3_demote: job.q3_demote,
                     };
@@ -918,9 +1092,25 @@ impl TieredExpertCache {
         let free_vram = (0..vram_lru_cap).rev().collect();
         let free_vram2 = (0..e8p_lru_cap).rev().collect();
         let vram2_lru = NonZeroUsize::new(e8p_lru_cap).map(LruCache::new);
-        let ram_budget_bytes = ram_slots * 2_670_000;
-        let max_ram_entries = if ram_slots > 0 {
-            (ram_budget_bytes / E8P_PAYLOAD_BYTES).max(ram_slots) + 16
+        let slot_bytes = if q3_enabled { q3_payload_bytes } else { 2_670_000 };
+        let max_model_ram = 14_336 * slot_bytes;
+        let static_budget = (ram_slots * slot_bytes).max((ram_min_gb.max(0.0) * 1e9) as usize).min(max_model_ram);
+        let ram_budget_bytes = if ram_headroom_gb > 0.0 {
+            if let Some((avail, total)) = query_system_ram_bytes() {
+                compute_dynamic_ram_budget(avail, total, 0, static_budget, ram_min_gb, ram_headroom_gb, max_model_ram)
+            } else {
+                static_budget
+            }
+        } else {
+            static_budget
+        };
+        let eff_ram_cap = if slot_bytes > 0 { ram_budget_bytes / slot_bytes } else { 0 };
+        let max_ram_entries = if ram_enabled {
+            if ram_headroom_gb > 0.0 || ram_min_gb > 0.0 {
+                14_336
+            } else {
+                (ram_budget_bytes / E8P_PAYLOAD_BYTES).max(ram_slots) + 16
+            }
         } else {
             0
         };
@@ -953,12 +1143,16 @@ impl TieredExpertCache {
             vram_lru_cap,
             e8p_vram_cap,
             e8p_lru_cap,
-            ram_cap: ram_slots,
+            ram_cap: eff_ram_cap,
             ram_budget_bytes,
+            ram_min_gb,
+            ram_headroom_gb,
+            last_ram_check: Instant::now(),
             ram_used_bytes: 0,
             is_ans_gpu,
             e8p_enabled,
             q3_enabled,
+            q3_w2_mode,
             use_rs_lrfu,
             e8p_rank_thresh,
             e8p_policy,
@@ -979,6 +1173,12 @@ impl TieredExpertCache {
             staging_bufs,
             free_staging,
             retiring_staging: Vec::with_capacity(NUM_H2D_STAGING),
+            d2h_staging_bufs,
+            d2h_free_staging,
+            retiring_d2h: Vec::with_capacity(NUM_D2H_STAGING),
+            d2h_ev_ring,
+            d2h_ev_cursor: 0,
+            ram_saving_d2h_count: 0,
             vram_lru: LruCache::new(NonZeroUsize::new(vram_lru_cap).unwrap()),
             free_vram,
             pinned_vram: HashSet::with_capacity(128),
@@ -1031,7 +1231,11 @@ impl TieredExpertCache {
 
     pub fn vram_gb(&self) -> f64 {
         let warm_bytes = if self.q3_enabled {
-            self.e8p_vram_cap * Q3_PAYLOAD_BYTES
+            self.e8p_vram_cap * match self.q3_w2_mode {
+                1 => Q3Q2_PAYLOAD_BYTES,
+                2 => Q3D28_PAYLOAD_BYTES,
+                _ => Q3_PAYLOAD_BYTES,
+            }
         } else {
             self.e8p_vram_cap * E8P_PAYLOAD_BYTES
         };
@@ -1043,19 +1247,132 @@ impl TieredExpertCache {
         self.la_ready_keys.clear();
     }
 
-    /// Pick the coldest victim among the 32 oldest entries in `ram_lru` (Sampled LFU-LRU).
-    /// Returns `(victim_key, victim_access_count)`.
-    fn pick_ram_victim(&self) -> Option<((u16, u16), u16)> {
+    #[inline]
+    pub fn q3_w2_bytes(&self) -> usize {
+        match self.q3_w2_mode {
+            1 => Q3Q2_W2_BYTES,
+            2 => Q3D28_W2_BYTES,
+            _ => Q3_W2_BYTES,
+        }
+    }
+
+    #[inline]
+    pub fn q3_payload_bytes(&self) -> usize {
+        match self.q3_w2_mode {
+            1 => Q3Q2_PAYLOAD_BYTES,
+            2 => Q3D28_PAYLOAD_BYTES,
+            _ => Q3_PAYLOAD_BYTES,
+        }
+    }
+
+    #[inline]
+    pub fn ram_slot_bytes(&self) -> usize {
+        if self.q3_enabled {
+            self.q3_payload_bytes()
+        } else {
+            2_670_000
+        }
+    }
+
+    #[inline]
+    pub fn ram_used_bytes(&self) -> usize {
+        self.ram_used_bytes
+    }
+
+    /// Live-update guaranteed minimum RAM cache floor (GB) and target free OS RAM headroom (GB).
+    pub fn set_ram_policy(&mut self, min_gb: f64, headroom_gb: f64) {
+        self.ram_min_gb = min_gb.max(0.0);
+        self.ram_headroom_gb = headroom_gb.max(0.0);
+        let slot_b = self.ram_slot_bytes().max(1);
+        let max_model = 14_336 * slot_b;
+        let floor = ((self.ram_min_gb * 1e9) as usize).min(max_model);
+        if self.ram_headroom_gb <= 0.0 {
+            self.ram_budget_bytes = self.ram_budget_bytes.max(floor).min(max_model);
+            self.ram_cap = self.ram_budget_bytes / slot_b;
+            if self.ram_used_bytes > self.ram_budget_bytes {
+                self.trim_ram_to_budget();
+            }
+            return;
+        }
+        self.last_ram_check = Instant::now() - std::time::Duration::from_secs(1);
+        self.poll_dynamic_ram_budget();
+    }
+
+    /// Re-evaluate system available physical RAM (`GlobalMemoryStatusEx`, throttled to 250 ms)
+    /// and immediately free extra RAM cache buffers above `ram_min_gb` back to the OS whenever
+    /// free RAM dips below `ram_headroom_gb`!
+    pub fn poll_dynamic_ram_budget(&mut self) {
+        if self.ram_headroom_gb <= 0.0 || self.ram_lru.is_none() {
+            return;
+        }
+        if self.last_ram_check.elapsed() < std::time::Duration::from_millis(250) {
+            return;
+        }
+        self.last_ram_check = Instant::now();
+        let Some((avail, total)) = query_system_ram_bytes() else {
+            return;
+        };
+        let slot_b = self.ram_slot_bytes().max(1);
+        let max_model = 14_336 * slot_b;
+        let new_budget = compute_dynamic_ram_budget(
+            avail,
+            total,
+            self.ram_used_bytes,
+            self.ram_budget_bytes,
+            self.ram_min_gb,
+            self.ram_headroom_gb,
+            max_model,
+        );
+        self.ram_budget_bytes = new_budget;
+        self.ram_cap = new_budget / slot_b;
+        if self.ram_used_bytes > self.ram_budget_bytes {
+            self.trim_ram_to_budget();
+        }
+    }
+
+    /// Evict coldest RAM entries and drop their `Vec<u8>` allocations immediately (VirtualFree on Win32)
+    /// until `ram_used_bytes <= ram_budget_bytes`.
+    fn trim_ram_to_budget(&mut self) {
+        self.ram_free_bufs.clear();
+        while self.ram_used_bytes > self.ram_budget_bytes {
+            let Some((vkey, _)) = self.pick_ram_victim() else {
+                break;
+            };
+            if let Some(ram) = self.ram_lru.as_mut() {
+                if let Some(old_entry) = ram.pop(&vkey) {
+                    self.ram_used_bytes = self.ram_used_bytes.saturating_sub(old_entry.buf.len());
+                    self.stats.ram_used = ram.len();
+                    drop(old_entry);
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn ram_key_score(&self, key: (u16, u16)) -> f32 {
+        if self.use_rs_lrfu {
+            self.lrfu_score(key)
+        } else {
+            self.access_counts.get(&key).copied().unwrap_or(0) as f32
+        }
+    }
+
+    /// Pick the coldest victim among the 32 oldest entries in `ram_lru` (unified RS-LRFU or Sampled LFU-LRU).
+    fn pick_ram_victim(&self) -> Option<((u16, u16), f32)> {
         let ram = self.ram_lru.as_ref()?;
-        let mut best: Option<((u16, u16), u16)> = None;
+        let mut best: Option<((u16, u16), f32)> = None;
         for (checked, (k, _)) in ram.iter().rev().enumerate() {
             if checked >= 32 {
                 break;
             }
-            let c = self.access_counts.get(k).copied().unwrap_or(0);
-            if best.map_or(true, |(_, bc)| c < bc) {
-                best = Some((*k, c));
-                if c <= 1 {
+            let sc = self.ram_key_score(*k);
+            if best.map_or(true, |(_, bc)| sc < bc) {
+                best = Some((*k, sc));
+                if sc <= 0.0 {
                     break;
                 }
             }
@@ -1063,15 +1380,44 @@ impl TieredExpertCache {
         best
     }
 
+    #[inline]
+    fn drop_ram_if_present(&mut self, key: &(u16, u16)) {
+        if let Some(ram) = self.ram_lru.as_mut() {
+            if let Some(old) = ram.pop(key) {
+                self.ram_used_bytes = self.ram_used_bytes.saturating_sub(old.buf.len());
+                self.stats.ram_used = ram.len();
+                if self.ram_used_bytes <= self.ram_budget_bytes && self.ram_free_bufs.len() < 32 {
+                    if let Ok(v) = Arc::try_unwrap(old.buf) {
+                        self.ram_free_bufs.push(v);
+                    }
+                }
+            }
+        }
+    }
+
     fn insert_saved_ram(&mut self, saved: RamSaveDone) {
-        self.ram_saving_count = self.ram_saving_count.saturating_sub(1);
-        let new_cnt = self.access_counts.get(&saved.key).copied().unwrap_or(1);
+        if saved.from_d2h {
+            self.ram_saving_d2h_count = self.ram_saving_d2h_count.saturating_sub(1);
+        } else {
+            self.ram_saving_count = self.ram_saving_count.saturating_sub(1);
+        }
         let new_len = saved.buf.len();
+        // Enforce 100% strict exclusivity for warm victim D2H saves: if key re-entered VRAM while in flight, drop it!
+        if saved.is_q3 && self.is_resident_vram(&saved.key) {
+            if self.ram_used_bytes <= self.ram_budget_bytes && self.ram_free_bufs.len() < 32 {
+                self.ram_free_bufs.push(saved.buf);
+            }
+            return;
+        }
+        if self.ram_budget_bytes < new_len {
+            return;
+        }
+        let new_sc = self.ram_key_score(saved.key);
         let already_in = self.ram_lru.as_ref().map_or(false, |r| r.contains(&saved.key));
         if !already_in {
             while self.ram_used_bytes + new_len > self.ram_budget_bytes {
-                let Some((vkey, vcnt)) = self.pick_ram_victim() else { break; };
-                if new_cnt < vcnt && self.ram_used_bytes + new_len > self.ram_budget_bytes {
+                let Some((vkey, vsc)) = self.pick_ram_victim() else { break; };
+                if new_sc < vsc && self.ram_used_bytes + new_len > self.ram_budget_bytes {
                     if self.ram_free_bufs.len() < 32 {
                         self.ram_free_bufs.push(saved.buf);
                     }
@@ -1094,7 +1440,14 @@ impl TieredExpertCache {
             }
         }
         if let Some(ram) = self.ram_lru.as_mut() {
-            if let Some(prev) = ram.put(saved.key, RamEntry { is_e8p: saved.is_e8p, buf: Arc::new(saved.buf) }) {
+            if let Some(prev) = ram.put(
+                saved.key,
+                RamEntry {
+                    is_e8p: saved.is_e8p,
+                    is_q3: saved.is_q3,
+                    buf: Arc::new(saved.buf),
+                },
+            ) {
                 self.ram_used_bytes = self.ram_used_bytes.saturating_sub(prev.buf.len());
             }
             self.ram_used_bytes += new_len;
@@ -1102,11 +1455,121 @@ impl TieredExpertCache {
         }
     }
 
+    /// Launch non-blocking Full-Duplex D2H copy of an evicted warm `Q3/2D8/Q2` VRAM slot into pinned host
+    /// staging on `ctx.d2h_stream` (strictly ordered AFTER `ev_comp` on `compute_stream`).
+    /// Returns `Some(ev_d2h)` so `transfer_stream` waits on `ev_d2h` before overwriting `qsl`!
+    fn kick_d2h_save_q3(
+        &mut self,
+        qk: (u16, u16),
+        qsl: usize,
+        qscore: f32,
+        ev_comp: &CudaEvent,
+    ) -> Option<Arc<CudaEvent>> {
+        if !self.q3_enabled || self.ram_lru.is_none() || self.ram_save_tx.is_none() {
+            return None;
+        }
+        // Rule 1: Never build a FIFO queue on d2h_stream (at most 1 D2H in flight -> 0 ms queue backup,
+        // 100% hidden inside the ~0.75 ms NVMe read shadow on opposite PCIe duplex direction!).
+        if !self.retiring_d2h.is_empty() {
+            return None;
+        }
+        // Rule 2: Admission filter — never waste WDDM D2H fences on 1-hit wonders!
+        if self.access_counts.get(&qk).copied().unwrap_or(0) < 2 {
+            return None;
+        }
+        let payload = self.q3_payload_bytes();
+        if self.ram_budget_bytes < payload {
+            return None;
+        }
+        if self.ram_lru.as_ref().map_or(false, |r| r.contains(&qk)) {
+            return None;
+        }
+        if self.ram_used_bytes + payload > self.ram_budget_bytes {
+            if let Some((_, vsc)) = self.pick_ram_victim() {
+                // 15% hysteresis margin prevents RAM ping-pong thrashing & excess WDDM fences
+                if qscore <= vsc * 1.15 {
+                    return None;
+                }
+            }
+        }
+        let d2h_idx = self.d2h_free_staging.pop()?;
+        let dst_ptr = self.d2h_staging_bufs[d2h_idx].ptr;
+        let w2_b = self.q3_w2_bytes();
+        let qw1 = self.q3_w1_slab.as_ref()?.ptr + (qsl * Q3_W1_BYTES) as u64;
+        let qw2 = self.q3_w2_slab.as_ref()?.ptr + (qsl * w2_b) as u64;
+        let qs1 = self.q3_s1_slab.as_ref()?.ptr + (qsl * Q3_S1_BYTES) as u64;
+        let qs2 = self.q3_s2_slab.as_ref()?.ptr + (qsl * Q3_S2_BYTES) as u64;
+        let d2h_st = self.ctx.d2h_stream;
+
+        let ev_d2h = Arc::clone(&self.d2h_ev_ring[self.d2h_ev_cursor % self.d2h_ev_ring.len()]);
+        self.d2h_ev_cursor = self.d2h_ev_cursor.wrapping_add(1);
+
+        let ok = ev_comp.stream_wait(d2h_st).is_ok()
+            && unsafe {
+                let api = &self.ctx.api;
+                let r1 = (api.cu_memcpy_dtoh_async)(dst_ptr as _, qw1, Q3_W1_BYTES, d2h_st);
+                let r2 = (api.cu_memcpy_dtoh_async)(dst_ptr.add(Q3_W1_BYTES) as _, qw2, w2_b, d2h_st);
+                let r3 = (api.cu_memcpy_dtoh_async)(dst_ptr.add(Q3_W1_BYTES + w2_b) as _, qs1, Q3_S1_BYTES, d2h_st);
+                let r4 = (api.cu_memcpy_dtoh_async)(dst_ptr.add(Q3_W1_BYTES + w2_b + Q3_S1_BYTES) as _, qs2, Q3_S2_BYTES, d2h_st);
+                r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0
+            }
+            && ev_d2h.record(d2h_st).is_ok();
+
+        if !ok {
+            self.d2h_free_staging.push(d2h_idx);
+            return None;
+        }
+        self.retiring_d2h.push(RetiringD2h {
+            key: qk,
+            d2h_idx,
+            payload_len: payload,
+            event: Arc::clone(&ev_d2h),
+        });
+        self.stats.d2h_saves += 1;
+        Some(ev_d2h)
+    }
+
     fn reap_async_queues(&mut self) {
+        self.poll_dynamic_ram_budget();
+
         while let Ok(saved) = self.ram_save_done_rx.try_recv() {
             let sidx = saved.staging_idx;
+            let from_d2h = saved.from_d2h;
             self.insert_saved_ram(saved);
-            self.free_staging.push(sidx);
+            if from_d2h {
+                self.d2h_free_staging.push(sidx);
+            } else {
+                self.free_staging.push(sidx);
+            }
+        }
+
+        let mut di = 0;
+        while di < self.retiring_d2h.len() {
+            if self.retiring_d2h[di].event.query_done() {
+                let r = self.retiring_d2h.swap_remove(di);
+                if let Some(tx) = &self.ram_save_tx {
+                    let dst_buf = self.ram_free_bufs.pop();
+                    if tx
+                        .send(RamSaveJob {
+                            key: r.key,
+                            staging_idx: r.d2h_idx,
+                            staging_ptr: self.d2h_staging_bufs[r.d2h_idx].ptr as usize,
+                            comp_len: r.payload_len,
+                            is_e8p: false,
+                            is_q3: true,
+                            from_d2h: true,
+                            dst_buf,
+                        })
+                        .is_ok()
+                    {
+                        self.ram_saving_d2h_count += 1;
+                        continue;
+                    }
+                }
+                self.d2h_free_staging.push(r.d2h_idx);
+            } else {
+                di += 1;
+            }
         }
 
         let mut i = 0;
@@ -1123,6 +1586,8 @@ impl TieredExpertCache {
                                 staging_ptr: self.staging_bufs[r.staging_idx].ptr as usize,
                                 comp_len: r.comp_len,
                                 is_e8p: r.is_e8p,
+                                is_q3: false,
+                                from_d2h: false,
                                 dst_buf,
                             })
                             .is_ok()
@@ -1247,6 +1712,9 @@ impl TieredExpertCache {
             self.slot4_score[sl] = self.lrfu_m[self.lrfu_idx(key)];
             self.slot4_busy[sl] &= !4;
         }
+        if self.q3_enabled {
+            self.drop_ram_if_present(&key);
+        }
     }
 
     #[inline]
@@ -1325,7 +1793,12 @@ impl TieredExpertCache {
                     .recv()
                     .map_err(|_| anyhow!("RAM saver closed"))?;
                 let sidx = saved.staging_idx;
+                let from_d2h = saved.from_d2h;
                 self.insert_saved_ram(saved);
+                if from_d2h {
+                    self.d2h_free_staging.push(sidx);
+                    continue;
+                }
                 return Ok(sidx);
             }
             let kicked = self.h2d_kicked_rx.recv().map_err(|_| anyhow!("H2D dispatcher closed"))?;
@@ -1461,10 +1934,15 @@ impl TieredExpertCache {
             &mut src_i as *mut _ as *mut std::ffi::c_void,
             &mut dst_i as *mut _ as *mut std::ffi::c_void,
         ];
+        let ev_k = match self.q3_w2_mode {
+            1 => self.ctx.k.evict_mxfp4_to_q3q2,
+            2 => self.ctx.k.evict_mxfp4_to_q3d28,
+            _ => self.ctx.k.evict_mxfp4_to_q3,
+        };
         unsafe {
             self.ctx.launch(
-                self.ctx.k.evict_mxfp4_to_q3,
-                (49152, 1, 1),
+                ev_k,
+                (1792, 1, 1),
                 (128, 1, 1),
                 0,
                 self.ctx.compute_stream,
@@ -1473,17 +1951,20 @@ impl TieredExpertCache {
         }
     }
 
-    /// Reserve a Q3 destination slot for async `transfer_stream` eviction quantization (`4b -> Q3`).
-    /// Pins `qsl` without exposing `vkey` in `vram2_lru` until `commit_q3_demote` runs after `h2d_ev`!
+    /// Reserve a Q3/2D8/Q2 destination slot for async `transfer_stream` eviction quantization (`4b -> Q3`).
+    /// If evicting a warm resident `qk` from `vram2_lru`, kicks off a full-duplex async D2H save into
+    /// Exclusive Warm Victim RAM on `d2h_stream` strictly AFTER `ev_comp`!
     fn reserve_q3_demote_slot(
         &mut self,
         vkey: (u16, u16),
         vscore: f32,
         protect: &[(u16, u16)],
-    ) -> Option<((u16, u16), usize)> {
+        ev_comp: &CudaEvent,
+    ) -> Option<(((u16, u16), usize), Option<Arc<CudaEvent>>)> {
         if !self.q3_enabled || self.vram2_lru.as_ref().map_or(true, |v2| v2.contains(&vkey)) {
             return None;
         }
+        let mut ev_d2h_out: Option<Arc<CudaEvent>> = None;
         let q3_slot_opt = if let Some(sl) = self.free_vram2.pop() {
             Some(sl)
         } else {
@@ -1514,14 +1995,12 @@ impl TieredExpertCache {
             for &sl in &prot_slots[..n_ps] {
                 self.slot2_busy[sl] &= !2;
             }
-            if best_sl != usize::MAX && vscore >= best_sc {
+            if best_sl != usize::MAX && vscore >= best_sc * 1.08 {
                 let qk = self.slot2_key[best_sl];
                 let qsl = self.pop_vram2(&qk).unwrap();
                 self.la_ready_keys.remove(&qk);
                 self.was_evicted_from_vram.insert(qk);
-                if let Some(ram) = self.ram_lru.as_mut() {
-                    ram.promote(&qk);
-                }
+                ev_d2h_out = self.kick_d2h_save_q3(qk, qsl, best_sc, ev_comp);
                 Some(qsl)
             } else {
                 None
@@ -1531,10 +2010,65 @@ impl TieredExpertCache {
         if let Some(qsl) = q3_slot_opt {
             self.pin_vram2(qsl);
             self.stats.q3_evict_quants += 1;
-            Some((vkey, qsl))
+            Some(((vkey, qsl), ev_d2h_out))
         } else {
             None
         }
+    }
+
+    /// Acquire a warm `Q3/2D8/Q2` VRAM slot to revive an Exclusive Warm Victim RAM hit via H2D.
+    /// If no free warm slot exists, evicts the coldest unpinned warm resident via flat RS-LRFU scan
+    /// and swaps it out to RAM on `d2h_stream` in full-duplex!
+    fn acquire_vram2_slot_for_q3_revive(
+        &mut self,
+        protect: &[(u16, u16)],
+        allow_d2h: bool,
+    ) -> Result<(usize, Option<Arc<CudaEvent>>)> {
+        if let Some(sl) = self.free_vram2.pop() {
+            return Ok((sl, None));
+        }
+        let mut prot_slots = [0usize; 64];
+        let mut n_ps = 0usize;
+        if let Some(v2) = self.vram2_lru.as_ref() {
+            for pk in protect {
+                if let Some(&sl) = v2.peek(pk) {
+                    if sl < self.e8p_lru_cap && n_ps < 64 {
+                        self.slot2_busy[sl] |= 2;
+                        prot_slots[n_ps] = sl;
+                        n_ps += 1;
+                    }
+                }
+            }
+        }
+        let mut best_sl = usize::MAX;
+        let mut best_sc = f32::INFINITY;
+        for sl in 0..self.e8p_lru_cap {
+            if self.slot2_busy[sl] == 0 {
+                let sc = self.slot2_score[sl];
+                if sc < best_sc {
+                    best_sc = sc;
+                    best_sl = sl;
+                }
+            }
+        }
+        for &sl in &prot_slots[..n_ps] {
+            self.slot2_busy[sl] &= !2;
+        }
+        if best_sl == usize::MAX {
+            return Err(anyhow!("No evictable warm Q3/2D8/Q2 VRAM slot available"));
+        }
+        let qk = self.slot2_key[best_sl];
+        let qsl = self.pop_vram2(&qk).unwrap();
+        self.la_ready_keys.remove(&qk);
+        self.was_evicted_from_vram.insert(qk);
+        let ev_comp = self.record_compute_ev()?;
+        // Rule 3: Never block a synchronous demand RAM revive behind a D2H copy (only swap out on lookahead!)
+        let ev_d2h = if allow_d2h {
+            self.kick_d2h_save_q3(qk, qsl, best_sc, &ev_comp)
+        } else {
+            None
+        };
+        Ok((qsl, Some(ev_d2h.unwrap_or(ev_comp))))
     }
 
     /// Expose an asynchronously quantized Q3 expert in `vram2_lru` once `transfer_stream` has finished
@@ -1555,7 +2089,11 @@ impl TieredExpertCache {
 
     /// Demote a bypassed transient 4-bit expert into the Warm Q3-H32-g128 VRAM tier on `compute_stream`.
     fn try_demote_4b_to_q3(&mut self, vkey: (u16, u16), vslot: usize, vscore: f32, protect: &[(u16, u16)]) -> Result<bool> {
-        if let Some((_, qsl)) = self.reserve_q3_demote_slot(vkey, vscore, protect) {
+        let ev_comp = self.record_compute_ev()?;
+        if let Some(((_, qsl), ev_d2h)) = self.reserve_q3_demote_slot(vkey, vscore, protect, &ev_comp) {
+            if let Some(ev) = ev_d2h {
+                ev.stream_wait(self.ctx.compute_stream)?;
+            }
             self.launch_evict_4b_to_q3(vslot, qsl)?;
             self.unpin_vram2_slot(qsl);
             self.put_vram2(vkey, qsl);
@@ -1628,16 +2166,19 @@ impl TieredExpertCache {
 
             let vslot = self.pop_vram4(&vkey).unwrap();
             self.la_ready_keys.remove(&vkey);
+            let ev_comp = self.record_compute_ev()?;
             // Reserve Warm Q3 destination slot for async `transfer_stream` quantization (100% overlapped with compute!)
-            let q3_commit = self.reserve_q3_demote_slot(vkey, vscore, protect);
+            let (q3_commit, ev_d2h) = match self.reserve_q3_demote_slot(vkey, vscore, protect, &ev_comp) {
+                Some((c, d2h)) => (Some(c), d2h),
+                None => (None, None),
+            };
             if q3_commit.is_none() {
                 self.was_evicted_from_vram.insert(vkey);
                 if let Some(ram) = self.ram_lru.as_mut() {
                     ram.promote(&vkey);
                 }
             }
-            let ev = self.record_compute_ev()?;
-            return Ok((vslot, false, Some(ev), q3_commit));
+            return Ok((vslot, false, Some(ev_d2h.unwrap_or(ev_comp)), q3_commit));
         }
 
         let mut victim: Option<((u16, u16), u32)> = None;
@@ -1778,58 +2319,80 @@ impl TieredExpertCache {
 
         // 1. Check RAM Warm Cache FIRST — if resident in RAM (and matches force_4bit), promote directly!
         let ram_hit_opt = self.ram_lru.as_mut().and_then(|ram| {
-            ram.get(&key).map(|e| (e.is_e8p, Arc::clone(&e.buf)))
-        });
-        if let Some((ram_is_e8p, src_buf)) = ram_hit_opt {
-            if !ram_is_e8p || (self.e8p_enabled && !force_4bit) {
-                let (vslot, is_transient, ev_bw, q3_commit) = if ram_is_e8p {
-                    let s = self.acquire_vram2_slot(protect)?;
-                    self.pin_vram2(s);
-                    (s, false, None, None)
+            let (is_e8p, is_q3) = ram.peek(&key).map(|e| (e.is_e8p, e.is_q3))?;
+            if is_q3 {
+                if self.q3_enabled && !force_4bit {
+                    // Strictly exclusive: POP out of RAM as it moves back into warm VRAM!
+                    let entry = ram.pop(&key)?;
+                    Some((false, true, entry.buf, true))
                 } else {
-                    let (s, tr, ev, q3c) = self.acquire_vram_slot_for(key, protect, allow_bypass_4b)?;
-                    self.pin_vram4(s);
-                    (s, tr, ev, q3c)
-                };
-                let sidx = self.acquire_staging()?;
-                let sptr = self.staging_bufs[sidx].ptr as usize;
-                let clen = src_buf.len();
-                let cnt = self.access_counts.entry(key).or_insert(0);
-                *cnt = cnt.saturating_add(1);
-                self.ram_promote_tx
-                    .as_ref()
-                    .unwrap()
-                    .send(RamPromoteJob {
-                        key,
-                        vram_slot: vslot,
-                        staging_ptr: sptr,
-                        src_buf,
-                        high_prio,
-                        is_e8p: ram_is_e8p,
-                        ev_before_write: ev_bw,
-                        q3_demote: q3_commit.map(|(_, qsl)| (vslot, qsl)),
-                    })
-                    .map_err(|_| anyhow!("RAM promote thread stopped"))?;
-                self.inflight.insert(
-                    key,
-                    InFlight {
-                        key,
-                        vram_slot: vslot,
-                        staging_idx: sidx,
-                        comp_len: clen,
-                        from_ram: true,
-                        from_lookahead,
-                        save_to_ram: false,
-                        is_e8p: ram_is_e8p,
-                        is_transient,
-                        is_upgrade,
-                        gpu_kicked: false,
-                        event: None,
-                        q3_demote_commit: q3_commit,
-                    },
-                );
-                return Ok(true);
+                    None
+                }
+            } else if !is_e8p || (self.e8p_enabled && !force_4bit) {
+                ram.get(&key).map(|e| (e.is_e8p, false, Arc::clone(&e.buf), false))
+            } else {
+                None
             }
+        });
+        if let Some((ram_is_e8p, ram_is_q3, src_buf, popped_from_ram)) = ram_hit_opt {
+            if popped_from_ram {
+                self.ram_used_bytes = self.ram_used_bytes.saturating_sub(src_buf.len());
+                if let Some(ram) = self.ram_lru.as_ref() {
+                    self.stats.ram_used = ram.len();
+                }
+            }
+            let (vslot, is_transient, ev_bw, q3_commit) = if ram_is_q3 {
+                let (s, ev) = self.acquire_vram2_slot_for_q3_revive(protect, from_lookahead)?;
+                self.pin_vram2(s);
+                (s, false, ev, None)
+            } else if ram_is_e8p {
+                let s = self.acquire_vram2_slot(protect)?;
+                self.pin_vram2(s);
+                (s, false, None, None)
+            } else {
+                let (s, tr, ev, q3c) = self.acquire_vram_slot_for(key, protect, allow_bypass_4b)?;
+                self.pin_vram4(s);
+                (s, tr, ev, q3c)
+            };
+            let sidx = self.acquire_staging()?;
+            let sptr = self.staging_bufs[sidx].ptr as usize;
+            let clen = src_buf.len();
+            let cnt = self.access_counts.entry(key).or_insert(0);
+            *cnt = cnt.saturating_add(1);
+            self.ram_promote_tx
+                .as_ref()
+                .unwrap()
+                .send(RamPromoteJob {
+                    key,
+                    vram_slot: vslot,
+                    staging_ptr: sptr,
+                    src_buf,
+                    high_prio,
+                    is_e8p: ram_is_e8p,
+                    is_q3_revive: ram_is_q3,
+                    ev_before_write: ev_bw,
+                    q3_demote: q3_commit.map(|(_, qsl)| (vslot, qsl)),
+                })
+                .map_err(|_| anyhow!("RAM promote thread stopped"))?;
+            self.inflight.insert(
+                key,
+                InFlight {
+                    key,
+                    vram_slot: vslot,
+                    staging_idx: sidx,
+                    comp_len: clen,
+                    from_ram: true,
+                    from_lookahead,
+                    save_to_ram: false,
+                    is_e8p: ram_is_e8p || ram_is_q3,
+                    is_transient,
+                    is_upgrade,
+                    gpu_kicked: false,
+                    event: None,
+                    q3_demote_commit: q3_commit,
+                },
+            );
+            return Ok(true);
         }
 
         // 2. NVMe miss: choose 4-bit MXFP4 vs 2-bit E8P-512 (+ optional zero-pollution transient ring!)
@@ -1862,7 +2425,10 @@ impl TieredExpertCache {
             *e
         };
         let is_spillover = self.was_evicted_from_vram.contains(&key);
-        let ram_can_admit = if is_transient && use_e8p {
+        let key_sc = self.ram_key_score(key);
+        // When Q3/2D8/Q2 warm tier is active, RAM operates as a 100% STRICTLY EXCLUSIVE Full-Duplex D2H
+        // warm victim cache (zero inclusive MX4A duplicates with VRAM!).
+        let ram_can_admit = if self.q3_enabled || (is_transient && use_e8p) {
             false
         } else if let Some(ram) = self.ram_lru.as_ref() {
             if let Some(existing) = ram.peek(&key) {
@@ -1871,7 +2437,7 @@ impl TieredExpertCache {
             } else if self.ram_used_bytes < self.ram_budget_bytes {
                 is_decode || is_spillover
             } else if is_spillover || cnt >= 2 || is_transient {
-                self.pick_ram_victim().map_or(true, |(_, vc)| cnt >= vc)
+                self.pick_ram_victim().map_or(true, |(_, vc)| key_sc >= vc)
             } else {
                 false
             }
@@ -2007,7 +2573,7 @@ impl TieredExpertCache {
                         eff_delta
                     }
                 } else if let Some(re) = self.ram_lru.as_ref().and_then(|r| r.peek(&key)) {
-                    if re.is_e8p {
+                    if re.is_e8p || re.is_q3 {
                         eff_delta * 0.80 * self.e8p_psr_scale
                     } else {
                         eff_delta * 0.80
@@ -2346,8 +2912,151 @@ impl TieredExpertCache {
         Ok(slots)
     }
 
+    /// Mixed-tier prefill fetch: hits BOTH Hot 4-bit VRAM (`vram_lru`) AND Warm Q3/2D8/Q2 VRAM (`vram2_lru`),
+    /// revives Exclusive D2H Warm RAM victims via fast H2D (zero NVMe!), and falls back to NVMe 4-bit only on
+    /// genuine cold misses. When `q3_enabled == false` (Ultra-Fidelity / Bit-Exact), stays 100% pure 4-bit!
+    pub fn fetch_experts_mixed(
+        &mut self,
+        layer_idx: u16,
+        eids: &[u16],
+        record_stats: bool,
+    ) -> Result<Vec<(i32, bool)>> {
+        if !self.q3_enabled {
+            let s4 = self.fetch_experts(layer_idx, eids, record_stats)?;
+            return Ok(s4.into_iter().map(|s| (s, false)).collect());
+        }
+
+        let t0 = Instant::now();
+        self.poll_io_completions()?;
+
+        let protect: Vec<(u16, u16)> = eids.iter().map(|&e| (layer_idx, e)).collect();
+        let mut slots = vec![(0i32, false); eids.len()];
+        let mut pending_keys: Vec<(usize, (u16, u16))> = Vec::new();
+
+        for (pos, &eid) in eids.iter().enumerate() {
+            let key = (layer_idx, eid);
+            if record_stats {
+                self.stats.total_calls += 1;
+            }
+            if let Some(&vsl) = self.vram_lru.get(&key) {
+                self.pin_vram4(vsl);
+                slots[pos] = (vsl as i32, false);
+                if record_stats {
+                    let cnt = self.access_counts.entry(key).or_insert(0);
+                    *cnt = cnt.saturating_add(1);
+                    self.stats.vram_hits += 1;
+                }
+                continue;
+            }
+            if let Some(&vsl2) = self.vram2_lru.as_mut().and_then(|v2| v2.get(&key)) {
+                self.pin_vram2(vsl2);
+                slots[pos] = (vsl2 as i32, true);
+                if record_stats {
+                    let cnt = self.access_counts.entry(key).or_insert(0);
+                    *cnt = cnt.saturating_add(1);
+                    self.stats.vram2_hits += 1;
+                }
+                continue;
+            }
+            if let Some(entry) = self.inflight.get_mut(&key) {
+                if record_stats && entry.from_lookahead {
+                    self.stats.la_hits += 1;
+                    entry.from_lookahead = false;
+                }
+                pending_keys.push((pos, key));
+                continue;
+            }
+            // force_4bit = false -> fast-revives Q3/2D8/Q2 victims from Exclusive RAM, else loads 4-bit from NVMe!
+            self.enqueue_load(key, &protect, false, record_stats, 0, false, false)?;
+            pending_keys.push((pos, key));
+        }
+
+        while pending_keys
+            .iter()
+            .any(|(_, k)| self.inflight.get(k).map_or(false, |e| !e.gpu_kicked))
+        {
+            self.reap_async_queues();
+            let kicked = self.h2d_kicked_rx.recv().map_err(|_| anyhow!("H2D dispatcher closed"))?;
+            if !kicked.ok {
+                return Err(anyhow!("NVMe/H2D/nvCOMP failed for {:?}", kicked.key));
+            }
+            if let Some(entry) = self.inflight.get_mut(&kicked.key) {
+                entry.gpu_kicked = true;
+                entry.event = kicked.event;
+            }
+        }
+
+        if !pending_keys.is_empty() {
+            let mut waited_ptrs: Vec<usize> = Vec::with_capacity(pending_keys.len());
+            for (pos, key) in pending_keys {
+                if let Some(entry) = self.inflight.remove(&key) {
+                    if record_stats {
+                        if entry.from_ram {
+                            if entry.is_e8p {
+                                self.stats.ram2_hits += 1;
+                            } else {
+                                self.stats.ram_hits += 1;
+                            }
+                        } else if entry.is_e8p {
+                            self.stats.nvme2_misses += 1;
+                        } else {
+                            self.stats.nvme_misses += 1;
+                        }
+                    }
+                    if let Some(ev) = entry.event {
+                        let ptr_id = Arc::as_ptr(&ev) as usize;
+                        if !waited_ptrs.contains(&ptr_id) {
+                            ev.stream_wait(self.ctx.compute_stream)?;
+                            waited_ptrs.push(ptr_id);
+                        }
+                        self.retiring_staging.push(RetiringStaging {
+                            key: entry.key,
+                            staging_idx: entry.staging_idx,
+                            comp_len: entry.comp_len,
+                            save_to_ram: entry.save_to_ram,
+                            is_e8p: entry.is_e8p,
+                            event: ev,
+                        });
+                    } else {
+                        self.free_staging.push(entry.staging_idx);
+                    }
+                    self.commit_q3_demote(entry.q3_demote_commit);
+                    if !entry.is_transient {
+                        if entry.is_e8p {
+                            self.put_vram2(key, entry.vram_slot);
+                        } else {
+                            self.put_vram4(key, entry.vram_slot);
+                            self.drop_vram2_if_present(&key);
+                        }
+                    } else if !entry.is_e8p {
+                        let ksc = self.lrfu_score(key);
+                        let _ = self.try_demote_4b_to_q3(key, entry.vram_slot, ksc, &protect);
+                    }
+                    slots[pos] = (entry.vram_slot as i32, entry.is_e8p);
+                } else if let Some(&vsl) = self.vram_lru.get(&key) {
+                    slots[pos] = (vsl as i32, false);
+                } else if let Some(&vsl2) = self.vram2_lru.as_mut().and_then(|v2| v2.get(&key)) {
+                    slots[pos] = (vsl2 as i32, true);
+                }
+            }
+            if record_stats {
+                self.stats.wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+
+        for &(sl, is_q3) in &slots {
+            if is_q3 {
+                self.unpin_vram2_slot(sl as usize);
+            } else {
+                self.unpin_vram4(sl as usize);
+            }
+        }
+        Ok(slots)
+    }
+
     /// Overlap next chunk's NVMe/RAM loads with current chunk's GPU W1/W2 during Layer-Major Prefill!
     /// Protects `cur_chunk` from eviction so GPU kernels reading `cur_chunk` on `compute_stream` are 100% safe.
+    /// Skips experts already resident in Warm Q3/2D8/Q2 VRAM and fast-revives Exclusive RAM victims!
     pub fn prefetch_prefill_batch(&mut self, layer_idx: u16, next_chunk: &[u16], cur_chunk: &[u16]) -> Result<()> {
         self.poll_io_completions()?;
         let mut protect: Vec<(u16, u16)> = Vec::with_capacity(cur_chunk.len() + next_chunk.len());
@@ -2357,15 +3066,19 @@ impl TieredExpertCache {
         for &e in next_chunk {
             protect.push((layer_idx, e));
         }
+        let force_4b = !self.q3_enabled;
         for &eid in next_chunk.iter().take(12) {
             let key = (layer_idx, eid);
-            if self.vram_lru.contains(&key) || self.inflight.contains_key(&key) {
+            if self.vram_lru.contains(&key)
+                || (!force_4b && self.vram2_lru.as_ref().map_or(false, |v2| v2.contains(&key)))
+                || self.inflight.contains_key(&key)
+            {
                 continue;
             }
             if self.free_staging.len() < 8 {
                 break;
             }
-            self.enqueue_load(key, &protect, false, false, 0, true, false)?;
+            self.enqueue_load(key, &protect, false, false, 0, force_4b, false)?;
         }
         Ok(())
     }
@@ -2633,6 +3346,51 @@ impl TieredExpertCache {
         }
         Ok(())
     }
+
+    /// Gracefully stop background I/O + H2D threads and free all VRAM slabs immediately,
+    /// enabling zero-VRAM-spike in-place policy rebuild (e.g., changing Q4:Q3 ratio live!).
+    pub fn release_for_rebuild(&mut self) {
+        self.demand_tx.take();
+        self.prefetch_tx.take();
+        self.ram_promote_tx.take();
+        self.ram_save_tx.take();
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+        if let Some(h) = self.ram_promote_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.ram_saver_thread.take() {
+            let _ = h.join();
+        }
+        self.h2d_hi_tx_keep.take();
+        self.h2d_lo_tx_keep.take();
+        if let Some(h) = self.h2d_thread.take() {
+            let _ = h.join();
+        }
+        let _ = self.ctx.sync_compute();
+        let _ = self.ctx.sync_transfer();
+        let _ = self.ctx.sync_d2h();
+        self.w1_slab = DeviceBuf::empty(&self.ctx);
+        self.s1_slab = DeviceBuf::empty(&self.ctx);
+        self.w2_slab = DeviceBuf::empty(&self.ctx);
+        self.s2_slab = DeviceBuf::empty(&self.ctx);
+        self.e8p_w1_slab = None;
+        self.e8p_w2_slab = None;
+        self.e8p_s1_slab = None;
+        self.e8p_s2_slab = None;
+        self.e8p_cb_gpu = None;
+        self.q3_w1_slab = None;
+        self.q3_w2_slab = None;
+        self.q3_s1_slab = None;
+        self.q3_s2_slab = None;
+        self.staging_bufs.clear();
+        self.d2h_staging_bufs.clear();
+        self.retiring_d2h.clear();
+        self.ram_lru = None;
+        self.ram_used_bytes = 0;
+        self.ram_free_bufs.clear();
+    }
 }
 
 impl Drop for TieredExpertCache {
@@ -2655,6 +3413,56 @@ impl Drop for TieredExpertCache {
         self.h2d_lo_tx_keep.take();
         if let Some(h) = self.h2d_thread.take() {
             let _ = h.join();
+        }
+        let _ = self.ctx.sync_d2h();
+    }
+}
+
+#[cfg(test)]
+mod ram_budget_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_ram_budget_surplus_deadband_and_pressure() {
+        let total = 32_000_000_000u64; // 32 GB system
+        let max_cap = 14_336 * Q3D28_PAYLOAD_BYTES;
+        let min_ram = 6.0;  // Always keep >= 6.0 GB floor
+        let headroom = 2.0; // Target >= 2.0 GB free OS RAM
+
+        // 1) Plenty of free RAM (12.0 GB free, 6.0 GB currently used) -> expands to ~15.73 GB!
+        let b_grow = compute_dynamic_ram_budget(12_000_000_000, total, 6_000_000_000, 6_000_000_000, min_ram, headroom, max_cap);
+        assert!(b_grow > 15_500_000_000 && b_grow < 16_000_000_000, "unexpected grow budget: {}", b_grow);
+
+        // 2) Inside 256 MiB deadband (2.1 GB free, 10.0 GB used) -> holds steady without thrashing
+        let b_hold = compute_dynamic_ram_budget(2_100_000_000, total, 10_000_000_000, 10_200_000_000, min_ram, headroom, max_cap);
+        assert!(b_hold >= 10_000_000_000 && b_hold <= 10_100_000_000, "unexpected deadband budget: {}", b_hold);
+
+        // 3) Another app starts -> free RAM drops to 1.2 GB (< 2.0 GB) while using 10.0 GB
+        //    -> shrinks extra RAM down by (0.8 GB + 64 MiB) -> ~9.13 GB immediately!
+        let b_shrink = compute_dynamic_ram_budget(1_200_000_000, total, 10_000_000_000, 11_000_000_000, min_ram, headroom, max_cap);
+        assert!(b_shrink > 9_000_000_000 && b_shrink < 9_200_000_000, "unexpected shrink budget: {}", b_shrink);
+
+        // 4) Zero headroom pressure -> free RAM drops to 0.3 GB while using 7.0 GB
+        //    -> shrinks down to guaranteed 6.0 GB floor (NEVER below 6.0 GB!)
+        let b_floor = compute_dynamic_ram_budget(300_000_000, total, 7_000_000_000, 8_000_000_000, min_ram, headroom, max_cap);
+        assert_eq!(b_floor, 6_000_000_000);
+
+        // 5) With min_ram = 0.0, heavy pressure drops all the way to 0
+        let b_zero = compute_dynamic_ram_budget(300_000_000, total, 1_000_000_000, 2_000_000_000, 0.0, headroom, max_cap);
+        assert_eq!(b_zero, 0);
+
+        // 6) Disabled dynamic (headroom = 0.0) -> respects static budget & floor
+        let b_static = compute_dynamic_ram_budget(500_000_000, total, 1_000_000_000, 3_738_000_000, min_ram, 0.0, max_cap);
+        assert_eq!(b_static, 6_000_000_000);
+    }
+
+    #[test]
+    fn windows_query_system_ram_is_sane() {
+        #[cfg(windows)]
+        {
+            let (avail, total) = query_system_ram_bytes().expect("GlobalMemoryStatusEx failed");
+            assert!(total >= 4_000_000_000, "total RAM too small: {}", total);
+            assert!(avail <= total, "avail {} > total {}", avail, total);
         }
     }
 }

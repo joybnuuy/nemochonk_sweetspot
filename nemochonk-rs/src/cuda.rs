@@ -263,6 +263,18 @@ pub struct Kernels {
     pub vision_swiglu: CUfunction,
     pub vision_patch_merge_unfold: CUfunction,
     pub vision_gelu_tanh: CUfunction,
+    pub transpose_mxfp4_w2: CUfunction,
+    pub mxfp4_verify_w2_sparse: CUfunction,
+    pub evict_mxfp4_to_q3q2: CUfunction,
+    pub q3q2_verify_w2: CUfunction,
+    pub evict_mxfp4_to_q3d28: CUfunction,
+    pub q3d28_verify_w2: CUfunction,
+    pub mxfp4_prefill_w1_tc16: CUfunction,
+    pub q3_prefill_w1_tc16: CUfunction,
+    pub mxfp4_prefill_w2_sparse16: CUfunction,
+    pub q3_prefill_w2_sparse16: CUfunction,
+    pub q3q2_prefill_w2_sparse16: CUfunction,
+    pub q3d28_prefill_w2_sparse16: CUfunction,
 }
 
 unsafe impl Send for CudaContext {}
@@ -399,6 +411,18 @@ impl CudaContext {
                 "vision_swiglu_sm120",
                 "vision_patch_merge_unfold_sm120",
                 "vision_gelu_tanh_sm120",
+                "transpose_mxfp4_w2_sm120",
+                "mxfp4_verify_w2_sparse_sm120",
+                "evict_mxfp4_to_q3q2_sm120",
+                "q3q2_verify_w2_sm120",
+                "evict_mxfp4_to_q3d28_sm120",
+                "q3d28_verify_w2_sm120",
+                "mxfp4_prefill_w1_tc16_sm120",
+                "q3_prefill_w1_tc16_sm120",
+                "mxfp4_prefill_w2_sparse16_sm120",
+                "q3_prefill_w2_sparse16_sm120",
+                "q3q2_prefill_w2_sparse16_sm120",
+                "q3d28_prefill_w2_sparse16_sm120",
             ];
 
             let mut funcs = HashMap::new();
@@ -486,6 +510,18 @@ impl CudaContext {
                 vision_swiglu: funcs["vision_swiglu_sm120"],
                 vision_patch_merge_unfold: funcs["vision_patch_merge_unfold_sm120"],
                 vision_gelu_tanh: funcs["vision_gelu_tanh_sm120"],
+                transpose_mxfp4_w2: funcs["transpose_mxfp4_w2_sm120"],
+                mxfp4_verify_w2_sparse: funcs["mxfp4_verify_w2_sparse_sm120"],
+                evict_mxfp4_to_q3q2: funcs["evict_mxfp4_to_q3q2_sm120"],
+                q3q2_verify_w2: funcs["q3q2_verify_w2_sm120"],
+                evict_mxfp4_to_q3d28: funcs["evict_mxfp4_to_q3d28_sm120"],
+                q3d28_verify_w2: funcs["q3d28_verify_w2_sm120"],
+                mxfp4_prefill_w1_tc16: funcs["mxfp4_prefill_w1_tc16_sm120"],
+                q3_prefill_w1_tc16: funcs["q3_prefill_w1_tc16_sm120"],
+                mxfp4_prefill_w2_sparse16: funcs["mxfp4_prefill_w2_sparse16_sm120"],
+                q3_prefill_w2_sparse16: funcs["q3_prefill_w2_sparse16_sm120"],
+                q3q2_prefill_w2_sparse16: funcs["q3q2_prefill_w2_sparse16_sm120"],
+                q3d28_prefill_w2_sparse16: funcs["q3d28_prefill_w2_sparse16_sm120"],
             };
 
             Ok(Arc::new(Self {
@@ -530,6 +566,10 @@ impl CudaContext {
 
     pub fn sync_transfer(&self) -> Result<()> {
         unsafe { cu_check((self.api.cu_stream_synchronize)(self.transfer_stream), "sync_transfer") }
+    }
+
+    pub fn sync_d2h(&self) -> Result<()> {
+        unsafe { cu_check((self.api.cu_stream_synchronize)(self.d2h_stream), "sync_d2h") }
     }
 
     pub fn alloc(&self, bytes: usize) -> Result<DeviceBuf> {
@@ -673,6 +713,14 @@ unsafe impl Send for DeviceBuf {}
 unsafe impl Sync for DeviceBuf {}
 
 impl DeviceBuf {
+    pub fn empty(ctx: &CudaContext) -> Self {
+        Self {
+            api: ctx.api.clone(),
+            ptr: 0,
+            len: 0,
+        }
+    }
+
     #[inline]
     pub fn byte_ptr(&self, offset: usize) -> CUdeviceptr {
         self.ptr + offset as u64
@@ -688,7 +736,13 @@ impl DeviceBuf {
             cu_check(
                 (self.api.cu_memcpy_htod)(self.ptr, data.as_ptr() as *const c_void, data.len()),
                 "cuMemcpyHtoD",
-            )
+            )?;
+            // CUDA driver stages <=64KB HtoD on stream 0 and returns early; sync stream 0 so
+            // non-blocking streams (`compute_stream`, `transfer_stream`) never race!
+            if data.len() <= 65_536 {
+                cu_check((self.api.cu_stream_synchronize)(std::ptr::null_mut()), "cuStreamSynchronize(0)")?;
+            }
+            Ok(())
         }
     }
 
@@ -702,7 +756,11 @@ impl DeviceBuf {
                     data.len(),
                 ),
                 "cuMemcpyHtoD_at",
-            )
+            )?;
+            if data.len() <= 65_536 {
+                cu_check((self.api.cu_stream_synchronize)(std::ptr::null_mut()), "cuStreamSynchronize(0)")?;
+            }
+            Ok(())
         }
     }
 

@@ -12,6 +12,8 @@ vectors/*.safetensors
 .triton_home/
 .triton_tmp/
 .tmp/
+.kv_backups/
+tray_config.json
 nemochonk-rs/target/
 opencode_test/
 

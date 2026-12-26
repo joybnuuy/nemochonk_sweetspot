@@ -3,6 +3,7 @@
 mod control_vector;
 mod cuda;
 mod expert_cache;
+mod kv_backup;
 mod kv_cache;
 mod loader;
 mod model;
@@ -36,10 +37,16 @@ struct CommonArgs {
     model_dir: PathBuf,
     #[arg(long, default_value_t = 0)]
     vram_slots: usize,
-    #[arg(long, default_value_t = 1.9)]
+    #[arg(long, default_value_t = 0.65)]
     vram_headroom_gb: f64,
     #[arg(long, default_value_t = 1400)]
     ram_slots: usize,
+    /// Minimum guaranteed expert RAM cache floor (GB): never shrinks below this even when OS free RAM is low (default 6.0 GB)
+    #[arg(long, default_value_t = 6.0)]
+    ram_min_gb: f64,
+    /// Dynamic target free OS RAM (GB): auto-expands exclusive warm victim RAM cache above --ram-min-gb when spare RAM exists and trims extra RAM when free RAM drops below this target (default 2.0 GB; 0.0 = static)
+    #[arg(long, default_value_t = 2.0)]
+    ram_headroom_gb: f64,
     #[arg(long, default_value_t = 1048576)]
     max_seq_len: usize,
     /// Sequence length above which Native DSA (top-2048 sparse attention) engages (<=16384 uses dense CUDA-graphed BF16-K + FP8-V!)
@@ -70,7 +77,7 @@ struct CommonArgs {
     mtp_ram_slots: usize,
     #[arg(long, default_value_t = 1.5)]
     mtp_conf_margin: f32,
-    #[arg(long, default_value_t = 131072)]
+    #[arg(long, default_value_t = 65536)]
     mtp_vocab_limit: usize,
     #[arg(long)]
     profile: bool,
@@ -97,6 +104,9 @@ struct CommonArgs {
     /// Fraction of expert VRAM allocated to async On-GPU Eviction-Quantized Q3-H32-g128 (0.0 = Pure 4-bit; 0.45 = default 14.7dB warm tier, 0 extra SSD!)
     #[arg(long, default_value_t = 0.45)]
     evict_q3_ratio: f64,
+    /// Evicted W2 quantization mode: "2d8" (default 2D-Abs8 2.5b, 12.2dB, 2.16M), "q2" (bit-planar 2b, 1.97M), or "q3" (3b, 14.8dB, 2.34M)
+    #[arg(long, default_value = "2d8")]
+    evict_w2_mode: String,
     /// Enable exact 14,336-expert Router-Shadow LRFU + 32-slot 4-bit selective bypass ring (auto-on with Q3)
     #[arg(long)]
     rs_lrfu: bool,
@@ -118,6 +128,8 @@ impl CommonArgs {
             vram_slots: self.vram_slots,
             vram_headroom_gb: self.vram_headroom_gb,
             ram_slots: self.ram_slots,
+            ram_min_gb: self.ram_min_gb,
+            ram_headroom_gb: self.ram_headroom_gb,
             max_seq_len: self.max_seq_len,
             dsa_thresh: self.dsa_thresh,
             kv_ram_mb: self.kv_ram_mb,
@@ -142,6 +154,11 @@ impl CommonArgs {
             e8p_promote_hits: self.e8p_promote_hits,
             e8p_psr_scale: self.e8p_psr_scale,
             evict_q3_ratio: self.evict_q3_ratio,
+            evict_w2_mode: match self.evict_w2_mode.to_ascii_lowercase().as_str() {
+                "q2" | "1" => 1,
+                "2d8" | "d28" | "2" => 2,
+                _ => 0,
+            },
             rs_lrfu: self.rs_lrfu,
             control_vector: self.control_vector.clone(),
             control_vector_scale: self.control_vector_scale,

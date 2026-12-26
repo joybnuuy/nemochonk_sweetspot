@@ -6,7 +6,40 @@
 
 ---
 
-## 1. Field Prefill & Multi-Turn OpenCode Speeds
+## 1. Current SM120 Engine Results (`2D-Abs8` / `Q2` + Exclusive D2H Dynamic RAM + `TC16` Prefill)
+
+Verified live on RTX 5060 Ti 16 GB (OCuLink PCIe 4.0 x4, `10.86 GB` expert VRAM + `6.0 GB` min / `2.0 GB` dyn RAM, `V=65,536` MTP shortlist, `K=3`):
+
+### 1.1 Live End-to-End Prefill, Decode & 6.8K OpenCode Benchmarks
+
+| Workload / Mode | Prefill Speed | Decode Speed | Notes |
+|---|---:|---:|---|
+| **Balanced (`2D-Abs8 r=0.45`) — Pass 0 (9 tok / 24 dec)** | **`120.8 tok/s`** (`0.07 s`) | **`67.9 – 77.4 tok/s`** | Pure-VRAM burst after short warm prompt |
+| **Balanced (`2D-Abs8 r=0.45`) — Pass 1 (71 tok Cold)** | **`35.2 tok/s`** (`2.01 s`) | **`36.72 tok/s`** | Cold cache warmup |
+| **Balanced (`2D-Abs8 r=0.45`) — Pass 2 (71 tok Warm)** | **`57.0 tok/s`** (`1.25 s`) | **`39.22 tok/s`** | Warm RAM/VRAM reuse + overlapped prefetch |
+| **Balanced (`2D-Abs8 r=0.45`) — Pass 3 (360 tok Warmed)** | **`30.5 – 34.2 tok/s`** | **`40.65 – 43.27 tok/s`** | `router+sync 7.86–8.02 ms`, `moe_launch 0.63–0.66 ms` (`2.3×` down) |
+| **Balanced (`2D-Abs8 r=0.45`) — 6,774-tok OpenCode** | **`483 – 528 tok/s`** (`12.8–14.0 s`) | **`37.61 tok/s`** | `93.4%` VRAM hit, `5.5%` NVMe · **`KL = 0.0092 nats`** (`100%` Top-5, `99.93%` `min_p`) |
+| **Max Speed (`Q2 r=0.50, protect-2`) — Pass 0 / Pass 1** | **`93.3 – 100.9 tok/s`** | **`44.50 tok/s`** | `4,257+` VRAM slots + `2,906` RAM floor |
+| **Max Speed (`Q2 r=0.50, protect-2`) — Pass 2 / Pass 3** | **`59.9 tok/s`** (`1.18 s` warm) | **`43.45 – 49.95 tok/s`** | Peaks **`49.95 tok/s`** (`20.02 ms/tok`, `94.3%` VRAM hit) |
+
+### 1.2 Isolated Blackwell SM 12.0 Kernel Microbenchmarks
+
+| Kernel / Operation | Before | **After (Current)** | Speedup / Bandwidth | Parity / Fidelity |
+|---|---:|---:|---:|---|
+| **`2D-Abs8` Eviction (`evict_mxfp4_to_q3d28`)** | `131.6 µs` | **`76.0 µs`** | **`1.73×`** (SIMD + `REDUX.SYNC.OR`) | `12.37 dB` W2 SQNR |
+| **`Q2` Eviction (`evict_mxfp4_to_q3q2`)** | `105.2 µs` | **`64.7 µs`** | **`1.63×`** (warp-per-row W1) | Zero-shuffle bit-planar |
+| **`2D-Abs8` W2 Decode (`M=4`, `SHFL.IDX` LUT + Warp-Split)** | `4.85 µs/exp` | **`2.97 µs/exp`** | **`1.63×`** | Bit-exact vs scalar ref |
+| **`Q2` W2 Decode (`M=4`, Warp-Split `(24, U, 1)`)** | `3.30 µs/exp` | **`2.41 µs/exp`** | **`1.37×`** | Bit-exact vs scalar ref |
+| **`Q3` W2 Decode (`M=4`, Warp-Split `(24, U, 1)`)** | `3.22 µs/exp` | **`2.92 µs/exp`** | **`1.10×`** | `14.68 dB` SQNR |
+| **`Q3` W1 Decode (`M=4`, Zero-SMEM `PRMT` `__byte_perm`)** | `6.28 µs/exp` | **`5.78 µs/exp`** | **`212.5 GB/s`** | Zero shared memory |
+| **`MXFP8` Trunk GEMM (`18528×3072`, `f16x2` + 5 KB Shmem)** | — | **`371.7 / 355.2 / 335.3 / 306.6 GB/s`** | `M = 2 / 3 / 4 / 5` | `58.2 – 58.3 dB` SQNR |
+| **Batched `TC16` MoE Prefill (`MXFP4`, `M=16`)** | `4 × M=4` | **`6.33 µs/exp`** | **`4.22×`** (`mma.sync.m16n8k16`) | `60.6 – 82.0 dB` parity |
+| **Batched `TC16` MoE Prefill (`2D-Abs8`, `M=16`)** | `4 × M=4` | **`9.28 µs/exp`** | **`3.99×`** (`mma.sync.m16n8k16`) | `60.6 – 82.0 dB` parity |
+| **Packed Verify Wave Metadata (`moe_launch`)** | `1.46 ms/tok` | **`0.63 – 0.66 ms/tok`** | **`2.3×`** (single H2D) | Exact |
+
+---
+
+## 2. Historical v1 Baseline (`Q3` + 1,400-Slot Static MX4A RAM)
 
 | Operation | Measured Speed | Latency (TTFT / Turn) | Notes |
 |---|---:|---:|---|
@@ -15,23 +48,23 @@
 | **Cold Prefill (`7,116` tok)** | **`298 – 304 tok/s`** | **`23.5 – 23.9 s`** | Peak single-window efficiency (`8.9×` faster than chunk-major) |
 | **Cold Prefill (`17,896` tok)** | **`263.5 tok/s`** | **`67.9 s`** | Multi-window + SplitZip-BF16 cold archival (`9.0 MB` RAM) |
 | **Turn 2+ Cached Delta (`24–64` tok)** | — | **`1.1 – 1.4 s`** | `17,896 / 17,920` cached in `1.35 s` via 27.7 MB GDP checkpoint |
-| **4K OpenCode Decode (Default Async Q3)** | **`28.95 tok/s`** avg | **`31.26 tok/s`** Turn 3 | `89.7%` Turn-3 VRAM hit (`55.4%` 4b + `34.3%` Q3) |
-| **8K OpenCode Decode (Default Async Q3)** | **`28.58 tok/s`** avg | **`33.08 tok/s`** Turn 3 | `89.0%` Turn-3 VRAM hit (`62.9%` 4b + `26.1%` Q3) |
+| **4K OpenCode Decode (v1 Async Q3)** | **`28.95 tok/s`** avg | **`31.26 tok/s`** Turn 3 | `89.7%` Turn-3 VRAM hit (`55.4%` 4b + `34.3%` Q3) |
+| **8K OpenCode Decode (v1 Async Q3)** | **`28.58 tok/s`** avg | **`33.08 tok/s`** Turn 3 | `89.0%` Turn-3 VRAM hit (`62.9%` 4b + `26.1%` Q3) |
 | **18K Warm Turn-2 Needle Recall** | **`28.75 tok/s`** | `1.35 s` delta prefill | Verbatim recall of `"AZURE-FALCON-7492"` from cold SplitZip RAM |
 
 ---
 
-## 2. Exact Logit Divergence & Fidelity Metrics
+## 3. Exact Logit Divergence & Fidelity Metrics
 
-Measured via 96-step exact teacher-forced evaluation (`eval_kl_reference`) against **Pure 4-bit MXFP4 Exact (`--no-psr`, `b=1` dense BF16 KV)** on real 4K (`4,045` tok) and 8K (`7,116` tok) OpenCode Rust/CUDA code-review sessions.
+Measured via 96-step exact teacher-forced evaluation (`eval_kl_reference`) against **Pure 4-bit MXFP4 Exact (`--no-psr`, `b=1` dense BF16 KV)** on real 4K–8K OpenCode Rust/CUDA code-review sessions.
 
 | Configuration | Context / Mode | `KL_mean` (nats) | Eff. PPL (`e^KL`) | `KL_p95` | `KL_max` | Top-1 % | Top-5 % | `min_p=0.005` Kept | `min_p=0.005` Junk |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | *Self-KL Floor* (`Pure 4b --no-psr`, `b=4` vs `b=1`) | 4K Dense | `0.0006` | `1.0006×` | `0.0033` | `0.0069` | `100.0%` | `100.0%` | `99.97%` | `0.03%` |
-| *Ultra-Low-Drift* (`Pure 4b + RS-LRFU + PSR`) | 4K–8K Dense | `0.0032 – 0.0034` | `1.0033×` | `0.0173 – 0.0229` | — | `97.9%` | `100.0%` | `99.97%` | `0.05%` |
-| **Production Default (`Q3 r=0.45 + SplitZip + FP8-V`)** | **4K Dense (`1M` stack)** | **`0.0065`** | **`1.0065×`** | **`0.0319`** | **`0.0591`** | **`96.9%`** | **`100.0%`** | **`99.98%`** | **`0.17%`** |
-| **Production Default (`Q3 r=0.45 + SplitZip + FP8-V`)** | **8K Dense** | **`0.0083`** | **`1.0083×`** | **`0.0327`** | **`0.1581`** | **`96.9%`** | **`100.0%`** | **`99.97%`** | **`0.18%`** |
-| **Production Default (+ Native DSA `top-2048`)** | **8K Sparse (`dsa=2048`)** | **`0.0074`** | **`1.0074×`** | **`0.0342`** | **`0.0840`** | **`94.8%`** | **`100.0%`** | **`99.99%`** | **`0.15%`** |
+| *Ultra-Fidelity* (`Pure 4b + RS-LRFU + PSR`) | 4K–8K Dense | `0.0032 – 0.0034` | `1.0033×` | `0.0173 – 0.0229` | — | `97.9%` | `100.0%` | `99.97%` | `0.05%` |
+| **Q3 Fidelity (`Q3 r=0.45 + SplitZip + FP8-V`)** | **4K Dense (`1M` stack)** | **`0.0065`** | **`1.0065×`** | **`0.0319`** | **`0.0591`** | **`96.9%`** | **`100.0%`** | **`99.98%`** | **`0.17%`** |
+| **Q3 Fidelity (`Q3 r=0.45 + SplitZip + FP8-V`)** | **8K Sparse (`dsa=2048`)** | **`0.0074`** | **`1.0074×`** | **`0.0342`** | **`0.0840`** | **`94.8%`** | **`100.0%`** | **`99.99%`** | **`0.15%`** |
+| **Balanced Default (`2D-Abs8 r=0.45 + SplitZip`)** | **6.8K OpenCode** | **`0.0092`** *(0.0077 dense)* | **`1.0092×`** | **`0.0341`** | — | **`94.8%`** | **`100.0%`** | **`99.93%`** | **`0.18%`** |
 | *(Superseded)* 2-bit E8P Hybrid (`wild r=0.60, up=8`) | 4K–8K Dense | `0.0150 – 0.0166` | `1.016×` | `0.0801 – 0.0886` | `0.2318` | `96.9–99.0%` | — | `99.88%` | `0.07–0.15%` |
 
 ### Component SQNR & Compression Verification
@@ -42,9 +75,9 @@ Measured via 96-step exact teacher-forced evaluation (`eval_kl_reference`) again
 
 ---
 
-## 3. Full `4K → 1,048,064` (1M) Context Scaling Curve
+## 4. Full `4K → 1,048,064` (1M) Context Scaling Curve
 
-### 3.1 Evolution Across All Three 1M Stack Iterations (`bench-ctx`, 64-tok live decode/point)
+### 4.1 Evolution Across All Three 1M Stack Iterations (`bench-ctx`, 64-tok live decode/point)
 
 | Context | **v1 Baseline** (`SplitZip + 168KB swap`) | **v2** (`>256K FP8-K + 544B swap + Pinned`) | **v3 Final** (`+16-tok Coarse k_idx + QD=12 swap`) | Total Gain (v1 → v3) | Mix/DSA (`ms/tok`, v1 → v3) |
 |---:|---:|---:|---:|---:|---:|
@@ -58,7 +91,7 @@ Measured via 96-step exact teacher-forced evaluation (`eval_kl_reference`) again
 | **768K** | 2.08 | 3.96 | **9.25 tok/s** | **4.45×** | 441.37 → **56.07** (**7.9×**) |
 | **1M (1,048,064)** | **0.89** | **2.45** | **6.94 tok/s** | **7.80×** | 1,067.25 → **81.28** (**13.1×**) |
 
-### 3.2 Complete v3 Per-Token Latency & Memory Breakdown
+### 4.2 Complete v3 Per-Token Latency & Memory Breakdown
 
 | Context | DecTPS | `ms/tok` | Mix/DSA | RtrSync | FetchW | MoE+LM | VRAM (GB) | KV RAM (MB) | KV Swap (MB) | `k_idx` V+R (MB) | MTP % |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -76,7 +109,7 @@ Measured via 96-step exact teacher-forced evaluation (`eval_kl_reference`) again
 
 ---
 
-## 4. Historical Ablation Summary: Why We Dropped Static 2-Bit E8P
+## 5. Historical Ablation Summary: Why We Dropped Static 2-Bit E8P
 
 Across **118 long-context GPU runs** (70 initial hybrid/pure-4b runs + 48 Option B+C verification runs):
 1. **Static 2-bit `wild` (`up=8`) was strictly dominated:** `KL = 0.0150–0.0166` (2.5× worse than Q3), wasted `849–940` 1.5× SSD upgrade reads per session (`2.6–3.0 GB` extra NVMe traffic), required a `22.7 GB` companion file, and started every decode session with its 2-bit slab 100% empty after prefill.
