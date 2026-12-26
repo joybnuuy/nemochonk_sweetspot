@@ -801,6 +801,19 @@ impl MqaLayerKv {
         Ok(true)
     }
 
+    /// Pre-grow GPU-resident `k_idx` (up to 256K) and coarse block boxes (`>256K`)
+    /// BEFORE allocating temporary layer-major prefill buffers so mid-window KV growth
+    /// can never collide with `d_streams_all` / `d_shared_all` and trigger `cuMemAlloc` OOM.
+    pub fn reserve_vram_for_len(&mut self, needed_tokens: usize, st: CUstream) -> Result<()> {
+        self.ensure_k_idx_vram(needed_tokens, st)?;
+        if needed_tokens > DSA_VRAM_MAX_TOKENS {
+            let needed_blocks =
+                (needed_tokens - DSA_VRAM_MAX_TOKENS + DSA_COARSE_BLK - 1) / DSA_COARSE_BLK;
+            self.ensure_coarse_vram(needed_blocks, st)?;
+        }
+        Ok(())
+    }
+
     /// Demote older SplitZip-BF16 K pages to Native FP8(g32) K when crossing 256K or RAM pressure!
     fn insert_archived_page(&mut self, pid: usize, page: ArchivedKvPage, use_fp8_k_mode: bool) -> Result<()> {
         let bytes = page.byte_size();

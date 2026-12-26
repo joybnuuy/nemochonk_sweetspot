@@ -4722,21 +4722,44 @@ impl NemoChonkEngine {
         if n == 0 {
             return Ok(());
         }
-        // Bound Layer-Major prefill RAM (~295 MB) & VRAM (~46 MB) by processing >8K prompts in 8K windows!
+        // Pre-grow MQA k_idx (up to 256K) and coarse block boxes (>256K) BEFORE measuring free VRAM
+        // or allocating temporary layer-major prefill buffers, so crossing 128K/256K mid-window can
+        // never OOM against `d_streams_all` / `d_shared_all`!
         const LAYER_MAJOR_MAX_WIN: usize = 8192;
-        if n > LAYER_MAJOR_MAX_WIN {
-            let mut off = 0usize;
-            while off < n {
-                let win = (n - off).min(LAYER_MAJOR_MAX_WIN);
-                self.prefill_prompt_with_imgs(
-                    &prompt_ids[off..off + win],
-                    sync_mtp,
-                    prompt_offset + off,
-                    img_embeds,
-                )?;
-                off += win;
+        if n > MAX_PREFILL_CHUNK {
+            let st_pre = self.ctx.compute_stream;
+            let pre_end = self.cur_pos + n.min(LAYER_MAJOR_MAX_WIN);
+            for b in &mut self.blocks {
+                if let MixerKind::Mqa(m) = &mut b.mixer {
+                    m.kv.reserve_vram_for_len(pre_end, st_pre)?;
+                }
             }
-            return Ok(());
+            // Adaptive layer-major window: keep prefill VRAM-resident even at 128K-1M context
+            // (8K needs ~399 MB, 4K needs ~200 MB, 2K needs ~100 MB) with >=96 MB WDDM headroom.
+            let (free_vram_pre, _) = self.ctx.mem_get_info().unwrap_or((0, 0));
+            let adaptive_win: usize = if free_vram_pre >= 500 * 1024 * 1024 {
+                8192
+            } else if free_vram_pre >= 296 * 1024 * 1024 {
+                4096
+            } else if free_vram_pre >= 196 * 1024 * 1024 {
+                2048
+            } else {
+                4096
+            };
+            if n > adaptive_win {
+                let mut off = 0usize;
+                while off < n {
+                    let win = (n - off).min(adaptive_win);
+                    self.prefill_prompt_with_imgs(
+                        &prompt_ids[off..off + win],
+                        sync_mtp,
+                        prompt_offset + off,
+                        img_embeds,
+                    )?;
+                    off += win;
+                }
+                return Ok(());
+            }
         }
         let base_pos = self.cur_pos;
         // Bridge the 1-token MTP KV boundary at `base_pos - 1` when continuing from a cached prefix!
@@ -4777,20 +4800,26 @@ impl NemoChonkEngine {
         let acc_bytes     = n * 768 * 4;
         let rt_bytes      = n * 10 * 4;
         let (free_vram, _) = self.ctx.mem_get_info().unwrap_or((0, 0));
-        let vram_resident = free_vram >= streams_bytes + shared_bytes + z_bytes + acc_bytes + rt_bytes * 2 + 64 * 1024 * 1024;
+        let vram_resident = free_vram >= streams_bytes + shared_bytes + z_bytes + acc_bytes + rt_bytes * 2 + 96 * 1024 * 1024;
 
         let d_z_all = self.ctx.alloc(z_bytes)?;
         let d_acc_all = self.ctx.alloc(acc_bytes)?;
         let (d_streams_all, d_shared_all, d_all_ids, d_all_ws, mut host_shared) = if vram_resident {
-            let ds = self.ctx.alloc(streams_bytes)?;
-            let dsh = self.ctx.alloc(shared_bytes)?;
-            let did = self.ctx.alloc(rt_bytes)?;
-            let dws = self.ctx.alloc(rt_bytes)?;
-            // Upload host_streams ONCE on compute_stream (eliminates 23.4 GB PCIe ping-pong + stream-0 ordering hazard!)
-            ds.copy_from_host_async_at(0, host_streams.as_ptr() as *const u8, streams_bytes, st)?;
-            self.ctx.sync_compute()?;
-            host_streams = Vec::new(); // Free host RAM immediately
-            (Some(ds), Some(dsh), Some(did), Some(dws), Vec::new())
+            match (
+                self.ctx.alloc(streams_bytes),
+                self.ctx.alloc(shared_bytes),
+                self.ctx.alloc(rt_bytes),
+                self.ctx.alloc(rt_bytes),
+            ) {
+                (Ok(ds), Ok(dsh), Ok(did), Ok(dws)) => {
+                    // Upload host_streams ONCE on compute_stream (eliminates 23.4 GB PCIe ping-pong + stream-0 ordering hazard!)
+                    ds.copy_from_host_async_at(0, host_streams.as_ptr() as *const u8, streams_bytes, st)?;
+                    self.ctx.sync_compute()?;
+                    host_streams = Vec::new(); // Free host RAM immediately
+                    (Some(ds), Some(dsh), Some(did), Some(dws), Vec::new())
+                }
+                _ => (None, None, None, None, vec![0u16; n * DIM]),
+            }
         } else {
             (None, None, None, None, vec![0u16; n * DIM])
         };
