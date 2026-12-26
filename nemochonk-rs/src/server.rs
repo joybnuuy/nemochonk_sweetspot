@@ -25,6 +25,9 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const KV_AUTO_BACKUP_IDLE_SECS: u64 = 45;
 const KV_AUTO_BACKUP_PERIOD_SECS: u64 = 600; // 10-minute periodic dirty backup!
+// Coalesce SSE text chunks (~3 tokens or >=65 ms -> ~10-15 FPS smooth UI cadence, ~3x fewer JSON parses/reflows!)
+const SSE_COALESCE_TOKS: usize = 3;
+const SSE_COALESCE_MS: u64 = 65;
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -370,6 +373,11 @@ struct OutputState<'a> {
     cur_tool_args: String,
     cur_tool_header_sent: bool,
     cur_tool_idx: usize,
+    // SSE delta coalescing buffer (0=none, 1=content, 2=reasoning, 3=tool_args)
+    sse_buf_kind: u8,
+    sse_buf: String,
+    sse_buf_toks: usize,
+    sse_last_flush: Instant,
 }
 
 impl<'a> OutputState<'a> {
@@ -404,6 +412,10 @@ impl<'a> OutputState<'a> {
             cur_tool_args: String::new(),
             cur_tool_header_sent: false,
             cur_tool_idx: 0,
+            sse_buf_kind: 0,
+            sse_buf: String::new(),
+            sse_buf_toks: 0,
+            sse_last_flush: Instant::now(),
         };
         if let Some(fname) = forced_tool_name {
             st.cur_tool_name = fname.to_string();
@@ -445,14 +457,71 @@ impl<'a> OutputState<'a> {
         self.send_sse(&chunk)
     }
 
+    fn flush_sse_buf(&mut self) -> bool {
+        if self.sse_buf.is_empty() || self.sse_buf_kind == 0 {
+            self.sse_buf.clear();
+            self.sse_buf_kind = 0;
+            self.sse_buf_toks = 0;
+            return !self.client_disconnected;
+        }
+        let kind = self.sse_buf_kind;
+        let text = std::mem::take(&mut self.sse_buf);
+        self.sse_buf_kind = 0;
+        self.sse_buf_toks = 0;
+        self.sse_last_flush = Instant::now();
+
+        let mut d = serde_json::Map::new();
+        match kind {
+            1 => {
+                d.insert("content".to_string(), json!(text));
+            }
+            2 => {
+                d.insert("reasoning_content".to_string(), json!(text));
+            }
+            3 => {
+                d.insert(
+                    "tool_calls".to_string(),
+                    json!([{
+                        "index": self.cur_tool_idx,
+                        "function": {
+                            "arguments": text,
+                        }
+                    }]),
+                );
+            }
+            _ => return !self.client_disconnected,
+        }
+        self.send_delta(d)
+    }
+
+    fn queue_sse_text(&mut self, kind: u8, text: &str) -> bool {
+        if self.stream_tx.is_none() || text.is_empty() {
+            return true;
+        }
+        if self.sse_buf_kind != 0 && self.sse_buf_kind != kind {
+            if !self.flush_sse_buf() {
+                return false;
+            }
+        }
+        self.sse_buf_kind = kind;
+        self.sse_buf.push_str(text);
+        self.sse_buf_toks += 1;
+        // Immediate flush on very first token (0 ms TTFT), or once >=3 tokens / >=65 ms accumulated (~10-15 FPS!)
+        if !self.sent_role
+            || self.sse_buf_toks >= SSE_COALESCE_TOKS
+            || self.sse_last_flush.elapsed() >= Duration::from_millis(SSE_COALESCE_MS)
+        {
+            return self.flush_sse_buf();
+        }
+        true
+    }
+
     fn emit_content(&mut self, text: &str) -> bool {
         if text.is_empty() {
             return true;
         }
         self.content_out.push_str(text);
-        let mut d = serde_json::Map::new();
-        d.insert("content".to_string(), json!(text));
-        self.send_delta(d)
+        self.queue_sse_text(1, text)
     }
 
     fn emit_reasoning(&mut self, text: &str) -> bool {
@@ -460,12 +529,13 @@ impl<'a> OutputState<'a> {
             return true;
         }
         self.reasoning_out.push_str(text);
-        let mut d = serde_json::Map::new();
-        d.insert("reasoning_content".to_string(), json!(text));
-        self.send_delta(d)
+        self.queue_sse_text(2, text)
     }
 
     fn begin_tool_args(&mut self) -> bool {
+        if !self.flush_sse_buf() {
+            return false;
+        }
         let name = self.cur_tool_name.trim().to_string();
         let id_raw = self.cur_tool_id.trim();
         let id = if id_raw.is_empty() {
@@ -506,25 +576,19 @@ impl<'a> OutputState<'a> {
         if let Some(tc) = self.tool_calls_out.get_mut(self.cur_tool_idx) {
             tc.arguments.push_str(piece);
         }
-        let mut d = serde_json::Map::new();
-        d.insert(
-            "tool_calls".to_string(),
-            json!([{
-                "index": self.cur_tool_idx,
-                "function": {
-                    "arguments": piece,
-                }
-            }]),
-        );
-        self.send_delta(d)
+        self.queue_sse_text(3, piece)
     }
 
     fn finish_pending_tool_call(&mut self) -> bool {
+        if !self.flush_sse_buf() {
+            return false;
+        }
         if self.mode == ParseMode::ToolArgs {
             if let Some(tc) = self.tool_calls_out.get_mut(self.cur_tool_idx) {
                 if tc.arguments.trim().is_empty() {
                     tc.arguments = "{}".to_string();
                     let _ = self.emit_tool_arg_piece("{}");
+                    let _ = self.flush_sse_buf();
                 }
             }
             self.cur_tool_name.clear();
@@ -611,18 +675,21 @@ impl<'a> OutputState<'a> {
         }
         match tid {
             TekkenTokenizer::THINK_START_ID => {
-                if !self.flush_pending_normal_content() {
+                if !self.flush_pending_normal_content() || !self.flush_sse_buf() {
                     return false;
                 }
                 self.mode = ParseMode::Thinking;
                 return true;
             }
             TekkenTokenizer::THINK_END_ID => {
+                if !self.flush_sse_buf() {
+                    return false;
+                }
                 self.mode = ParseMode::Normal;
                 return true;
             }
             TekkenTokenizer::TOOL_CALLS_ID => {
-                if !self.flush_pending_normal_content() {
+                if !self.flush_pending_normal_content() || !self.flush_sse_buf() {
                     return false;
                 }
                 if !self.finish_pending_tool_call() {
@@ -707,6 +774,7 @@ impl<'a> OutputState<'a> {
     fn finalize(&mut self, base_finish_reason: &str) -> String {
         let _ = self.flush_pending_normal_content();
         let _ = self.finish_pending_tool_call();
+        let _ = self.flush_sse_buf();
         if !self.tool_calls_out.is_empty() {
             "tool_calls".to_string()
         } else {
@@ -1452,4 +1520,56 @@ pub fn run_server(
         let _ = req.respond(make_json_response(err.to_string(), 404));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod sse_coalesce_tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_three_tokens_preserves_zero_ttft_and_mode_order() {
+        let (tx, rx) = bounded::<Vec<u8>>(32);
+        let mut st = OutputState::new(
+            1,
+            "chatcmpl-test".to_string(),
+            0,
+            "nemochonk-nano-95b".to_string(),
+            ParseMode::Thinking,
+            None,
+            vec![],
+            Some(&tx),
+        );
+        // 1) First token flushes immediately (0 ms TTFT)
+        assert!(st.on_token(100, "h"));
+        let frames1: Vec<String> = rx.try_iter().map(|b| String::from_utf8(b).unwrap()).collect();
+        assert_eq!(frames1.len(), 1);
+        assert!(frames1[0].contains("\"reasoning_content\":\"h\""));
+
+        // 2) Next 2 tokens buffer, 3rd token flushes all 3 as ONE frame!
+        assert!(st.on_token(101, "m"));
+        assert!(st.on_token(102, "m"));
+        assert_eq!(rx.try_iter().count(), 0);
+        assert!(st.on_token(103, "!"));
+        let frames2: Vec<String> = rx.try_iter().map(|b| String::from_utf8(b).unwrap()).collect();
+        assert_eq!(frames2.len(), 1);
+        assert!(frames2[0].contains("\"reasoning_content\":\"mm!\""));
+
+        // 3) Mode switch flushes buffered reasoning before emitting content
+        assert!(st.on_token(104, "?"));
+        assert!(st.on_token(TekkenTokenizer::THINK_END_ID, ""));
+        let frames3: Vec<String> = rx.try_iter().map(|b| String::from_utf8(b).unwrap()).collect();
+        assert_eq!(frames3.len(), 1);
+        assert!(frames3[0].contains("\"reasoning_content\":\"?\""));
+
+        // 4) Finalize flushes remaining tail content tokens
+        assert!(st.on_token(200, "ok"));
+        assert!(st.on_token(201, "."));
+        assert_eq!(rx.try_iter().count(), 0);
+        assert_eq!(st.finalize("stop"), "stop");
+        let frames4: Vec<String> = rx.try_iter().map(|b| String::from_utf8(b).unwrap()).collect();
+        assert_eq!(frames4.len(), 1);
+        assert!(frames4[0].contains("\"content\":\"ok.\""));
+        assert_eq!(st.reasoning_out, "hmm!?");
+        assert_eq!(st.content_out, "ok.");
+    }
 }
