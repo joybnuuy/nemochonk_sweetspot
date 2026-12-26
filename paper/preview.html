@@ -437,7 +437,39 @@
 
 <p><b>Degenerate-Regime Scaling &amp; NVMe Stall Reduction.</b> As predicted by Proposition 1, Fermi-Dirac's calibration advantage widens sharply with predictor SNR: from −0.62–1.76 nats on noisy <code>PrevTok</code>, to −2.81–3.21 nats on <code>EMA</code>, to <b>−7.0 nats BCE</b> and <b>+5.6–8.7% cross-layer prefetch recall</b> on sharp 1-layer hidden-state lookahead (57.8% top-10 recall), matching Exact Canonical <i class="m">Z</i><sub>10</sub> within 0.01 nats. Under a 2,733-slot VRAM LRU cache, thresholding <i class="m">p</i><sub>ℓ,i</sub> ≥ 0.50 issues 0.00 wasteful prefetches/token on temporal-only <code>EMA</code> (automatically preventing head-of-line blocking), while on sharp 1-layer lookahead in the 360-token NVMe simulation it lowers exact-routing NVMe stall from 35.2–41.9 ms/tok to <b>24.5 ms/tok</b> (−30–42% stall, 0% routing change).</p>
 
-<h2>5. Limitations &amp; Conclusion</h2>
+<h2>5. Per-Layer Smearing, Border Exchangeability &amp; Log-Energy Online Eviction</h2>
+<p><b>Metallic vs. Gapped MoE Fermi Surfaces.</b> While single-token Top-<i class="m">K</i> routing obeys strict Pauli exclusion (<i class="m">n<sub>i</sub></i> ∈ &#123;0, 1&#125;) across all MoE architectures, individual layers—and model families—differ sharply in boundary geometry at μ<sub>ℓ</sub>. Measuring all 28 MoE layers of <code>NemoChonk-Nano-95B</code> on the 8K trace (23,632 decode events) shows a flat rank-10 cut (<i class="m">w</i><sub>(11)</sub>/<i class="m">w</i><sub>(10)</sub> = 0.926–0.970) with a <b>10× spread in border gap</b> Δ<sub>ℓ</sub> (0.0020 at L7 vs. 0.0195 at L45) and a <b>1.59× spread in smearing temperature</b> <i class="m">T</i><sub>ℓ</sub><sup>MLE</sup> ∈ [0.264, 0.420]: early lexical layers (L5/L7/L14, <i class="m">H</i>=8.06–8.20 bits, <i class="m">w</i><sub>(10)</sub>/<i class="m">w</i><sub>(1)</sub>=0.09–0.18) behave as an ultra-flat <em>metallic</em> band where border substitution is nearly lossless, whereas mid/deep semantic layers (L39/L45/L52/L59, <i class="m">H</i>=6.11–6.72 bits, <i class="m">w</i><sub>(10)</sub>/<i class="m">w</i><sub>(1)</sub>=0.30–0.46) exhibit steeper gaps and tighter steps. This metallic-vs-gapped contrast explains why flat-tail MoEs like <code>NemoChonk-Nano-95B</code> tolerate soft border substitution (KL ≈ 0.003 nats) while steeper gapped MoEs (e.g., <code>Qwen3.8-Flash-Next</code>) have rigid, non-exchangeable rank-<i class="m">K</i> boundaries.</p>
+
+<p><b>Border-Exchangeability Thermometer &amp; Online Smearing.</b> If two border experts separated by predicted margin δ = <i class="m">ŝ<sub>i</sub></i> − <i class="m">ŝ<sub>j</sub></i> &gt; 0 flip across rank <i class="m">K</i> with empirical probability <i class="m">P</i><sub>swap</sub>(ℓ, δ), logistic Fermi-Dirac smearing gives a closed-form zero-training thermometer—and a 1-parameter convex online BCE update per layer:</p>
+<div class="eq">
+  <div class="eq-body"><i class="m">T</i><sub>ℓ</sub><sup>border</sup> = δ / [√2 · logit(1 − <i class="m">P</i><sub>swap</sub>(ℓ, δ))], &nbsp;&nbsp;&nbsp; log β<sub>ℓ</sub> ← log β<sub>ℓ</sub> − η β<sub>ℓ</sub> ∑<sub>i</sub> (<i class="m">p</i><sub>ℓ,i</sub> − <i class="m">y</i><sub>ℓ,i</sub>)(<i class="m">x</i><sub>ℓ,i</sub> − μ<sub>ℓ</sub>).</div>
+  <div class="eq-num">(4)</div>
+</div>
+<p>Across non-saturated layers, <i class="m">T</i><sub>ℓ</sub><sup>border</sup> directly recovers <i class="m">T</i><sub>ℓ</sub><sup>MLE</sup> without fitting (L45: 0.394 vs. 0.389; L48: 0.323 vs. 0.333; L59: 0.259 vs. 0.264).</p>
+
+<p><b>Log-Energy Online Fermi-Dirac &amp; Cross-Layer Eviction.</b> In a globally shared <i class="m">C</i>-slot VRAM cache, Belady's OPT evicts the resident expert with largest expected time-to-next-use 𝔼[τ<sub>ℓ,i</sub>] ≈ 1/<i class="m">p</i><sub>ℓ,i</sub>. Applying <em>linear</em>-energy Fermi-Dirac to Zipf-distributed LRFU scores compresses the low-probability tail (<i class="m">s</i> ≪ μ<sub>ℓ</sub>), hurting 8K eviction hit rate (88.09% → 86.99% at <i class="m">C</i>=3,950). Replacing linear energy with <b>logarithmic energy</b> <i class="m">x</i><sub>ℓ,i</sub> = log(<i class="m">s</i><sub>ℓ,i</sub> + ε) yields the scale-invariant <b>Log-Energy Fermi-Dirac</b> occupancy law:</p>
+<div class="eq">
+  <div class="eq-body"><i class="m">p</i><sub>ℓ,i</sub><sup>log-FD</sup> = (<i class="m">s</i><sub>ℓ,i</sub> + ε)<sup>β<sub>ℓ</sub></sup> / [(<i class="m">s</i><sub>ℓ,i</sub> + ε)<sup>β<sub>ℓ</sub></sup> + exp(β<sub>ℓ</sub> μ<sub>ℓ</sub>)].</div>
+  <div class="eq-num">(5)</div>
+</div>
+<p>Near the top-<i class="m">K</i> Fermi surface, Eq. (5) preserves exact Pauli saturation (∑<sub>i</sub> <i class="m">p</i><sub>ℓ,i</sub> = <i class="m">K</i>); deep in the eviction tail, it reduces to a scale-invariant Zipf power law ∝ (<i class="m">s</i><sub>ℓ,i</sub> + ε)<sup>β<sub>ℓ</sub></sup> with dimensionless β<sub>ℓ</sub> ∈ [0.79, 1.46]. Paired with a two-timescale causal score (0.45·<i class="m">s</i><sub>τ=12</sub> + 0.55·<i class="m">s</i><sub>τ=120</sub>), online zero-training Log-FD drops held-out BCE by <b>−3.03 to −4.59 nats</b> below offline linear-energy FD (<b>33.74</b> on 4K, <b>34.78</b> on 8K) while cutting exact-routing 8K eviction misses by <b>−8.9%</b> (and hitting <b>90.55%</b> on 4K, matching zero-overhead Multi-Scale RS-LRFU's <b>−9.3%</b> miss reduction and closing 18.4% of the Belady OPT gap with zero extra KLD).</p>
+
+<table>
+  <caption><b>Table 3:</b> Zero-training online Log-Energy Fermi-Dirac calibration (BCE) and exact-routing cross-layer eviction hit rate at <i class="m">C</i>=3,950 VRAM slots (no PSR) on 4K (189K accesses) and 8K (236K accesses) OpenCode traces.</caption>
+  <thead>
+    <tr><th>Eviction / Calibration Policy</th><th>4K Hit %</th><th>8K Hit %</th><th>8K Miss Δ</th><th>Online BCE (4K / 8K)</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>LRU Baseline</td><td>89.26%</td><td>86.76%</td><td>+11.1%</td><td>—</td></tr>
+    <tr><td>RS-LRFU-Bypass (τ=32, single-scale)</td><td>89.95%</td><td>88.09%</td><td>0.0%</td><td>—</td></tr>
+    <tr><td>Linear-Energy Online FD (τ=32)</td><td>88.82%</td><td>86.99%</td><td>+9.3%</td><td>37.51 / 38.55</td></tr>
+    <tr><td><b>Log-Energy Online FD (Multi-Scale 12+120)</b></td><td><b>90.55%</b></td><td><b>89.15%</b></td><td><b>−8.9%</b></td><td><b>33.74 / 34.78</b></td></tr>
+    <tr><td><b>Multi-Scale RS-LRFU-Bypass (12+120)</b></td><td><b>90.54%</b></td><td><b>89.20%</b></td><td><b>−9.3%</b></td><td>—</td></tr>
+    <tr class="mid"><td><i>Belady OPT Oracle (Theoretical Ceiling)</i></td><td><i>95.06%</i></td><td><i>94.12%</i></td><td><i>−50.6%</i></td><td>—</td></tr>
+  </tbody>
+</table>
+
+<h2>6. Limitations &amp; Conclusion</h2>
 <p>Our experiments focus on a single large-expert-count architecture (<code>NemoChonk-Nano-95B</code>, <i class="m">N</i>=512, <i class="m">K</i>=10); extending validation to <i class="m">N</i>=64–256 MoE models and incorporating cross-layer transition correlations are natural future steps. In summary, Top-<i class="m">K</i> expert inclusion obeys Pauli exclusion, making Fermi-Dirac statistics—not scaled softmax—the canonical probability calibration law for MoE expert load prediction. Its <i class="m">O</i>(<i class="m">N</i>) Grand-Canonical solver tracks exact <i class="m">O</i>(<i class="m">NK</i>) canonical marginals to 2.3 × 10<sup>−4</sup> and turns any router predictor into a principled, cost-aware cross-layer I/O scheduler.</p>
 
 <h2>References</h2>

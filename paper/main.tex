@@ -220,6 +220,66 @@ Crucially, as predicted by Proposition~1, Fermi-Dirac's advantage grows sharply 
 \paragraph{Cache-Aware Self-Throttling \& NVMe Stall Reduction.}
 Under a 2,733-slot VRAM LRU cache on 4K/8K traces, the cost-aware rule $p_{\ell,i} \ge 0.50$ issues \textbf{0.00 speculative reads/token} on temporal-only \texttt{EMA} because every expert with EMA $p \ge 0.50$ is already cached in VRAM---preventing the head-of-line blocking that caused naive FIFO prefetching to regress ($35.2 \to 43.2$\,ms/tok). When fed sharper 1-layer lookahead scores on the 360-token mixed markdown+bash NVMe simulation (`1,890` hot VRAM + `2,270` warm RAM, WD SN740 at 4.1\,GB/s), queue-capped Fermi-Dirac prefetching ($p \ge 0.5$ plus idle $L{+}2$) reduces exact-routing NVMe stall from $35.2\text{--}41.9$\,ms/tok down to \textbf{24.5\,ms/tok} ($-30\text{--}42\%$ stall with $0\%$ routing change).
 
+\section{Per-Layer Smearing, Border Exchangeability, and Log-Energy Online Eviction}
+\label{sec:smearing}
+
+\subsection{Metallic vs.\ Gapped MoE Fermi Surfaces}
+While single-token Top-$K$ inclusion obeys strict Pauli exclusion ($n_i \in \{0,1\}$) on every MoE architecture, different layers---and different model families---exhibit markedly different geometry at the Fermi level $\mu_\ell$. Measuring all 28 MoE layers of \texttt{NemoChonk-Nano-95B} on the 8K OpenCode trace (23,632 decode events) reveals a remarkably flat rank-10 boundary throughout the network ($w_{(11)} / w_{(10)} = 0.926\text{--}0.970$), yet a $10\times$ spread in boundary gap $\Delta_\ell = \mathbb{E}[w_{(10)} - w_{(11)}]$ ($0.0020$ at L7 vs.\ $0.0195$ at L45) and a $1.59\times$ spread in per-layer smearing temperature $T_\ell^{\mathrm{MLE}} = 1/\beta_\ell^{\mathrm{MLE}} \in [0.264, 0.420]$:
+\begin{itemize}[leftmargin=1.2em, itemsep=1pt, topsep=2pt]
+  \item \textbf{Early lexical layers (L5, L7, L14):} Ultra-flat ``metallic'' Fermi surface ($w_{(11)}/w_{(10)} = 0.966\text{--}0.970$, $\Delta_\ell = 0.002\text{--}0.004$, $H_\ell = 8.06\text{--}8.20$~bits) with small tail-to-core weight ratio ($w_{(10)}/w_{(1)} = 0.091\text{--}0.175$). Border experts are nearly interchangeable at minimal KL cost.
+  \item \textbf{Mid-transition \& deep semantic layers (L39, L45, L52, L59):} Steeper border drop (L45: $w_{(11)}/w_{(10)} = 0.926$, $\Delta_\ell = 0.0195$), tighter Fermi steps ($T_\ell^{\mathrm{MLE}} = 0.264\text{--}0.285$ at L39/L52/L59), lower entropy ($H_\ell = 6.11\text{--}6.72$~bits), and $3\text{--}5\times$ heavier tail weights ($w_{(10)}/w_{(1)} = 0.30\text{--}0.46$).
+\end{itemize}
+This ``metallic vs.\ gapped'' distinction naturally explains cross-architecture differences in expert interchangeability: flat-tail architectures like \texttt{NemoChonk-Nano-95B} tolerate soft border substitution (Predictive Speculative Routing, $\mathrm{KL} \approx 0.003$~nats), whereas steeper or gapped architectures (such as \texttt{Qwen3.8-Flash-Next}) exhibit sharp, non-exchangeable rank-$K$ boundaries corresponding to lower effective smearing $T_\ell/\Delta_\ell$.
+
+\paragraph{Closed-Form Border-Exchangeability Thermometer.}
+Rather than treating $T_\ell$ solely as a black-box hyperparameter, border exchangeability directly determines layer smearing. If two border experts separated by predicted margin $\delta = \hat{s}_i - \hat{s}_j > 0$ flip across rank $K$ with empirical swap probability $P_{\mathrm{swap}}(\ell, \delta)$, then under logistic Fermi-Dirac smearing:
+\begin{equation}
+  P_{\mathrm{swap}}(\ell, \delta) = \sigma\!\left(-\frac{\delta}{\sqrt{2}\,T_\ell}\right)
+  \;\Longrightarrow\;
+  T_\ell^{\mathrm{border}} = \frac{\delta}{\sqrt{2}\,\operatorname{logit}\!\big(1 - P_{\mathrm{swap}}(\ell, \delta)\big)}.
+  \label{eq:thermometer}
+\end{equation}
+Across non-saturated NemoChonk layers (L16, L36, L45, L48, L59), Eq.~\eqref{eq:thermometer} recovers $T_\ell^{\mathrm{MLE}}$ without optimization (e.g., L45: $0.394$ vs.\ $0.389$; L48: $0.323$ vs.\ $0.333$; L59: $0.259$ vs.\ $0.264$). For arbitrary MoE architectures or live domain shifts, $\beta_\ell$ can likewise be adapted online via a 1-parameter convex Bernoulli log-likelihood step per layer with zero offline training:
+\begin{equation}
+  \log \beta_\ell \leftarrow \log \beta_\ell - \eta\,\beta_\ell \sum_{i=1}^{N} (p_{\ell,i} - y_{\ell,i})(x_{\ell,i} - \mu_\ell).
+  \label{eq:online_beta}
+\end{equation}
+
+\subsection{Log-Energy Online Fermi-Dirac \& Cross-Layer Eviction}
+In a globally shared $C$-slot VRAM cache spanning all $L$ layers, Belady's OPT evicts the resident expert with the largest expected time to next use $\mathbb{E}[\tau_{\ell,i}] \approx 1/p_{\ell,i}$, i.e., the smallest calibrated inclusion probability $p_{\ell,i}$. However, applying \emph{linear}-energy Fermi-Dirac $\sigma(\beta_\ell(s_{\ell,i} - \mu_\ell))$ to unnormalized Zipf-distributed LRFU scores compresses the low-probability eviction tail ($s_{\ell,i} \ll \mu_\ell$), degrading eviction hit rate ($88.09\% \to 86.99\%$ at $C=3{,}950$ on 8K).
+
+Replacing linear energy with \textbf{logarithmic energy} $x_{\ell,i} = \log(s_{\ell,i} + \epsilon)$ yields the scale-invariant \textbf{Log-Energy Fermi-Dirac} occupancy law:
+\begin{equation}
+  p_{\ell,i}^{\mathrm{log\text{-}FD}} = \frac{1}{1 + \exp\!\big(-\beta_\ell (\log(s_{\ell,i} + \epsilon) - \mu_\ell)\big)}
+  = \frac{(s_{\ell,i} + \epsilon)^{\beta_\ell}}{(s_{\ell,i} + \epsilon)^{\beta_\ell} + e^{\beta_\ell \mu_\ell}}.
+  \label{eq:log_fd}
+\end{equation}
+Near the top-$K$ Fermi surface ($s_{\ell,i} \gtrsim e^{\mu_\ell}$), Eq.~\eqref{eq:log_fd} preserves exact Pauli saturation and $\sum_i p_{\ell,i} = K$; deep in the eviction tail ($s_{\ell,i} \ll e^{\mu_\ell}$), it smoothly reduces to a Zipf power law $p_{\ell,i} \propto (s_{\ell,i}+\epsilon)^{\beta_\ell}$, eliminating tail compression while keeping $\beta_\ell \in [0.79, 1.46]$ dimensionless and scale-invariant. Pairing Eq.~\eqref{eq:log_fd} with a two-timescale causal score ($s = 0.45\,s_{\tau=12} + 0.55\,s_{\tau=120}$, capturing both short local bursts and long session staples) and online Eq.~\eqref{eq:online_beta} achieves two simultaneous gains (Table~\ref{tab:eviction}):
+\begin{enumerate}[leftmargin=1.2em, itemsep=1pt, topsep=2pt]
+  \item \textbf{Zero-training online calibration:} Online Log-FD Multi-Scale cuts held-out BCE to \textbf{33.74~nats} (4K) and \textbf{34.78~nats} (8K)---improving by $-3.03$ to $-4.59$~nats over offline-fitted linear-energy Fermi-Dirac (Table~\ref{tab:main}) with zero offline calibration split.
+  \item \textbf{Cross-layer eviction vs.\ Belady OPT:} At $C=3{,}950$ slots on 8K, Log-FD Multi-Scale lifts exact-routing hit rate from $88.09\%$ (single-scale RS-LRFU, $\tau=32$) to \textbf{89.15\%} ($-8.9\%$ misses), closely matching raw Multi-Scale RS-LRFU (\textbf{89.20\%}, $-9.3\%$ misses, closing $18.4\%$ of the Belady OPT gap with $0$ extra KLD). Over multi-token horizons $H > 1$, the remaining $+4.9\%$ Belady gap reflects Gentile intermediate statistics ($n_i \in \{0,\dots,H\}$) and non-stationary burst transitions beyond causal EMA.
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Zero-training online Log-FD calibration (BCE) and exact-routing cross-layer eviction hit rate at $C=3{,}950$ VRAM slots (no PSR) on 4K (189K accesses) and 8K (236K accesses) OpenCode traces.}
+\label{tab:eviction}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Eviction / Calibration Policy} & \textbf{4K Hit\%} & \textbf{8K Hit\%} & \textbf{8K Miss $\Delta$} & \textbf{Online BCE (4K/8K)} \\
+\midrule
+LRU Baseline & 89.26\% & 86.76\% & +11.1\% & --- \\
+RS-LRFU-Bypass ($\tau=32$, single-scale) & 89.95\% & 88.09\% & 0.0\% & --- \\
+Linear-Energy Online FD ($\tau=32$) & 88.82\% & 86.99\% & +9.3\% & 37.51 / 38.55 \\
+\textbf{Log-Energy Online FD (Multi-Scale 12+120)} & \textbf{90.55\%} & \textbf{89.15\%} & \textbf{$-$8.9\%} & \textbf{33.74 / 34.78} \\
+\textbf{Multi-Scale RS-LRFU-Bypass (12+120)} & \textbf{90.54\%} & \textbf{89.20\%} & \textbf{$-$9.3\%} & --- \\
+\midrule
+\textit{Belady OPT Oracle (Theoretical Ceiling)} & \textit{95.06\%} & \textit{94.12\%} & \textit{$-$50.6\%} & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
 \section{Limitations and Conclusion}
 Our evaluation focuses on a single large-expert-count architecture (\texttt{NemoChonk-Nano-95B}, $N=512, K=10$); validating across $N=64\text{--}256$ MoE checkpoints and extending global budgeting to incorporate cross-layer transition correlations are natural directions for follow-up work. In summary, Top-$K$ MoE expert inclusion obeys Pauli exclusion, making Fermi-Dirac statistics---not scaled softmax---the principled calibration law for expert load prediction. Its $O(N)$ Grand-Canonical solver matches exact $O(NK)$ canonical marginals to $2.3 \times 10^{-4}$ and converts any off-the-shelf MoE predictor into a cost-aware cross-layer I/O scheduler.
 

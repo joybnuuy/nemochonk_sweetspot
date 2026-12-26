@@ -118,7 +118,13 @@ pub const Q3Q2_PAYLOAD_BYTES: usize = Q3_W1_BYTES + Q3Q2_W2_BYTES + Q3_S1_BYTES 
 pub const Q3D28_W2_BYTES: usize = 6 * 4096 * 10 * 4; //  983,040 B
 pub const Q3D28_PAYLOAD_BYTES: usize = Q3_W1_BYTES + Q3D28_W2_BYTES + Q3_S1_BYTES + Q3_S2_BYTES; // 2,260,992 B
 
-const LRFU_EXP_STEP: f32 = 1.0001116134; // exp(1.0 / (32.0 * 280.0)) -> 32-token half-life, ZERO exp() calls!
+// Two-Tier Multi-Scale RS-LRFU (fast 24-tok for hot 4b admission + slow 96-tok blended for warm 2D8/Q2/RAM retention):
+// Hot 4b slab adapts rapidly across topic switches (keeping exact 4b hits high & KLD low), while warm VRAM/RAM
+// retains session-wide staples via Multi-Scale (0.45*fast + 0.55*slow), ZERO exp() calls per touch!
+const LRFU_EXP_FAST: f32 = 1.0001488206; // exp(1.0 / (24.0 * 280.0))
+const LRFU_EXP_SLOW: f32 = 1.0000372031; // exp(1.0 / (96.0 * 280.0))
+const LRFU_ALPHA_FAST: f32 = 0.45;
+const LRFU_ALPHA_SLOW: f32 = 0.55;
 const EV_RING_LEN: usize = 128;          // Pre-allocated CudaEvent pool (>2.5x NUM_H2D_STAGING -> ZERO cuEventCreate!)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,18 +465,20 @@ pub struct TieredExpertCache {
     access_counts: HashMap<(u16, u16), u16>,
     core_hits: HashMap<(u16, u16), u16>,
 
-    // Exact 14,336-expert RS-LRFU global metadata table (57 KB, fits in CPU L1/L2, ZERO exp() calls!)
+    // Exact 14,336-expert Multi-Scale RS-LRFU global metadata table (~112 KB, CPU L2, ZERO exp() calls!)
     layer_to_dense: [u8; 72],
     lrfu_m: Vec<f32>,
+    lrfu_slow: Vec<f32>,
     lrfu_scale: f32,
+    lrfu_scale_slow: f32,
 
-    // Flat L1-cache-resident slot arrays for ~0.8 us exact-min eviction scan (zero pointer chasing / HashSet!)
+    // Flat L1-cache-resident slot arrays for ~0.9 us exact-min Multi-Scale eviction scan (ZERO stale scores!)
     // slot*_busy bitmask: bit 0 = pinned, bit 1 = protected, bit 2 = empty/free
     slot4_key: Vec<(u16, u16)>,
-    slot4_score: Vec<f32>,
+    slot4_idx: Vec<u16>,
     slot4_busy: Vec<u8>,
     slot2_key: Vec<(u16, u16)>,
-    slot2_score: Vec<f32>,
+    slot2_idx: Vec<u16>,
     slot2_busy: Vec<u8>,
 
     // Pre-allocated reusable CudaEvent pool on compute_stream (zero WDDM cuEventCreate/Destroy per eviction!)
@@ -1196,12 +1204,14 @@ impl TieredExpertCache {
             core_hits: HashMap::with_capacity(4096),
             layer_to_dense,
             lrfu_m: vec![0.0f32; n_lrfu],
+            lrfu_slow: vec![0.0f32; n_lrfu],
             lrfu_scale: 1.0f32,
+            lrfu_scale_slow: 1.0f32,
             slot4_key: vec![(u16::MAX, u16::MAX); vram_lru_cap],
-            slot4_score: vec![f32::INFINITY; vram_lru_cap],
+            slot4_idx: vec![u16::MAX; vram_lru_cap],
             slot4_busy: vec![4u8; vram_cap], // bit 2 = empty
             slot2_key: vec![(u16::MAX, u16::MAX); e8p_lru_cap],
-            slot2_score: vec![f32::INFINITY; e8p_lru_cap],
+            slot2_idx: vec![u16::MAX; e8p_lru_cap],
             slot2_busy: vec![4u8; e8p_vram_cap],
             ev_ring,
             ev_ring_cursor: 0,
@@ -1709,7 +1719,7 @@ impl TieredExpertCache {
         self.vram_lru.put(key, sl);
         if sl < self.vram_lru_cap {
             self.slot4_key[sl] = key;
-            self.slot4_score[sl] = self.lrfu_m[self.lrfu_idx(key)];
+            self.slot4_idx[sl] = self.lrfu_idx(key) as u16;
             self.slot4_busy[sl] &= !4;
         }
         if self.q3_enabled {
@@ -1722,7 +1732,7 @@ impl TieredExpertCache {
         let sl = self.vram_lru.pop(key)?;
         if sl < self.vram_lru_cap {
             self.slot4_key[sl] = (u16::MAX, u16::MAX);
-            self.slot4_score[sl] = f32::INFINITY;
+            self.slot4_idx[sl] = u16::MAX;
             self.slot4_busy[sl] |= 4;
         }
         Some(sl)
@@ -1735,7 +1745,7 @@ impl TieredExpertCache {
         }
         if sl < self.e8p_lru_cap {
             self.slot2_key[sl] = key;
-            self.slot2_score[sl] = self.lrfu_m[self.lrfu_idx(key)];
+            self.slot2_idx[sl] = self.lrfu_idx(key) as u16;
             self.slot2_busy[sl] &= !4;
         }
     }
@@ -1745,7 +1755,7 @@ impl TieredExpertCache {
         let sl = self.vram2_lru.as_mut().and_then(|v2| v2.pop(key))?;
         if sl < self.e8p_lru_cap {
             self.slot2_key[sl] = (u16::MAX, u16::MAX);
-            self.slot2_score[sl] = f32::INFINITY;
+            self.slot2_idx[sl] = u16::MAX;
             self.slot2_busy[sl] |= 4;
         }
         Some(sl)
@@ -1851,45 +1861,44 @@ impl TieredExpertCache {
     }
 
     #[inline]
+    fn lrfu_fast_score(&self, key: (u16, u16)) -> f32 {
+        let idx = self.lrfu_idx(key);
+        self.lrfu_m[idx] / self.lrfu_scale
+    }
+
+    #[inline]
     fn lrfu_score(&self, key: (u16, u16)) -> f32 {
-        self.lrfu_m[self.lrfu_idx(key)]
+        let idx = self.lrfu_idx(key);
+        self.lrfu_m[idx] * (LRFU_ALPHA_FAST / self.lrfu_scale)
+            + self.lrfu_slow[idx] * (LRFU_ALPHA_SLOW / self.lrfu_scale_slow)
     }
 
     #[inline]
     fn lrfu_touch(&mut self, key: (u16, u16), weight: f32, advance_clk: bool) -> f32 {
         if advance_clk {
-            self.lrfu_scale *= LRFU_EXP_STEP;
+            self.lrfu_scale *= LRFU_EXP_FAST;
             if self.lrfu_scale > 1e15f32 {
                 const INV: f32 = 1e-15f32;
                 self.lrfu_scale *= INV;
                 for v in &mut self.lrfu_m {
                     *v *= INV;
                 }
-                for s in &mut self.slot4_score {
-                    if s.is_finite() {
-                        *s *= INV;
-                    }
-                }
-                for s in &mut self.slot2_score {
-                    if s.is_finite() {
-                        *s *= INV;
-                    }
+            }
+            self.lrfu_scale_slow *= LRFU_EXP_SLOW;
+            if self.lrfu_scale_slow > 1e15f32 {
+                const INV: f32 = 1e-15f32;
+                self.lrfu_scale_slow *= INV;
+                for v in &mut self.lrfu_slow {
+                    *v *= INV;
                 }
             }
         }
         let idx = self.lrfu_idx(key);
-        let nv = self.lrfu_m[idx] + weight * self.lrfu_scale;
-        self.lrfu_m[idx] = nv;
-        if let Some(&sl) = self.vram_lru.peek(&key) {
-            if sl < self.vram_lru_cap {
-                self.slot4_score[sl] = nv;
-            }
-        } else if let Some(&sl2) = self.vram2_lru.as_ref().and_then(|v2| v2.peek(&key)) {
-            if sl2 < self.e8p_lru_cap {
-                self.slot2_score[sl2] = nv;
-            }
-        }
-        nv
+        let nf = self.lrfu_m[idx] + weight * self.lrfu_scale;
+        let ns = self.lrfu_slow[idx] + weight * self.lrfu_scale_slow;
+        self.lrfu_m[idx] = nf;
+        self.lrfu_slow[idx] = ns;
+        nf * (LRFU_ALPHA_FAST / self.lrfu_scale) + ns * (LRFU_ALPHA_SLOW / self.lrfu_scale_slow)
     }
 
     /// Seed RS-LRFU frequencies & classic access_counts from Layer-Major Prefill's exact per-expert token counts!
@@ -1983,9 +1992,17 @@ impl TieredExpertCache {
             }
             let mut best_sl = usize::MAX;
             let mut best_sc = f32::INFINITY;
+            let inv_f = LRFU_ALPHA_FAST / self.lrfu_scale;
+            let inv_s = LRFU_ALPHA_SLOW / self.lrfu_scale_slow;
+            let n_lrfu = self.lrfu_m.len();
             for sl in 0..self.e8p_lru_cap {
                 if self.slot2_busy[sl] == 0 {
-                    let sc = self.slot2_score[sl];
+                    let idx = self.slot2_idx[sl] as usize;
+                    let sc = if idx < n_lrfu {
+                        self.lrfu_m[idx] * inv_f + self.lrfu_slow[idx] * inv_s
+                    } else {
+                        f32::INFINITY
+                    };
                     if sc < best_sc {
                         best_sc = sc;
                         best_sl = sl;
@@ -2042,9 +2059,17 @@ impl TieredExpertCache {
         }
         let mut best_sl = usize::MAX;
         let mut best_sc = f32::INFINITY;
+        let inv_f = LRFU_ALPHA_FAST / self.lrfu_scale;
+        let inv_s = LRFU_ALPHA_SLOW / self.lrfu_scale_slow;
+        let n_lrfu = self.lrfu_m.len();
         for sl in 0..self.e8p_lru_cap {
             if self.slot2_busy[sl] == 0 {
-                let sc = self.slot2_score[sl];
+                let idx = self.slot2_idx[sl] as usize;
+                let sc = if idx < n_lrfu {
+                    self.lrfu_m[idx] * inv_f + self.lrfu_slow[idx] * inv_s
+                } else {
+                    f32::INFINITY
+                };
                 if sc < best_sc {
                     best_sc = sc;
                     best_sl = sl;
@@ -2128,9 +2153,18 @@ impl TieredExpertCache {
             }
             let mut best_sl = usize::MAX;
             let mut best_sc = f32::INFINITY;
+            // Hot 4-bit slab uses fast timescale (tau=24) so new topics enter exact 4-bit VRAM promptly
+            // while evicted 4-bit experts get evaluated by Multi-Scale (24+96) for warm 2D8/Q2/RAM retention!
+            let inv_f = 1.0f32 / self.lrfu_scale;
+            let n_lrfu = self.lrfu_m.len();
             for sl in 0..self.vram_lru_cap {
                 if self.slot4_busy[sl] == 0 {
-                    let sc = self.slot4_score[sl];
+                    let idx = self.slot4_idx[sl] as usize;
+                    let sc = if idx < n_lrfu {
+                        self.lrfu_m[idx] * inv_f
+                    } else {
+                        f32::INFINITY
+                    };
                     if sc < best_sc {
                         best_sc = sc;
                         best_sl = sl;
@@ -2144,15 +2178,16 @@ impl TieredExpertCache {
                 return Err(anyhow!("No evictable 4-bit VRAM slot available"));
             }
             let vkey = self.slot4_key[best_sl];
-            let vscore = best_sc;
+            let vscore_fast = best_sc;
+            let vscore = self.lrfu_score(vkey);
 
-            // Selective Admission (Bypass): if incoming cold miss loses to coldest hot resident,
+            // Selective Admission (Bypass): if incoming cold miss loses to coldest hot resident (fast timescale),
             // execute transiently in the 32-slot 4-bit bypass ring without evicting ANY hot expert!
             let n_tr4 = self.vram_cap.saturating_sub(self.vram_lru_cap);
             let q3_has_free = self.q3_enabled && !self.free_vram2.is_empty();
             if allow_bypass && n_tr4 > 0 && !q3_has_free {
-                let kscore = self.lrfu_score(key);
-                if kscore <= vscore {
+                let kscore = self.lrfu_fast_score(key);
+                if kscore <= vscore_fast {
                     for _ in 0..n_tr4 {
                         let tsl = self.vram_lru_cap + (self.transient4_cursor % n_tr4);
                         self.transient4_cursor = self.transient4_cursor.wrapping_add(1);
