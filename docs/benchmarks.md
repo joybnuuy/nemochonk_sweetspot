@@ -36,6 +36,24 @@ Verified live on RTX 5060 Ti 16 GB (OCuLink PCIe 4.0 x4, `10.86 GB` expert VRAM 
 | **Batched `TC16` MoE Prefill (`MXFP4`, `M=16`)** | `4 × M=4` | **`6.33 µs/exp`** | **`4.22×`** (`mma.sync.m16n8k16`) | `60.6 – 82.0 dB` parity |
 | **Batched `TC16` MoE Prefill (`2D-Abs8`, `M=16`)** | `4 × M=4` | **`9.28 µs/exp`** | **`3.99×`** (`mma.sync.m16n8k16`) | `60.6 – 82.0 dB` parity |
 | **Packed Verify Wave Metadata (`moe_launch`)** | `1.46 ms/tok` | **`0.63 – 0.66 ms/tok`** | **`2.3×`** (single H2D) | Exact |
+| **SM120 TC Lightning Indexer (`dsa_score_fp8_tiled`, 64K `T=4`)** | `202.4 µs` | **`13.5 µs`** | **`14.99×`** (`mma.sync.m16n8k16`) | `max_abs_err = 3.05e-5` |
+| **SM120 TC Lightning Indexer (`dsa_score_fp8_tiled`, 64K `T=16`)** | `806.7 µs` | **`36.3 µs`** | **`22.23×`** (`mma.sync.m16n8k16`) | `max_abs_err = 3.05e-5` |
+| **FlashDecoding Split-K=4 Sparse MQA (`T=4, n_sel=2048`)** | `394.1 µs` | **`103.7 µs`** | **`3.80×`** (32-SM occupancy) | `85.4 dB` SQNR |
+| **1-Fork Tree Speculation (`Top2-ID2 + GDP + Dense-MQA`)** | — | **`0` extra MTP calls** | **`+13.7%`** live decode | **100% Bit-Exact** |
+
+### 1.3 Long-Context DSA, 1-Fork Tree Speculation, Cold-Start 32K Prefill & Rebuilt `Max Speed`
+
+Verified on real `65,484`-token `longctx_32k.txt`, `6,497`-token `code_4k.txt`, and `4,045`-token `prompt_opencode_4k.txt` (2 turns × 160 tok = `318` decode tokens):
+
+| Experiment / Preset | Metric | Baseline | **New Result** | Delta / Fidelity |
+|---|---|---:|---:|---|
+| **1-Fork 2nd-Rank Tree Speculation (`K=3`, Balanced)** | 4K Multi-Turn Decode (`318` tok) | `32.73 tok/s` (`2.01 tok/step`) | **`37.22 tok/s`** (`2.30 tok/step`, Turn 2 **`44.37`**) | **`+13.7%`** · `25–40%` rescue · **100% deterministic parity** (`0.0000` KLD) |
+| **SM120 TC-DSA + Split-K + GPU Delta Cache (`mb=16`)** | `65,484`-tok Cold Prefill (Balanced, `W=4K/8K`) | `235.0 s` (`278.7 tok/s`) | **`177.10 s`** (`369.8 tok/s`) | **`-57.9 s` (`+32.7%`)** · `KL_mean = 0.0094`, `Top-5 = 100.0%` |
+| **+ Fused Direct-Pinned Cold-Start (`W=32K`, 2 sweeps)** | `65,484`-tok Cold Prefill (Balanced) | `175.82 s` (Fused `W=8K`) | **`168.50 s`** (`388.6 tok/s`, **`+39.5%`** vs 235s) | **`-35%` evictions** (`19,945 → 12,935`), `-23%` stall, `KL = 0.0109` |
+| **Rebuilt `Max Speed` (`Q2 0.70`, `4,655` sl, `k=9`, `dsa=1024`)** | 4K Multi-Turn Decode (`318` tok) | `32.08 tok/s` (old Max Speed) | **`44.78 tok/s`** (Turn 2 **`53.33 tok/s`**) | **`+39.6%` vs old Max Speed** / **`+30.1%` vs Balanced** · `code_4k KL = 0.0268` |
+| **Rebuilt `Max Speed` (`Q2 0.70`, `k=9`, `dsa=1024`)** | `65,484`-tok Cold Prefill + KLD | `235.0 s` (baseline) | **`133.69 s`** (**`489.8 tok/s`**) | **`1.76×` faster** · `KL_mean = 0.0289`, `Top-1 = 93.8%`, **`Top-5 = 100.0%`** |
+
+*(Why `k=9` beat `k=8`: dropping the 10th weakest tail expert preserves `~60%` MTP acceptance with the `k=10` drafter (`44.78 tok/s`, `KL = 0.0268`), whereas `k=8` dropped MTP acceptance to `48–55%` and ran slower at `41.05 tok/s` with `KL = 0.0377`.)*
 
 ---
 
@@ -96,19 +114,20 @@ Measured across **4 domains** (`Code` `6,497` tok, `Math` `5,205` tok, 8-languag
 
 ## 4. Full `4K → 1,048,064` (1M) Context Scaling Curve
 
-### 4.1 Evolution Across All Three 1M Stack Iterations (`bench-ctx`, 64-tok live decode/point)
+### 4.1 Evolution Across All 1M Stack Iterations (`bench-ctx` live decode/point)
 
-| Context | **v1 Baseline** (`SplitZip + 168KB swap`) | **v2** (`>256K FP8-K + 544B swap + Pinned`) | **v3 Final** (`+16-tok Coarse k_idx + QD=12 swap`) | Total Gain (v1 → v3) | Mix/DSA (`ms/tok`, v1 → v3) |
+| Context | **v1 Baseline** (`SplitZip + 168KB swap`) | **v2** (`>256K FP8-K + 544B swap`) | **v3** (`+16-tok Coarse + QD=12`) | **v4/v5 Current** (`+TC-DSA + SplitK + DeltaCache`) | Mix/DSA (`ms/tok`, v1 → Now) |
 |---:|---:|---:|---:|---:|---:|
-| **4K** | 30.85 | 29.47 | **28.23 tok/s** | — | 0.33 → **0.43** |
-| **8K** | 23.12 | 30.02 | **28.95 tok/s** | +25% | 0.38 → **0.35** |
-| **32K** | 25.06 | 23.35 | **18.95 tok/s** | *(MTP var.)* | 9.08 → **6.98** |
-| **128K** | 17.77 | 18.53 | **20.38 tok/s** | +15% | 18.63 → **9.39** (**2.0×**) |
-| **256K** | 12.65 | 17.14 | **16.14 tok/s** | +28% | 33.06 → **18.47** (**1.8×**) |
-| **384K** | 11.95 | 14.43 | **14.49 tok/s** | +21% | 50.77 → **36.00** (`0 MB` swap!) |
-| **512K** | 4.51 | 7.84 | **10.59 tok/s** | **2.35×** | 179.57 → **48.68** (**3.7×**) |
-| **768K** | 2.08 | 3.96 | **9.25 tok/s** | **4.45×** | 441.37 → **56.07** (**7.9×**) |
-| **1M (1,048,064)** | **0.89** | **2.45** | **6.94 tok/s** | **7.80×** | 1,067.25 → **81.28** (**13.1×**) |
+| **4K** | 30.85 | 29.47 | 28.23 | **33.46 tok/s** | 0.33 → **0.18** |
+| **8K** | 23.12 | 30.02 | 28.95 | **56.05 tok/s** | 0.38 → **0.12** |
+| **32K** | 25.06 | 23.35 | 18.95 | **54.09 tok/s** | 9.08 → **2.48** (**3.7×**) |
+| **64K** | — | — | 16.26 | **70.42 tok/s** | 9.06 → **2.80** (**3.2×**) |
+| **128K** | 17.77 | 18.53 | 20.38 | **59.31 tok/s** | 18.63 → **3.63** (**5.1×**) |
+| **256K** | 12.65 | 17.14 | 16.14 | **53.25 tok/s** | 33.06 → **5.22** (**6.3×**) |
+| **384K** | 11.95 | 14.43 | 14.49 | **27.23 tok/s** | 50.77 → **19.15** (`0 MB` swap!) |
+| **512K** | 4.51 | 7.84 | 10.59 | **29.31 tok/s** | 179.57 → **21.27** (**8.4×**) |
+| **768K** | 2.08 | 3.96 | 9.25 | **11.60 tok/s** | 441.37 → **47.42** (**9.3×**) |
+| **1M (1,048,064)** | **0.89** | **2.45** | **6.94** | **12.75 tok/s** (`14.3×` vs v1) | 1,067.25 → **50.93** (**21.0×**) |
 
 ### 4.2 Complete v3 Per-Token Latency & Memory Breakdown
 

@@ -105,7 +105,9 @@ Use the included launcher script to safely back up and patch both files, then st
 | Flag | Default | Description |
 |---|---|---|
 | `--max-seq-len` | `1048576` | Max context length (`0` extra VRAM vs 16K!) |
-| `--dsa-thresh` | `16384` | Context length above which Native DSA `top-2048` activates |
+| `--dsa-thresh` | `16384` | Context length above which Native DSA activates |
+| `--dsa-topk` | `2048` | Top-scoring KV tokens attended per MQA layer under DSA (`512..=2048`; `1024` in `Max Speed`) |
+| `--moe-active-k` | `10` | Active routed MoE experts per token (`6..=10`; `10` lossless default, `9` in `Max Speed`) |
 | `--kv-ram-mb` | `1800` | Cold KV RAM budget before spilling to QD=12 `544 B/tok` NVMe swap (`1800 MB` = `0 MB` swap up to `~384K`) |
 | `--evict-q3-ratio` | `0.45` | Fraction of expert VRAM for async On-GPU warm eviction (`0.0` = ultra-fidelity Pure 4-bit) |
 | `--evict-w2-mode` | `2d8` | Warm W2 eviction quantization format: `2d8` (`2.16 MiB`, best KL/slot), `q2` (`1.97 MiB`, max speed/slots), or `q3` (`2.34 MiB`, highest W2 SQNR) |
@@ -136,7 +138,7 @@ Use the included launcher script to safely back up and patch both files, then st
 - **Right-Click:** Switch lifecycle mode (`Auto` / `Pin Loaded` / `Unload Now`), apply live 1-click presets (`Balanced`, `Max Speed`, `Ultra-Fidelity`, `Bit-Exact`), trigger `Backup KV Session Now`, or edit/reload `tray_config.json`.
 
 ### Live Policy API (`GET/POST /v1/policy`)
-- **Zero-latency (`0 ms`) live tweaks:** `psr_enabled`, `psr_protect_k`, `psr_delta*`, `e8p_psr_scale`, `mtp_draft_k`, `mtp_conf_margin`, `lookahead`, `dsa_thresh`, `kv_fp8_k_mode` (`splitzip_256k` / `eager_fp8` / `lossless_bf16`), `kv_ram_mb`, `default_thinking`.
+- **Zero-latency (`0 ms`) live tweaks:** `psr_enabled`, `psr_protect_k`, `psr_delta*`, `e8p_psr_scale`, `moe_active_k`, `dsa_topk`, `mtp_draft_k`, `mtp_conf_margin`, `lookahead`, `dsa_thresh`, `kv_fp8_k_mode` (`splitzip_256k` / `eager_fp8` / `lossless_bf16`), `kv_ram_mb`, `default_thinking`.
 - **Zero-VRAM-spike in-place slab rebuild (`~50 ms`):** Changing `evict_q3_ratio` or `rs_lrfu` (or switching presets like `balanced` ↔ `ultra_fidelity`) frees and reallocates expert slabs in place **without restarting the server or losing your active KV cache**.
 
 ### Multi-Slot NVMe KV + GDP + MTP Session Stash (`.kv_backups/*.nckv`)

@@ -1,6 +1,6 @@
 # NemoChonk-SweetSpot (`nemochonk-rs`)
 
-Native Rust + Blackwell SM120 CUDA inference engine, compression suite, and runtime steering toolkit for **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** — running a **95.2B-parameter, 1M-context Sparse MoE model** at **`37–43 tok/s` (Balanced) and up to `50 tok/s` (Max Speed)** with **`483–528 tok/s` long prefill** on a single **16 GB consumer GPU over OCuLink (PCIe 4.0 x4)** with **16 GB host RAM** and a **1 TB NVMe SSD**.
+Native Rust + Blackwell SM120 CUDA inference engine, compression suite, and runtime steering toolkit for **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** — running a **95.2B-parameter, 1M-context Sparse MoE model** at **`37–44 tok/s` (Balanced, up to `70.4 tok/s` @ `64K` & `53.3 tok/s` @ `256K`) and `45–53 tok/s` (Max Speed)** with **`389–528 tok/s` cold long prefill (`490 tok/s` @ `65K` Max Speed)** on a single **16 GB consumer GPU over OCuLink (PCIe 4.0 x4)** with **16 GB host RAM** and a **1 TB NVMe SSD**.
 
 > **Reference Rig:** RTX 5060 Ti 16 GB (SM 12.0, OCuLink PCIe 4.0 x4) · Ryzen 5 PRO 6650H (6C/12T AVX2) · 16 GB DDR5 RAM · WD SN740 1 TB NVMe (Windows 11 WDDM).
 
@@ -8,13 +8,13 @@ Native Rust + Blackwell SM120 CUDA inference engine, compression suite, and runt
 
 | Metric | Measured Result | Notes |
 |---|---:|---|
-| **Balanced Decode (`2D-Abs8 r=0.45`)** | **`37.6 – 43.3 tok/s`** | **`37.6 tok/s`** @ 6.8K OpenCode · **`39.2 – 43.3 tok/s`** warm bench (`68–77 tok/s` VRAM burst, `K=3`) |
-| **Max Speed Decode (`Q2 r=0.50`)** | **`43.5 – 50.0 tok/s`** | **`44.5 tok/s`** cold Pass 1 · peaks **`49.95 tok/s`** (`20.0 ms/tok`, `94.3%` VRAM hit) |
-| **Long Prefill (6.8K OpenCode)** | **`483 – 528 tok/s`** | `12.8 – 14.0 s` @ 6,774 tok via VRAM-Resident Layer-Major + `TC16` Tensor-Core MoE (`~1.7–2.1×` over v1) |
+| **Balanced Decode (`2D-Abs8 r=0.45`, `k=10`)** | **`37.2 – 44.4 tok/s`** | **`37.2 tok/s`** 4K multi-turn (`44.4` Turn 2 w/ 1-Fork Tree) · **`70.4 tok/s`** @ 64K · **`53.3 tok/s`** @ 256K |
+| **Max Speed Decode (`Q2 r=0.70`, `k=9`, `dsa=1024`)** | **`44.8 – 53.3 tok/s`** | `4,655` VRAM slots · **`44.8 tok/s`** 4K multi-turn (`+30%` vs Balanced) · **`53.3 tok/s`** Turn 2 (`96.1%` VRAM hit) |
+| **Cold Long Prefill (`6.8K` / `65.5K`)** | **`389 – 528 tok/s`** | `12.8–14.0 s` @ 6.8K (`483–528 tok/s`) · `168.5 s` @ 65.5K Balanced (`388.6 tok/s`, W=32K DMA) · **`133.7 s` @ 65.5K Max Speed (`489.8 tok/s`)** |
 | **Short Warm Prefill / Turn 2+ TTFT** | **`57 – 121 tok/s`** | `0.07 s` @ 9 tok · `1.18 – 1.25 s` @ 71 tok warm · `1.35 s` @ 18K cached delta (`27.7 MB` GDP) |
-| **Full 1M Context Decode** | **`6.94 tok/s`** @ 1,048,064 | `20.4 tok/s` @ 128K · `16.1` @ 256K (`0 MB` swap) · `10.6` @ 512K |
-| **VRAM Ceiling (4K → 1M)** | **`15.25 – 15.62 GB`** flat | Never exceeds 16 GB budget across a 256× context span |
-| **Fidelity vs Pure 4-bit Exact** | **`KL = 0.0077 – 0.0092 nats`** | `2D-Abs8` Balanced @ 6.8K: **`100.0%` Top-5** · **`99.93%` `min_p` kept** (`0.0065` in `Q3` / `0.0033` pure-4b) |
+| **Long-Context Decode (`64K → 512K → 1M`)** | **`70.4 → 53.3 → 29.3 tok/s`** | `70.4 tok/s` @ 64K · `59.3` @ 128K · **`53.3` @ 256K** (`0 MB` swap) · **`29.3` @ 512K** · `12.8` @ 1M |
+| **VRAM Ceiling (4K → 1M)** | **`16.04 – 16.48 GB`** flat | Lazy `38.5 MB` GPU Sparse-KV Delta Cache (`0 MB` ≤ 16K); never exceeds 16.65 GB budget |
+| **Fidelity vs Pure 4-bit Exact** | **`KL = 0.0089 – 0.0109 nats`** | Balanced (`2D-Abs8`): **`100.0%` Top-5** · **`99.93%` `min_p` kept** (`0.0268–0.0289` in Max Speed `k=9`, `99–100%` Top-5) |
 | **Total Disk Footprint** | **`41.93 GiB`** | `35.65 GiB` GPU-rANS MXFP4 + `3.94 GiB` MXFP8 + `1.00 GiB` MTP + `1.30 GiB` vision |
 
 ---
@@ -24,16 +24,17 @@ Native Rust + Blackwell SM120 CUDA inference engine, compression suite, and runt
 1. **4 KB-Aligned Lossless GPU-rANS MXFP4 Streaming (`main_experts_ans.bin`, `35.65 GiB`):** Cold experts stream directly from NVMe over OCuLink PCIe 4.0 x4 and unpack on-GPU via `nvCOMP` ANS (`~1.05–1.10×` lossless ratio on MXFP4).
 2. **Async On-GPU Sub-Q3 Eviction Quantization (`2D-Abs8` Default, `Q2` Max Speed, `Q3` Fidelity — `0 GB` extra SSD):** Evicted hot 4-bit experts are asynchronously Hadamard-32 quantized on `transfer_stream` using **2D-Abs8 (`2.16 MiB/slot`, `12.37 dB` W2, `76 µs`)**, **Bit-Planar Q2 (`1.97 MiB/slot`, `65 µs`)**, or **Q3-LM (`2.34 MiB/slot`, `14.68 dB`)** with exact least-squares group scales, expanding VRAM to **`~3,950 – 4,270+` total slots** with `0` extra SSD and `0` upgrade reads.
 3. **Full-Duplex Exclusive Warm-Victim Dynamic RAM Cache (`--ram-min-gb 6.0 --ram-headroom-gb 2.0`):** Victims evicted from the warm VRAM slab stream out over full-duplex D2H (max 1 in-flight, zero stall) into an exclusive host RAM pool holding **`2,653` `2D-Abs8` / `2,906` `Q2` slots** guaranteed floor, dynamically expanding into idle OS RAM and trimming back via Win32 `VirtualFree` whenever free RAM dips below the `2.0 GB` headroom target (so games/apps never choke).
-4. **Blackwell SM 12.0 Zero-SMEM / Warp-Split / Tensor-Core Kernels (`6,160+ LOC CUDA`):**
+4. **Blackwell SM 12.0 Zero-SMEM / Warp-Split / Tensor-Core Kernels (`6,500+ LOC CUDA`):**
    - **Zero-SMEM `PRMT` Q3 W1** (`__byte_perm` hardware lookup, `212.5 GB/s` at `M=4`) + **32-lane warp-register `SHFL.IDX` signed LUT** for `2D-Abs8` + **Warp-Split `(24, U, 1)` Sparse W2** (`2.41–2.97 µs/exp` at `M=4`, `1.63×` faster).
-   - **Templated `f16x2` Shared-`X` MXFP8 GEMM** (`371.7 GB/s` @ `M=2`, `58.3 dB` SQNR) + **Tight Packed Single-H2D Wave Metadata** (`moe_launch` `1.46 → 0.63 ms/tok`, `2.3×`).
-   - **Batched `M ≤ 16` Tensor-Core MoE Prefill (`mma.sync.m16n8k16`) + VRAM-Resident Long Prefill + Warm-Tier Async Prefetch:** Eliminates `~23 GB` pageable PCIe ping-pong and `~2,000` per-chunk GPU sync stalls (`6.33 µs/exp` MXFP4 / `9.28 µs/exp` `2D-Abs8`, **`4.0–4.2×`** vs `M=4`), lifting 6.8K prefill to **`483–528 tok/s`**.
-5. **`RS-LRFU-Bypass` Cache Policy (`1.08×` Hysteresis):** Combines recency-frequency (`LRFU`) with bypass protection so high-entropy lexical layers (`L5–L14`, `H ≈ 8.2` bits) cannot evict heavily reused deep semantic experts (`L39/L52`, `H ≈ 5.8` bits).
-6. **4-Tier 1M (`1,048,576`) Context KV Stack:**
+   - **SM120 Tensor-Core Tiled Lightning Indexer (`dsa_score_fp8_tiled_sm120` & `dsa_score_fp8_blocks_sm120`):** Hardware `cvt.rn.f16x2.e4m3x2` + `mma.sync.m16n8k16` cuts exact `64K` DSA indexing **`15.0×` in decode (`202.4 → 13.5 µs`)** and **`22.2×` in prefill (`806.7 → 36.3 µs`)** (`max_abs_err = 3.05e-5`).
+   - **FlashDecoding Split-K=4 Sparse MQA (`mqa_attn_sparse_fp8v_splitk_sm120`):** Saturates 32 SMs during decode (`394.1 → 103.7 µs`, **`3.80×` faster**, `85.4 dB` SQNR).
+   - **Fused Cold-Start Large-Window Prefill (`W = 16K–32K` Direct-Pinned DMA) + `TC16` Tensor-Core MoE + `mb=16` Block-Union DSA:** Fuses `Pass 3(L) + Pass 1(L+1)` (`2.17×` fewer stream transfers) and stages `16K–32K` cold-start streams in direct-pinned Host DMA memory (`2` NVMe sweeps instead of `8–16` at `65K`), pushing cold `65.5K` prefill from `235.0 s → 168.5 s` (`388.6 tok/s`, Balanced) and **`133.7 s` (`489.8 tok/s`, Max Speed)**!
+5. **Two-Tier Multi-Scale `RS-LRFU-Bypass` Cache Policy (`tau=24` / `24+96`, `1.08×` Hysteresis):** Fast `tau=24` admission for hot 4-bit slots paired with blended `24+96` retention for warm `2D8/Q2/RAM` tiers cuts GPU eviction churn `>2×` and `KL_p95` (`0.0457 → 0.0346`) while protecting deep semantic experts (`L39/L52`) from lexical misses (`L5–L14`).
+6. **4-Tier 1M (`1,048,576`) Context KV Stack + Persistent GPU Sparse-KV Delta Cache:**
    - **0 – 16K (Hot GPU, `98 MB` flat):** Exact `BF16 K` + native `FP8(g32) V`.
-   - **16K – 256K (Cold RAM, `0 MB` swap):** Lossless `SplitZip-BF16 K` (`1.326×`, bit-exact) + `FP8(g32) V`.
-   - **> 256K – 1M (Overflow + NVMe Swap):** Auto-demotes `K` to `FP8(g32)` (`>30 dB` SQNR), enables a **16-token INT8 `[k_min, k_max]` coarse block-max DSA pre-filter** (`23×` less PCIe, `0` upper-bound violations, `#1` needle rank, `98.4%` top-64 recall), and streams cold `544 B/tok` slots over `QD=12` parallel NVMe handles.
-7. **E8-Quantized MTP (`K=3`, `V=65,536` Lossless Shortlist) + CUDA Graphs:** Lightweight `1.00 GiB` MTP draft head runs `K=3` speculative verification (`K=4` opt-in) inside captured CUDA Graphs with a `65,536`-token lossless draft shortlist, sustaining `2.2–3.1` accepted tokens per verify step.
+   - **16K – 256K (Cold RAM + Lazy `6,144`-Slot GPU Delta Cache, `0 MB` swap):** Lossless `SplitZip-BF16 K` (`1.326×`, bit-exact) + `FP8(g32) V`, backed by a **`38.5 MB` lazy CLOCK-LRU GPU Delta Cache** (`0 MB` ≤ 16K) that cuts SplitZip unpack + OCuLink H2D by `46–66%` (decode) and `56–82%` (prefill), halving `Mix/DSA` across `32K–256K` (`53.3 tok/s` @ `256K`, `70.4 tok/s` @ `64K`!).
+   - **> 256K – 1M (Overflow + NVMe Swap):** Auto-demotes `K` to `FP8(g32)` (`>30 dB` SQNR), enables a **16-token INT8 `[k_min, k_max]` coarse block-max DSA pre-filter** (`23×` less PCIe, `0` upper-bound violations, `#1` needle rank, `98.4%` top-64 recall) with Tensor-Core Stage-2 scoring, and streams cold `544 B/tok` slots over `QD=12` parallel NVMe handles.
+7. **E8-Quantized MTP (`K=3`, `V=65,536` Shortlist) + Zero-Cost 1-Fork 2nd-Rank Tree Speculation + CUDA Graphs:** Lightweight `1.00 GiB` MTP draft head verifies `[last, d1_a, (d2_a), d1_b]` inside captured CUDA Graphs — automatically forking the **already-computed 2nd-rank token `id2`** (`0` extra MTP calls, register-only GDP state fork, `<5 µs` MQA commit) on split-confidence tokens (`25–40%` rescue rate, **`+13.7%` lossless real-world decode speedup**, `0.0000` KLD). Also features **3-token / 65 ms SSE delta coalescing** (`0 ms` TTFT) for smooth `~10–15 FPS` OpenCode streaming.
 8. **CUDA-Graph-Safe Runtime Control Vectors (`.gguf` & `.safetensors`):** Supports both rank-`R` symmetric refusal/concept projection (`project`, GLP v3 spec — mapping 40 fused GGUF layers onto 44 physical blocks) and additive steering (`add`) with a live HTTP scale knob (`POST /v1/control-vector`) and zero graph recapture.
 9. **On-Demand Streaming Vision Encoder (`vision_mxfp8.zstpack`, `0 MB` Idle VRAM):** Streams all 30 Pixtral ViT layers + `Mistral3PatchMerger` + `vision_language_adapter` one layer at a time through a reusable `~56 MB` GPU buffer overlapped with Rayon Zstd decompression (`~1.49 s` for `672×448` / `384` tokens), then frees 100% of vision VRAM before LLM prefill. Supports OpenAI multimodal `image_url` (`data:image/...;base64,...` & local paths), OpenCode Desktop image attachments, multi-turn image KV prefix reuse, and CLI `--image`.
 10. **Native Windows Tray Watchdog, Live `/ui` Policy Control & Multi-Slot NVMe KV Stash (`nemochonk-tray.exe`):** Pure-Win32 `~420 KB` tray utility watches target apps (e.g. OpenCode Desktop / CLI), auto-loads `nemochonk.exe serve` on demand, and after a 3-minute grace cooldown flushes dirty KV+GDP sessions to `.kv_backups/*.nckv` and unloads to free all 16 GB VRAM. Includes a built-in zero-dependency **`/ui` web control panel** + `GET/POST /v1/policy` for live presets & zero-VRAM-spike slab swaps without losing KV cache, plus a **6-slot Zstd-compressed NVMe KV+GDP+MTP stash** that prevents OpenCode subagent KV thrashing (including pre-`[THINK]` turn-boundary rewind!) and auto-saves every 45s idle / 10 minutes.
@@ -85,29 +86,28 @@ Measured via 96-step exact teacher-forced evaluation against **Pure 4-bit MXFP4 
 
 ### 3. Full `4K → 1,048,064` (1M) Context Scaling Curve
 
-Live 64-token decode sweep (`nemochonk.exe bench-ctx`) comparing our three 1M KV stack iterations (`v1 → v2 → v3` final):
+Live decode sweep (`nemochonk.exe bench-ctx`) comparing our v1–v3 1M stack against the **current v4/v5 SM120 Tensor-Core DSA + Split-K=4 + GPU Delta Cache** engine:
 
-| Context | v1 Baseline | v2 (`>256K FP8-K`) | **v3 Final (`+16-tok Coarse + QD=12`)** | Gain (v1 → v3) | Mix/DSA (`ms/tok`) | VRAM (`GB`) | KV RAM / Swap (`MB`) |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| **4K** | 30.85 | 29.47 | **28.23 tok/s** | — | 0.43 | 15.25 | `0 / 0` |
-| **8K** | 23.12 | 30.02 | **28.95 tok/s** | +25% | 0.35 | 15.25 | `0 / 0` |
-| **32K** | 25.06 | 23.35 | **18.95 tok/s** | *(MTP var.)* | 6.98 | 15.30 | `84 / 0` |
-| **128K** | 17.77 | 18.53 | **20.38 tok/s** | +15% | 9.39 | 15.51 | `577 / 0` |
-| **256K** | 12.65 | 17.14 | **16.14 tok/s** | +28% | 18.47 | 15.52 | `1,234 / 0` |
-| **384K** | 11.95 | 14.43 | **14.49 tok/s** | +21% | 36.00 | 15.55 | `1,565 / 0` |
-| **512K** | 4.51 | 7.84 | **10.59 tok/s** | **2.35×** | 48.68 | 15.58 | `1,800 / 309` |
-| **768K** | 2.08 | 3.96 | **9.25 tok/s** | **4.45×** | 56.07 | 15.62 | `1,800 / 1,397` |
-| **1M (1,048,064)** | **0.89** | **2.45** | **6.94 tok/s** | **7.80×** | **81.28** *(was 1,067)* | **15.62** | `1,800 / 2,483` |
+| Context | v1 Baseline | v3 (`Coarse + QD=12`) | **v4/v5 Current (`+TC-DSA + SplitK + DeltaCache`)** | Mix/DSA (`ms/tok`, v3 → Now) | VRAM (`GB`) | KV RAM / Swap (`MB`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| **8K** | 23.12 | 28.95 | **`44.8 – 56.1 tok/s`** | `0.35 → 0.12` | 16.04 | `0 / 0` |
+| **32K** | 25.06 | 18.95 | **`54.09 tok/s`** | `6.98 → 2.48` (**2.8×**) | 16.14 | `84 / 0` |
+| **64K** | 16.26 | 16.26 | **`70.42 tok/s`** | `9.06 → 2.80` (**3.2×**) | 16.22 | `248 / 0` |
+| **128K** | 17.77 | 20.38 | **`59.31 tok/s`** | `9.39 → 3.63` (**2.6×**) | 16.36 | `577 / 0` |
+| **256K** | 12.65 | 16.14 | **`53.25 tok/s`** | `18.47 → 5.22` (**3.5×**) | 16.37 | `1,234 / 0` |
+| **384K** | 11.95 | 14.49 | **`27.23 tok/s`** | `36.00 → 19.15` (**1.9×**) | 16.41 | `1,565 / 0` |
+| **512K** | 4.51 | 10.59 | **`29.31 tok/s`** | `48.68 → 21.27` (**2.3×**) | 16.45 | `1,800 / 309` |
+| **1M (1,048,064)** | **0.89** | **6.94** | **`12.75 tok/s`** (`14.3×` vs v1) | `81.28 → 50.93` | **16.48** | `1,800 / 2,483` |
 
 ### 4. Tuning Presets (Speed vs. Drift Trade-Off)
 
-| Preset | CLI Flag / `/ui` Mode | Speed (4K–8K / Warmed) | `KL_mean` (4-Domain Avg) |
+| Preset | CLI Flag / `/ui` Mode | 4K Multi-Turn / 65K Cold Prefill | `KL_mean` (Code / 65K) |
 |---|---|---:|---:|
-| **Balanced Default** *(Async `2D-Abs8 r=0.45` + `RS-LRFU` + `PSR protect-4`)* | *(default)* | **`37.6 – 43.3 tok/s`** | `0.0097` (`97.4%` Top-1) |
-| **Max Speed** *(Async `Q2 r=0.50` + `PSR protect-2` + Eager FP8-K)* | `--evict-w2-mode q2 --evict-q3-ratio 0.50` | **`43.5 – 50.0 tok/s`** | `0.0150` (`96.6%` Top-1) |
-| **Q3 Fidelity** *(Async `Q3-LM r=0.45` + `RS-LRFU` + `PSR protect-4`)* | `--evict-w2-mode q3` | `32 – 38 tok/s` | `0.0086` (`96.1%` Top-1) |
-| **Ultra-Fidelity** *(Pure 4-bit VRAM, zero eviction quant)* | `--evict-q3-ratio 0` | `25 – 27 tok/s` | **`0.0030`** (`97.7%` Top-1) |
-| **Bit-Exact Routing** *(Pure 4-bit, no tail substitution)* | `--evict-q3-ratio 0 --no-psr` | `16.4 – 17.4 tok/s` | **`0.0006`** (`100.0%` Top-1) |
+| **Balanced Default** *(`2D-Abs8 r=0.45`, `k=10`, `dsa=2048` + 1-Fork Tree)* | *(default)* | **`37.2 – 44.4 tok/s`** · **`389 tok/s`** (`168.5 s` @ 65K) | `0.0089 – 0.0109` (`100%` Top-5) |
+| **Max Speed** *(`Q2 r=0.70` `4,655` sl, `k=9`, `dsa=1024`, Eager FP8-K)* | `--evict-w2-mode q2 --evict-q3-ratio 0.70 --moe-active-k 9 --dsa-topk 1024` | **`44.8 – 53.3 tok/s`** · **`490 tok/s`** (`133.7 s` @ 65K) | `0.0268 – 0.0289` (`99–100%` Top-5) |
+| **Q3 Fidelity** *(`Q3-LM r=0.45`, `k=10`, `dsa=2048`)* | `--evict-w2-mode q3` | `32 – 38 tok/s` | `0.0086` (`100%` Top-5) |
+| **Ultra-Fidelity** *(Pure 4-bit VRAM, zero eviction quant)* | `--evict-q3-ratio 0` | `25 – 27 tok/s` | **`0.0030`** (`100%` Top-5) |
+| **Bit-Exact Routing** *(Pure 4-bit, no tail substitution)* | `--evict-q3-ratio 0 --no-psr` | `16.4 – 21.1 tok/s` | **`0.0006`** (`100%` Top-1) |
 
 ---
 

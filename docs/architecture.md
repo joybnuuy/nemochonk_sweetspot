@@ -36,7 +36,7 @@ flowchart TD
 ```
 
 ### Key Mechanisms (`expert_cache.rs` + `sm120_kernels.cu`)
-1. **Exact Epoch-Frozen `RS-LRFU-Bypass` (`1.08×` Hysteresis):** Tracks an exact `14,336`-entry `(score_f32, last_clock_u32)` table (`114 KB` in CPU L2), refreshed for free using the router's top-16 shadow ranks (`10..15`). Cold one-hit misses (especially from high-entropy lexical layers `L5/L7/L14`) route through a **32-slot transient bypass ring** instead of evicting ultra-hot mid/late semantic experts (`L39/L52`).
+1. **Two-Tier Multi-Scale `RS-LRFU-Bypass` (`tau=24` / `24+96`, `1.08×` Hysteresis):** Tracks an exact `14,336`-entry `(fast_f32, slow_f32, last_clock_u32)` table in CPU L2, refreshed for free using the router's top-16 shadow ranks (`10..15`). Fast `tau=24` admission gates hot 4-bit slots while blended `24+96` scoring governs warm `2D8/Q2/RAM` retention (cutting GPU eviction churn `>2×` and `KL_p95` `0.0457 → 0.0346`). Cold one-hit misses (especially from high-entropy lexical layers `L5/L7/L14`) route through a **32-slot transient bypass ring** instead of evicting ultra-hot mid/late semantic experts (`L39/L52`).
 2. **Async On-GPU Sub-Q3 Eviction Quantization (`2D-Abs8`, `Q2`, `Q3`) + Zero-SMEM / Warp-Split Kernels:**
    - When a 4-bit expert is evicted from the MXFP4 slab, `transfer_stream` asynchronously quantizes it via a warp-per-row FWHT-32 pipeline (`25,344 → 1,792` blocks, zero smem/sync, hardware `cvt.rn.f16x2.e2m1x2`, coalesced SOA stores) with exact per-group least-squares scale `s_opt = <h,q>/<q,q>`:
      - **`2D-Abs8` (Default, `2.16 MiB/slot`, `76.0 µs`):** Q3 W1 + 2D 8-centroid abs-codebook W2 (`12.37 dB` W2 SQNR) using full-warp 2× SIMD search + `REDUX.SYNC.OR`, decoded via a **32-lane warp-register signed LUT** (1 `SHFL.IDX`) + contiguous 3-bit packing (`2.97 µs/exp` at `M=4`).
@@ -46,13 +46,15 @@ flowchart TD
    - **Warp-Split `(24, U, 1)` Sparse W2:** Splits active post-`clamped_relu2` neurons across 24 warps per expert, cutting `M=4` W2 execution by up to `1.63×`.
 3. **Full-Duplex Exclusive Warm-Victim Dynamic RAM Cache:**
    - Warm VRAM victims stream out over asynchronous D2H (`max 1 in-flight`, zero `compute_stream` stall) into an exclusive host RAM pool sized with a guaranteed floor (`--ram-min-gb 6.0`, `2,653` `2D-Abs8` / `2,906` `Q2` slots) plus dynamic expansion up to free OS RAM minus `--ram-headroom-gb 2.0`. Whenever system free RAM dips below headroom, surplus slots are trimmed and released back to Windows via `VirtualFree`.
-4. **Split-Wave Verify + Tight Packed Wave Metadata + Lossless `V=65,536` MTP Shortlist:**
+4. **Split-Wave Verify + Zero-Cost 1-Fork 2nd-Rank Tree Speculation + Lossless `V=65,536` MTP Shortlist:**
    - During MTP `K=3` verification (`t <= 4`; `K=4` / `M=5` supported opt-in), Wave-1 executes all VRAM-resident 4-bit & warm experts immediately while Wave-2 fetches missing experts in the background.
+   - **Zero-Cost 1-Fork 2nd-Rank Tree Speculation (`0.0000` KLD):** `vocab_top2_stage1/2` emits `(id1, v1, id2, v2)` at `0.00 ms` extra cost. When `d_step == 0` is split-confidence (`margin < 1.5` greedy, or `p1 < 0.70 && p2 ≥ 0.20` sampling), `id2` is appended as a sibling branch `[last, d1_a, (d2_a), d1_b]` (`0` extra MTP calls!). All 32 GDP layers fork `state_s`/`conv_buf` from `t=0` purely in registers (`0` extra VRAM traffic), dense MQA and Tensor-Core DSA mask sibling keys cleanly, and a winning 2nd-rank branch commits in `<5 µs` via `mqa_kv_move_tok_sm120` (**`+13.7%`** live decode speedup, `25–40%` rescue rate, 100% bit-exact).
    - `pack_verify_meta` packs wave descriptors into a single H2D copy (`moe_launch` `1.46 → 0.63 ms/tok`, `2.3×`), while templated `f16x2` + 5 KB Shared-`X` `mxfp8_gemm_prefill_sm120` pushes `M=2..5` trunk GEMMs to `307–372 GB/s` (`58.3 dB` SQNR).
-   - **Predictive Speculative Routing (`PSR`, `--e8p-psr-scale 0.85`):** Protects top-4 core router choices bit-exact while gently substituting tail ranks (`4..9`) within a confidence-modulated delta (`0.03–0.20`), cutting NVMe stalls by ~60% at `<0.003` nats KL cost.
-5. **VRAM-Resident Layer-Major Prefill + `TC16` Tensor-Core MoE + Warm-Tier Async Prefetch:**
-   - Long prompts (`8,192`-tok windows) keep residual/shared/routing buffers resident on GPU (`d_streams_all`, `d_shared_all`, `d_all_ids/ws`) — eliminating `~23 GB` of pageable PCIe ping-pong and `~2,000` per-chunk sync stalls.
-   - Active experts (`M ≤ 16` token tiles) run on **SM 12.0 Tensor Cores (`mma.sync.m16n8k16`)** for W1 (`mxfp4_prefill_w1_tc16`, `q3_prefill_w1_tc16`) paired with Warp-Split Sparse W2 (`6.33 µs/exp` MXFP4 / `9.28 µs/exp` `2D-Abs8`, **`4.0–4.2×`** faster than `4 × M=4`), while `fetch_experts_mixed` reuses warm RAM experts directly and overlaps next-chunk prefetch — delivering **`483–528 tok/s`** on 6.8K OpenCode prompts and **`57–121 tok/s`** on short warm prompts.
+   - **Predictive Speculative Routing (`PSR`, `--e8p-psr-scale 0.85`) & Optional Tail Pruning (`--moe-active-k`):** Protects top-4 core router choices bit-exact while gently substituting tail ranks (`4..9`) within a confidence-modulated delta (`0.03–0.20`). In `Max Speed`, `--moe-active-k 9` + `Q2 r=0.70` (`4,655` slots) drops only the 10th weakest tail expert while keeping `~60%` MTP acceptance (`+30.1%` over Balanced).
+5. **Fused Layer-Major Prefill + Direct-Pinned Cold-Start (`W = 16K–32K`) + `TC16` Tensor-Core MoE:**
+   - Fuses `Pass 3(L)` (routed `up_proj` + `add_wide_write`) directly into `Pass 1(L+1)` (`Router + Mixer + Shared`), cutting stream transfers **`2.17×`**.
+   - For `≤8K` prompts, streams remain 100% VRAM-resident (`483–528 tok/s` @ 6.8K). For uncached **Cold-Start prompts `>8K`** (e.g. `32K–128K` session takeover), streams automatically stage into **direct-pinned Host DMA buffers** (`W = 16K–32K`, `0` CPU `memcpy`, `0` per-chunk syncs, VRAM `ids/ws`) so `65.5K` completes in **2 NVMe sweeps** (`168.5 s` / `388.6 tok/s` Balanced, **`133.7 s` / `489.8 tok/s` Max Speed**, `-35%` evictions).
+   - Active experts (`M ≤ 16` token tiles) run on **SM 12.0 Tensor Cores (`mma.sync.m16n8k16`)** paired with Warp-Split Sparse W2 (`6.33 µs/exp` MXFP4 / `9.28 µs/exp` `2D-Abs8`, **`4.0–4.2×`** vs `4 × M=4`).
 
 ---
 
@@ -68,11 +70,14 @@ Every MQA layer uses a **4-tier aging pipeline** (`kv_cache.rs` + `model.rs` + `
 | **~415K – 1M** | **FP8 E4M3 (g32)** | **FP8 E4M3 (g32)** | Same 2-stage coarse-to-fine DSA (`≤32K` candidate tokens/step via pinned async H2D) | **NVMe Swap** (fixed `544 B/tok`, **12 independent OS handles**, 4KB coalescing, 32K LRU) |
 
 ### Why Each Piece Matters
+- **SM120 Tensor-Core Tiled Lightning Indexer (`dsa_score_fp8_tiled_sm120` + `dsa_score_fp8_blocks_sm120`):** Uses hardware `cvt.rn.f16x2.e4m3x2` + `mma.sync.m16n8k16` reading each FP8 key once across all `T ≤ 16` queries (`15.0×` faster at `64K T=4`, `22.2×` at `64K T=16`, `max_abs_err = 3.05e-5`), making exact `≤256K` indexing faster than any approximate heuristic (`13.5 µs` @ 64K).
+- **Persistent GPU Sparse-KV Delta Cache (`6,144` slots/layer = `38.5 MB` lazy, `0 MB` at `≤16K`) + `mb=16` Block-Union Prefill:** Generation-pinned CLOCK-LRU cache on GPU (`scatter_sparse_kv_sm120`) eliminates `46–66%` (decode) and `56–82%` (prefill) of SplitZip CPU unpack + OCuLink H2D with `0.0000` KLD drift.
+- **FlashDecoding Split-K=4 Sparse MQA (`mqa_attn_sparse_fp8v_splitk_sm120` + reduce):** Splits `n_sel` across 4 blocks per head-group during decode (`32` active blocks on RTX 5060 Ti → **`3.80×`** faster attention, `85.4 dB` SQNR).
 - **SplitZip-BF16 K (`16K–256K`):** BF16 has an 8-bit exponent whose top-15 values cover >97% of keys per 256-token page. Storing a 15-entry exponent LUT + 4-bit codes + per-token `esc_offsets[256]` + sign/mantissa bytes achieves **`1.326×` 100% bit-exact lossless compression** with $O(1)$ per-token random access (no page-level decompression!).
 - **16-Token Coarse Block-Max Pre-Filter (`>256K` only, `0 B` at `<=256K`):**
   - Each 16-token RAM block stores conservative `floor`/`ceil` INT8 `[k_min, k_max]` + `f32` scale on GPU (`12.8 MB/layer` at 1M).
   - Stage 1 (`dsa_coarse_score_i8_sm120`, `~28 µs/layer`) computes an exact L1 upper bound (`dm + dr`) for **0%-error pruning** against `vram_cut` (`dsa_vram_cutoff_sm120`) and ranks surviving blocks with a sub-Gaussian L2 extreme-value score (`dm + 0.75 * sqrt(sum (q * rad)^2)`).
-  - Stage 2 packs at most `2,048` blocks (`32,768` tokens = `4.3 MB/layer` vs `101 MB/layer`) into pinned staging memory for one async H2D + exact `dsa_score_fp8_blocks_sm120` merge.
+  - Stage 2 packs at most `2,048` blocks (`32,768` tokens = `4.3 MB/layer` vs `101 MB/layer`) into pinned staging memory for one async H2D + Tensor-Core `dsa_score_fp8_blocks_sm120` merge.
 - **QD=12 Parallel `544 B/tok` NVMe Swap (`>415K`):**
   - Windows serializes concurrent `seek_read` calls on a single synchronous `HANDLE` inside `ntoskrnl`. Opening **12 independent read-only `File` handles** + coalescing nearby offsets within 4 KB unlocks true QD=12 NVMe parallelism, paired with a lazy `32,768`-token/layer LRU cache.
 - **MTP Sliding Ring (`8,192` tokens):** Constant `8 MB` VRAM up to 1M tokens (valid because `mtp_layers.0` is NoPE).
@@ -81,7 +86,7 @@ Every MQA layer uses a **4-tier aging pipeline** (`kv_cache.rs` + `model.rs` + `
 
 ## 4. Multi-Turn Prefix Reuse & OpenAI Streaming (`server.rs`)
 
-Because OpenCode strips assistant `reasoning_content` (`[THINK]...[/THINK]`) on follow-up turns, `nemochonk-rs` splits prefill right *before* the primed trailing `[THINK]` token and checkpoints all 32 GDP recurrent states + MTP conditioning vector (`~27.7 MB` in host RAM) at the `[/INST]` / `[/TOOL_RESULTS]` boundary. Subsequent turns match the exact token prefix and rewind in `~4 ms`, processing only the newly appended delta tokens (`~1.1–1.4 s` TTFT even at 18K+ context).
+Because OpenCode strips assistant `reasoning_content` (`[THINK]...[/THINK]`) on follow-up turns, `nemochonk-rs` splits prefill right *before* the primed trailing `[THINK]` token and checkpoints all 32 GDP recurrent states + MTP conditioning vector (`~27.7 MB` in host RAM) at the `[/INST]` / `[/TOOL_RESULTS]` boundary. Subsequent turns match the exact token prefix and rewind in `~4 ms`, processing only the newly appended delta tokens (`~1.1–1.4 s` TTFT even at 18K+ context). Outbound SSE token deltas use **3-token / 65 ms coalescing** (with immediate `0 ms` TTFT first-token flush and mode-boundary flushes) for smooth `~10–15 FPS` OpenCode UI rendering with zero throughput drop.
 
 ---
 

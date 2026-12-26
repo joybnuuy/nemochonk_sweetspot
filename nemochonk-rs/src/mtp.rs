@@ -610,6 +610,8 @@ pub struct MtpDrafter {
     pub total_drafts: u64,
     pub total_accepted: u64,
     pub total_steps: u64,
+    pub tree_forks: u64,
+    pub tree_fork_hits: u64,
     pub draft_ms: f64,
 }
 
@@ -730,6 +732,8 @@ impl MtpDrafter {
             total_drafts: 0,
             total_accepted: 0,
             total_steps: 0,
+            tree_forks: 0,
+            tree_fork_hits: 0,
             draft_ms: 0.0,
         })
     }
@@ -742,6 +746,8 @@ impl MtpDrafter {
         self.total_drafts = 0;
         self.total_accepted = 0;
         self.total_steps = 0;
+        self.tree_forks = 0;
+        self.tree_fork_hits = 0;
         self.draft_ms = 0.0;
     }
 
@@ -756,14 +762,25 @@ impl MtpDrafter {
         } else {
             1.0
         };
+        let fork_str = if self.tree_forks > 0 {
+            format!(
+                " | TreeFork={}/{} ({:.0}%)",
+                self.tree_fork_hits,
+                self.tree_forks,
+                self.tree_fork_hits as f64 / self.tree_forks as f64 * 100.0
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "MTP: accept={}/{} ({:.1}%) | {:.2} tok/step | draft={:.2} ms/step | E8-RAM-hit={:.1}%",
+            "MTP: accept={}/{} ({:.1}%) | {:.2} tok/step | draft={:.2} ms/step | E8-RAM-hit={:.1}%{}",
             self.total_accepted,
             self.total_drafts,
             acc_rate,
             avg_tok,
             self.draft_ms / self.total_steps.max(1) as f64,
             self.experts.cache_hits as f64 / (self.experts.cache_hits + self.experts.cache_misses).max(1) as f64 * 100.0,
+            fork_str,
         )
     }
 

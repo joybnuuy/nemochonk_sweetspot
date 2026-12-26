@@ -1784,12 +1784,13 @@ extern "C" __global__ void mxfp4_verify_w2_sm120(
 }
 
 // Batched 2-stage GPU Top-2 over (T, V) BF16 logits -> outputs (top1_id, top1_val, top2_val) per token!
-// Stage 1: Grid (256, T, 1), Block (256, 1, 1)
+// Stage 1: Grid (256, T, 1), Block (256, 1, 1) -> tracks exact top-2 (v1, i1, v2, i2) for margin & 1-fork tree!
 extern "C" __global__ void vocab_top2_stage1_sm120(
     const u16* __restrict__ logits,   // (T, V) bf16
     float*     __restrict__ blk_v1,   // (T, 256) f32
     int*       __restrict__ blk_i1,   // (T, 256) int32
     float*     __restrict__ blk_v2,   // (T, 256) f32
+    int*       __restrict__ blk_i2,   // (T, 256) int32
     int V
 ) {
     int tid = threadIdx.x;
@@ -1799,79 +1800,91 @@ extern "C" __global__ void vocab_top2_stage1_sm120(
     const u16* lrow = logits + (u64)t * (u64)V;
 
     float v1 = -1e30f, v2 = -1e30f;
-    int i1 = 0;
+    int i1 = 0, i2 = 0;
     for (int i = bid * blockDim.x + tid; i < V; i += stride) {
         float v = bf16_to_f32(lrow[i]);
-        if (v > v1) { v2 = v1; v1 = v; i1 = i; }
-        else if (v > v2) { v2 = v; }
+        if (v > v1) { v2 = v1; i2 = i1; v1 = v; i1 = i; }
+        else if (v > v2) { v2 = v; i2 = i; }
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         float ov1 = __shfl_down_sync(0xFFFFFFFFu, v1, off);
         int   oi1 = __shfl_down_sync(0xFFFFFFFFu, i1, off);
         float ov2 = __shfl_down_sync(0xFFFFFFFFu, v2, off);
+        int   oi2 = __shfl_down_sync(0xFFFFFFFFu, i2, off);
         if (ov1 > v1) {
-            v2 = fmaxf(v1, ov2);
+            if (ov2 > v1) { v2 = ov2; i2 = oi2; }
+            else          { v2 = v1;  i2 = i1;  }
             v1 = ov1;
             i1 = oi1;
         } else if (ov1 > v2) {
             v2 = ov1;
+            i2 = oi1;
         }
     }
     __shared__ float sv1[8], sv2[8];
-    __shared__ int   si1[8];
+    __shared__ int   si1[8], si2[8];
     if ((tid & 31) == 0) {
         sv1[tid >> 5] = v1;
         si1[tid >> 5] = i1;
         sv2[tid >> 5] = v2;
+        si2[tid >> 5] = i2;
     }
     __syncthreads();
     if (tid == 0) {
         float bv1 = sv1[0], bv2 = sv2[0];
-        int bi1 = si1[0];
+        int bi1 = si1[0], bi2 = si2[0];
         for (int w = 1; w < 8; ++w) {
             if (sv1[w] > bv1) {
-                bv2 = fmaxf(bv1, sv2[w]);
+                if (sv2[w] > bv1) { bv2 = sv2[w]; bi2 = si2[w]; }
+                else              { bv2 = bv1;    bi2 = bi1;    }
                 bv1 = sv1[w];
                 bi1 = si1[w];
             } else if (sv1[w] > bv2) {
                 bv2 = sv1[w];
+                bi2 = si1[w];
             }
         }
         blk_v1[t * 256 + bid] = bv1;
         blk_i1[t * 256 + bid] = bi1;
         blk_v2[t * 256 + bid] = bv2;
+        blk_i2[t * 256 + bid] = bi2;
     }
 }
 
-// Stage 2: Grid (T, 1, 1), Block (1, 1, 1) -> writes packed 3 x u32 per token: [id1, bits(v1), bits(v2)]
+// Stage 2: Grid (T, 1, 1), Block (1, 1, 1) -> writes packed 4 x u32 per token: [id1, bits(v1), id2, bits(v2)]
 extern "C" __global__ void vocab_top2_stage2_sm120(
     const float* __restrict__ blk_v1,
     const int*   __restrict__ blk_i1,
     const float* __restrict__ blk_v2,
-    u32*         __restrict__ out_pkt, // (T, 3) u32
+    const int*   __restrict__ blk_i2,
+    u32*         __restrict__ out_pkt, // (T, 4) u32
     int n_blocks
 ) {
     int t = blockIdx.x;
     float bv1 = -1e30f, bv2 = -1e30f;
-    int bi1 = 0;
-    const float* r1 = blk_v1 + t * n_blocks;
-    const int*   ri = blk_i1 + t * n_blocks;
-    const float* r2 = blk_v2 + t * n_blocks;
+    int bi1 = 0, bi2 = 0;
+    const float* r1  = blk_v1 + t * n_blocks;
+    const int*   ri1 = blk_i1 + t * n_blocks;
+    const float* r2  = blk_v2 + t * n_blocks;
+    const int*   ri2 = blk_i2 + t * n_blocks;
     for (int i = 0; i < n_blocks; ++i) {
         float v1 = r1[i], v2 = r2[i];
-        int i1 = ri[i];
+        int i1 = ri1[i], i2 = ri2[i];
         if (v1 > bv1) {
-            bv2 = fmaxf(bv1, v2);
+            if (v2 > bv1) { bv2 = v2;  bi2 = i2;  }
+            else          { bv2 = bv1; bi2 = bi1; }
             bv1 = v1;
             bi1 = i1;
         } else if (v1 > bv2) {
             bv2 = v1;
+            bi2 = i1;
         }
     }
-    out_pkt[t * 3 + 0] = (u32)bi1;
-    out_pkt[t * 3 + 1] = __float_as_uint(bv1);
-    out_pkt[t * 3 + 2] = __float_as_uint(bv2);
+    out_pkt[t * 4 + 0] = (u32)bi1;
+    out_pkt[t * 4 + 1] = __float_as_uint(bv1);
+    out_pkt[t * 4 + 2] = (u32)bi2;
+    out_pkt[t * 4 + 3] = __float_as_uint(bv2);
 }
 
 // ============================================================================
@@ -2260,7 +2273,7 @@ extern "C" __global__ void mxfp4_verify_w2_v3_sm120(
     else                 verify_w2_v3_body<5>(mid_f16, w0, s0, exp_tok_ids, exp_tok_ws, acc_all, u, rbase, lane);
 }
 
-// Fused multi-step GDP Conv1D + direct snapshots (1 launch for all T<=4 verify tokens)
+// Fused multi-step GDP Conv1D + direct snapshots (1 launch for all T<=5 verify tokens; supports 1-fork sibling at fork_idx!)
 extern "C" __global__ void gdp_conv1d_verify_sm120(
     const u16* __restrict__ proj,
     const u16* __restrict__ conv_w,
@@ -2270,7 +2283,8 @@ extern "C" __global__ void gdp_conv1d_verify_sm120(
     u16*       __restrict__ snap2,
     u16*       __restrict__ snap3,
     float*     __restrict__ qkv_out,
-    int T
+    int T,
+    int fork_idx
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= 16896) return;
@@ -2281,6 +2295,8 @@ extern "C" __global__ void gdp_conv1d_verify_sm120(
     float s0 = bf16_to_f32(h0);
     float s1 = bf16_to_f32(h1);
     float s2 = bf16_to_f32(h2);
+    u16 ah0 = 0, ah1 = 0, ah2 = 0;
+    float as0 = 0.0f, as1 = 0.0f, as2 = 0.0f;
 
     const u16* wp = conv_w + c * 4;
     float w0 = bf16_to_f32(wp[0]);
@@ -2290,12 +2306,20 @@ extern "C" __global__ void gdp_conv1d_verify_sm120(
 
     u16* snaps[4] = {snap0, snap1, snap2, snap3};
     for (int t = 0; t < T; ++t) {
+        if (fork_idx > 0 && t == fork_idx) {
+            s0 = as0; s1 = as1; s2 = as2;
+            h0 = ah0; h1 = ah1; h2 = ah2;
+        }
         u16 xh = proj[(u64)t * 18528ULL + c];
         float xf = bf16_to_f32(xh);
         float acc = s0 * w0 + s1 * w1 + s2 * w2 + xf * w3;
         qkv_out[(u64)t * 16896ULL + c] = fast_silu(acc);
         s0 = s1; s1 = s2; s2 = xf;
         h0 = h1; h1 = h2; h2 = xh;
+        if (t == 0) {
+            as0 = s0; as1 = s1; as2 = s2;
+            ah0 = h0; ah1 = h1; ah2 = h2;
+        }
         if (t + 1 < T) {
             u16* sp = snaps[t];
             sp[0 * 16896 + c] = h0;
@@ -2309,6 +2333,8 @@ extern "C" __global__ void gdp_conv1d_verify_sm120(
 }
 
 // Fused multi-step GDP Verify: reads state_s ONCE, writes snap_s[0..T-2] from regs, writes state_s ONCE!
+// When `fork_idx == T - 1` (>0), token `fork_idx` resets `s` from `t=0` in registers (0 extra VRAM traffic!)
+// so `snaps[0..T-2]` hold the rank-1 chain states and `S` holds the exact post-rank-2 state!
 extern "C" __global__ void gdp_multi_step_verify_sm120(
     float*       __restrict__ S,
     float*       __restrict__ snap0,
@@ -2321,7 +2347,8 @@ extern "C" __global__ void gdp_multi_step_verify_sm120(
     const u16*   __restrict__ dt_bias,
     const u16*   __restrict__ o_norm,
     u16*         __restrict__ out_all,
-    int T
+    int T,
+    int fork_idx
 ) {
     int h = blockIdx.x;
     int tid = threadIdx.x;
@@ -2390,8 +2417,12 @@ extern "C" __global__ void gdp_multi_step_verify_sm120(
     for (int v = warp_id; v < 64; v += 4) {
         float4* row_ptr = reinterpret_cast<float4*>(S_h + v * 128) + lane;
         float4 s = *row_ptr;
+        float4 s_after0 = s;
 
         for (int ti = 0; ti < T; ++ti) {
+            if (fork_idx > 0 && ti == fork_idx) {
+                s = s_after0;
+            }
             float alpha = s_alpha[ti];
             float b0 = s_b[ti][0], b1 = s_b[ti][1], b2 = s_b[ti][2];
             float4 k0_r = *reinterpret_cast<const float4*>(s_k[ti][0] + lane * 4);
@@ -2413,6 +2444,9 @@ extern "C" __global__ void gdp_multi_step_verify_sm120(
             float c2 = (s_v[ti][2][v] - d2) * b2;
             s.x = fmaf(c2, k2_r.x, s.x); s.y = fmaf(c2, k2_r.y, s.y); s.z = fmaf(c2, k2_r.z, s.z); s.w = fmaf(c2, k2_r.w, s.w);
 
+            if (ti == 0) {
+                s_after0 = s;
+            }
             if (ti + 1 < T) {
                 *(reinterpret_cast<float4*>(sn_h[ti] + v * 128) + lane) = s;
             }
@@ -3902,6 +3936,34 @@ extern "C" __global__ void mqa_kv_append_fp8v_sm120(
     }
 }
 
+// Move 1 accepted 2nd-rank fork token from `src_pos` -> `dst_pos` inside hot GPU ring + VRAM `k_idx`!
+// Grid: (1, 1, 1), Block: (256, 1, 1) -> <1 us per MQA layer!
+extern "C" __global__ void mqa_kv_move_tok_sm120(
+    u16*   __restrict__ k_hot,
+    u8*    __restrict__ v_hot_fp8,
+    u16*   __restrict__ v_hot_sc,
+    u8*    __restrict__ k_idx_fp8,
+    float* __restrict__ k_idx_sc,
+    int src_pos,
+    int dst_pos,
+    int hot_mask
+) {
+    int tid = threadIdx.x;
+    int s_sl = src_pos & hot_mask;
+    int d_sl = dst_pos & hot_mask;
+    k_hot[(u64)d_sl * 256ULL + tid]     = k_hot[(u64)s_sl * 256ULL + tid];
+    v_hot_fp8[(u64)d_sl * 256ULL + tid] = v_hot_fp8[(u64)s_sl * 256ULL + tid];
+    if (tid < 8) {
+        v_hot_sc[(u64)d_sl * 8ULL + tid] = v_hot_sc[(u64)s_sl * 8ULL + tid];
+    }
+    if (tid < 128) {
+        k_idx_fp8[(u64)dst_pos * 128ULL + tid] = k_idx_fp8[(u64)src_pos * 128ULL + tid];
+    }
+    if (tid == 0) {
+        k_idx_sc[dst_pos] = k_idx_sc[src_pos];
+    }
+}
+
 // Helper: unpack 8 FP8 V bytes (uint2) + per-32 FP16 scale -> 8 floats
 __device__ __forceinline__ void unpack_v_fp8x8(uint2 v8, float sc, float out[8]) {
     float2 p0 = fp8x2_to_f32((u16)(v8.x & 0xFFFFu));
@@ -3922,7 +3984,8 @@ __device__ __forceinline__ void mqa_attn_tiled_fp8v_impl(
     u8*        __restrict__ v_hot_fp8,
     u16*       __restrict__ v_hot_sc,
     u16*       __restrict__ out_all,
-    int prev_len
+    int prev_len,
+    int fork_idx
 ) {
     int h_blk = blockIdx.x;
     int t     = blockIdx.y;
@@ -4001,6 +4064,10 @@ __device__ __forceinline__ void mqa_attn_tiled_fp8v_impl(
         __syncthreads();
 
         for (int ri = 0; ri < sc; ++ri) {
+            int s_pos = s0 + ri;
+            if (fork_idx > 0 && t == fork_idx && s_pos > prev_len && s_pos < prev_len + fork_idx) {
+                continue;
+            }
             uint4 ku = *reinterpret_cast<const uint4*>(&s_k[ri][lane * 8]);
             float dot = 0.0f;
             dot = fmaf(q[0], bf16_to_f32((u16)(ku.x & 0xFFFFu)), dot);
@@ -4049,7 +4116,7 @@ extern "C" __global__ void mqa_attn_tiled_fp8v_prefill_sm120(
     u16*       __restrict__ out_all,
     int prev_len
 ) {
-    mqa_attn_tiled_fp8v_impl(qkv_all, k_hot, v_hot_fp8, v_hot_sc, out_all, prev_len);
+    mqa_attn_tiled_fp8v_impl(qkv_all, k_hot, v_hot_fp8, v_hot_sc, out_all, prev_len, -1);
 }
 
 extern "C" __global__ void mqa_attn_tiled_fp8v_dpos_sm120(
@@ -4058,9 +4125,10 @@ extern "C" __global__ void mqa_attn_tiled_fp8v_dpos_sm120(
     u8*        __restrict__ v_hot_fp8,
     u16*       __restrict__ v_hot_sc,
     u16*       __restrict__ out_all,
-    const int* __restrict__ d_prev_len
+    const int* __restrict__ d_prev_len,
+    int fork_idx
 ) {
-    mqa_attn_tiled_fp8v_impl(qkv_all, k_hot, v_hot_fp8, v_hot_sc, out_all, *d_prev_len);
+    mqa_attn_tiled_fp8v_impl(qkv_all, k_hot, v_hot_fp8, v_hot_sc, out_all, *d_prev_len, fork_idx);
 }
 
 // Sparse 1M-Context MQA Attention over DSA-selected `n_sel` (<= 2048) tokens!
@@ -4626,7 +4694,7 @@ __device__ __forceinline__ void dsa_score_fp8_tc_body(
     const u8*    __restrict__ k_idx_fp8,
     const float* __restrict__ k_idx_sc,
     float*       __restrict__ out_scores,
-    int score_stride, int max_valid_base, int T,
+    int score_stride, int max_valid_base, int T, int fork_idx,
     int s0, int s1, int gpos0, int gpos1, bool v0, bool v1, int g, int t
 ) {
     const u8* k_r0 = v0 ? (k_idx_fp8 + (u64)s0 * 128ULL) : k_idx_fp8;
@@ -4670,8 +4738,11 @@ __device__ __forceinline__ void dsa_score_fp8_tc_body(
         float tot1 = p1 + __shfl_xor_sync(0xFFFFFFFFu, p1, 1);
         if ((t & 1) == 0 && tok < T) {
             int mv = max_valid_base + tok;
-            if (v0) out_scores[(u64)tok * (u64)score_stride + (u64)s0] = (gpos0 <= mv) ? tot0 : -1e30f;
-            if (v1) out_scores[(u64)tok * (u64)score_stride + (u64)s1] = (gpos1 <= mv) ? tot1 : -1e30f;
+            bool fk = (fork_idx > 0 && tok == fork_idx);
+            bool ok0 = (gpos0 <= mv) && !(fk && gpos0 > max_valid_base && gpos0 < max_valid_base + fork_idx);
+            bool ok1 = (gpos1 <= mv) && !(fk && gpos1 > max_valid_base && gpos1 < max_valid_base + fork_idx);
+            if (v0) out_scores[(u64)tok * (u64)score_stride + (u64)s0] = ok0 ? tot0 : -1e30f;
+            if (v1) out_scores[(u64)tok * (u64)score_stride + (u64)s1] = ok1 ? tot1 : -1e30f;
         }
     }
 }
@@ -4686,7 +4757,8 @@ extern "C" __global__ void dsa_score_fp8_tiled_sm120(
     int score_stride,
     int max_valid_base,
     int key_offset,
-    int T
+    int T,
+    int fork_idx
 ) {
     int tid  = threadIdx.x;
     int wid  = tid >> 5;
@@ -4732,13 +4804,13 @@ extern "C" __global__ void dsa_score_fp8_tiled_sm120(
     int gpos0 = key_offset + s0;
     int gpos1 = key_offset + s1;
     if (T <= 2) {
-        dsa_score_fp8_tc_body<1>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, s0, s1, gpos0, gpos1, v0, v1, g, t);
+        dsa_score_fp8_tc_body<1>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, fork_idx, s0, s1, gpos0, gpos1, v0, v1, g, t);
     } else if (T <= 4) {
-        dsa_score_fp8_tc_body<2>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, s0, s1, gpos0, gpos1, v0, v1, g, t);
+        dsa_score_fp8_tc_body<2>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, fork_idx, s0, s1, gpos0, gpos1, v0, v1, g, t);
     } else if (T <= 6) {
-        dsa_score_fp8_tc_body<3>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, s0, s1, gpos0, gpos1, v0, v1, g, t);
+        dsa_score_fp8_tc_body<3>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, fork_idx, s0, s1, gpos0, gpos1, v0, v1, g, t);
     } else {
-        dsa_score_fp8_tc_body<8>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, s0, s1, gpos0, gpos1, v0, v1, g, t);
+        dsa_score_fp8_tc_body<8>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, fork_idx, s0, s1, gpos0, gpos1, v0, v1, g, t);
     }
 }
 
@@ -5092,13 +5164,13 @@ extern "C" __global__ void dsa_score_fp8_blocks_sm120(
     }
 
     if (T <= 2) {
-        dsa_score_fp8_tc_body<1>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, s0, s1, gpos0, gpos1, v0, v1, g, t);
+        dsa_score_fp8_tc_body<1>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, -1, s0, s1, gpos0, gpos1, v0, v1, g, t);
     } else if (T <= 4) {
-        dsa_score_fp8_tc_body<2>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, s0, s1, gpos0, gpos1, v0, v1, g, t);
+        dsa_score_fp8_tc_body<2>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, -1, s0, s1, gpos0, gpos1, v0, v1, g, t);
     } else if (T <= 6) {
-        dsa_score_fp8_tc_body<3>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, s0, s1, gpos0, gpos1, v0, v1, g, t);
+        dsa_score_fp8_tc_body<3>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, -1, s0, s1, gpos0, gpos1, v0, v1, g, t);
     } else {
-        dsa_score_fp8_tc_body<8>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, s0, s1, gpos0, gpos1, v0, v1, g, t);
+        dsa_score_fp8_tc_body<8>(s_q, s_w, k_idx_fp8, k_idx_sc, out_scores, score_stride, max_valid_base, T, -1, s0, s1, gpos0, gpos1, v0, v1, g, t);
     }
 }
 

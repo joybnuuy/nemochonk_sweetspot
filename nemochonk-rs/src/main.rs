@@ -52,6 +52,12 @@ struct CommonArgs {
     /// Sequence length above which Native DSA (top-2048 sparse attention) engages (<=16384 uses dense CUDA-graphed BF16-K + FP8-V!)
     #[arg(long, default_value_t = 16384)]
     dsa_thresh: usize,
+    /// Number of top-scoring KV tokens attended per MQA layer when DSA is active (512..=2048; default 2048; 1024 for Max Speed)
+    #[arg(long, default_value_t = 2048)]
+    dsa_topk: usize,
+    /// Active MoE experts per token (6..=10; default 10 lossless; 8-9 for Max Speed tail-expert pruning)
+    #[arg(long, default_value_t = 10)]
+    moe_active_k: usize,
     /// Host RAM budget (MB) for cold SplitZip-BF16 K + FP8 V archived KV pages before spilling to NVMe swap (~1800 MB = ~335K tok in RAM!)
     #[arg(long, default_value_t = 1800)]
     kv_ram_mb: usize,
@@ -132,6 +138,8 @@ impl CommonArgs {
             ram_headroom_gb: self.ram_headroom_gb,
             max_seq_len: self.max_seq_len,
             dsa_thresh: self.dsa_thresh,
+            dsa_topk: self.dsa_topk,
+            moe_active_k: self.moe_active_k,
             kv_ram_mb: self.kv_ram_mb,
             io_threads: self.io_threads,
             unbuffered_io: !self.no_unbuffered_io,
