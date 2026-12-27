@@ -164,6 +164,20 @@ Across **118 long-context GPU runs** (70 initial hybrid/pure-4b runs + 48 Option
   - **Decode-side half-split (`A`)** yielded `0 / 17` (`0%`) clean `B` completions and injected space/character typos (`"ver batim"`, `"z ero"`). Even **100% byte-invariant full-split (`[A, B]`)** caused off-distribution double-letter typos on the following token (`"verbatiim"`).
 - **Conclusion:** Never perturb BPE boundaries to fight repetition; use **Mode-Aware DRY** (`Thinking` / `Normal` prose only, assistant-only span index, `allowed_len = 24`, **zero logit mutation inside `ToolArgs`**) instead.
 
+### 5.2 Research Memo: Small-Model "Vibe Mode" + 95B Batched Saneness Checking (Tested & Rejected for Streaming Decode)
+- **Hypothesis:** Run a tiny drafter model alongside 95B `NemoChonk` so the small model blasts out long draft chunks (`64–256` tokens) while 95B acts as a batched `TC16` **Saneness Checker** (`min_p` or sliding-window 8-token mean logit-gap), intervening only when the drafter drifts or hallucinates.
+- **Hardware & Drafter Benchmarks** (RTX 5060 Ti 16 GB SM 12.0 + Ryzen 5 PRO 6650H 6C/12T AVX2, `llama.cpp b13729` CUDA 13.5):
+  - **CPU-only drafters cannot outrun 95B + MTP** on ~22–24 GB/s laptop DDR5: `Granite-4.0-H-Tiny` (7B-A1B `Q4_0`, `3.69 GB`) hit `27.5 tok/s`; `Qwen3.5-0.8B-Q4_K_M` hit `36.4` / `24.2 tok/s` (`d=0` / `d=4096`); `LFM2.5-1.2B-Instruct-QAD-Q4_0` hit `30.2` / `21.4 tok/s`.
+  - **GPU-resident tiny drafters** fly on GDDR7 while costing only `~275–325` hot expert slots out of `3,946`: `Qwen3.5-0.8B` (`497 MiB`) hit **`476.3`** / **`438.3 tok/s`** (`pp512 = 22,809 tok/s`); `LFM2.5-1.2B-Instruct` (`661 MiB`) hit **`487.3`** / **`458.5 tok/s`** (`pp512 = 21,516 tok/s`).
+- **Live End-to-End 95B Saneness Checker Results** (progressive early-exit verification `32→64→128→256`, AIMD chunking, async overlapped drafting, and MTP K=3 + 1-Fork accelerated 95B corrections):
+  - **Rust Lock-Free SPSC Ring Buffer (`384` tok):** Standalone 95B + MTP K=3 + 1-Fork = **`35.55 tok/s`** (cold start; `40–53 tok/s` warm, 100% 95B quality). Optimized `LFM2.5-1.2B` Vibe hit **`20.41 tok/s`** strict (`min_p=0.02`, `40.5%` accepted, 10 interventions) and **`22.33 tok/s`** windowed (`gap=2.5`, `44.3%` accepted, 4 interventions; caught `RefCell` attempt → forced `UnsafeCell`). `Qwen3.5-0.8B` was strictly weaker (`9.40 tok/s` strict at `9.5%` acceptance; loosening to `gap=3.5` reached `61.22 tok/s` only by accepting non-compiling `Arc<RefCell<AtomicUsize>>` and repetition loops).
+  - **Technical Prose / TCP Congestion Control Tutorial (`512` tok):** Standalone 95B + MTP K=3 + 1-Fork = **`31.05 tok/s`** (cold start). Optimized `LFM2.5-1.2B` Vibe hit **`12.09 tok/s`** strict (`min_p=0.02`), **`15.82 tok/s`** (`gap=2.2`), and **`28.21 tok/s`** (`gap=2.8`, **`82.1%` accepted**, `0.37 s` draft wait, 3 interventions—including catching LFM2.5 claiming packet loss `" raised"` `cwnd` instead of `" hal"`ving it).
+- **Root Cause (MoE Batch-Size Physics on 16 GB VRAM):**
+  - Native **MTP K=3 + 1-Fork (`B = 1..4`)** touches only `~10–18` unique experts per layer, preserving an **87–91% hot VRAM hit rate** at `31–53 tok/s` with 100% lossless 95B distribution.
+  - Verifying `54–145`-token Vibe chunks activates **`~90–115` unique experts per layer** at once, thrashing the 16 GB VRAM cache into RAM/NVMe and capping raw 95B verification at **`28–53 tok/s`** (`12.59 s` verify alone on the `82.1%`-accepted prose run).
+  - Bulk `~400 tok/s` Layer-Major prefill only amortizes all 128 experts at **`B >= 1,024–4,096` tokens**.
+- **Conclusion:** Keep native **MTP K=3 + 1-Fork** for interactive streaming decode; cross-model Vibe Mode only makes mathematical sense as an **offline 1,000+ token draft-then-audit pass**, not streaming generation.
+
 ---
 
 Next: **[Runtime Control Vectors →](control_vectors.md)** · **[Hardware Sizing & Porting →](hardware_guide.md)**
