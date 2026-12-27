@@ -752,11 +752,10 @@ impl DeviceBuf {
                 (self.api.cu_memcpy_htod)(self.ptr, data.as_ptr() as *const c_void, data.len()),
                 "cuMemcpyHtoD",
             )?;
-            // CUDA driver stages <=64KB HtoD on stream 0 and returns early; sync stream 0 so
-            // non-blocking streams (`compute_stream`, `transfer_stream`) never race!
-            if data.len() <= 65_536 {
-                cu_check((self.api.cu_stream_synchronize)(std::ptr::null_mut()), "cuStreamSynchronize(0)")?;
-            }
+            // On WDDM/Blackwell, cuMemcpyHtoD stages buffers even >64KB (256KB-1MB+) into
+            // stream 0 pinned staging and returns early to CPU. Always sync stream 0 so
+            // CU_STREAM_NON_BLOCKING (`compute_stream`, `transfer_stream`) never races!
+            cu_check((self.api.cu_stream_synchronize)(std::ptr::null_mut()), "cuStreamSynchronize(0)")?;
             Ok(())
         }
     }
@@ -772,9 +771,7 @@ impl DeviceBuf {
                 ),
                 "cuMemcpyHtoD_at",
             )?;
-            if data.len() <= 65_536 {
-                cu_check((self.api.cu_stream_synchronize)(std::ptr::null_mut()), "cuStreamSynchronize(0)")?;
-            }
+            cu_check((self.api.cu_stream_synchronize)(std::ptr::null_mut()), "cuStreamSynchronize(0)")?;
             Ok(())
         }
     }

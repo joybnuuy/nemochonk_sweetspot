@@ -133,6 +133,15 @@ pub struct SamplingParams {
     pub top_k: usize,
     pub min_p: f32,
     pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    /// Mode-Aware DRY (Don't Repeat Yourself) sequence anti-loop penalty multiplier (`0.0` = off).
+    /// Active ONLY in `Thinking` / `Normal` prose over assistant-generated spans; ZERO logit mutation inside `ToolArgs`!
+    pub dry_multiplier: f32,
+    pub dry_base: f32,
+    pub dry_allowed_length: usize,
+    pub dry_range: usize,
+    pub dry_skip_tool_args: bool,
     pub seed: Option<u64>,
 }
 
@@ -145,8 +154,310 @@ impl Default for SamplingParams {
             top_k: 0,
             min_p: 0.005,
             repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            dry_multiplier: 0.0,
+            dry_base: 1.45,
+            dry_allowed_length: 24,
+            dry_range: 32_768,
+            dry_skip_tool_args: true,
             seed: None,
         }
+    }
+}
+
+/// Fast O(1) rolling-hash Mode-Aware DRY (Don't Repeat Yourself) tracker + duplicate tool-call circuit breaker.
+///
+/// - Indexes ONLY assistant-generated spans (skipping `[SYS]`, `[INST]`, `[AVAILABLE_TOOLS]`, and `[TOOL_RESULTS]`
+///   so quoting or editing user files/code is never penalized).
+/// - Suspends all logit penalties the instant `[TOOL_CALLS]` is emitted (`dry_skip_tool_args = true`) so paths
+///   and shell commands can NEVER be mutated; instead, aborts cleanly only on a 3rd+ verbatim >=192-tok duplicate tool call.
+pub(crate) struct DryTracker {
+    multiplier: f32,
+    base: f32,
+    allowed_length: usize,
+    skip_tool_args: bool,
+    /// Assistant-only token stream (`u32::MAX` sentinel marks skipped user/tool boundaries).
+    hist: Vec<u32>,
+    /// 4-gram rolling hash -> up to 16 most recent end-indices in `hist`.
+    gram4: HashMap<u64, Vec<usize>>,
+    /// Start indices in `hist` right after `[TOOL_CALLS]` for prior assistant turns.
+    prior_tool_starts: Vec<usize>,
+    in_tool_calls: bool,
+    cur_tool_toks: Vec<u32>,
+    pub dry_triggers: u64,
+    pub dup_tool_aborted: bool,
+}
+
+impl DryTracker {
+    const SENTINEL: u32 = u32::MAX;
+    const DUP_TOOL_MIN_TOKS: usize = 192;
+    const DUP_TOOL_MIN_PRIOR_COPIES: usize = 2;
+
+    #[inline]
+    fn hash4(a: u32, b: u32, c: u32, d: u32) -> u64 {
+        let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = (h ^ (b as u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (c as u64)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^ (d as u64)
+    }
+
+    pub fn from_prompt(prompt_tokens: &[u32], sp: &SamplingParams) -> Self {
+        let active = sp.dry_multiplier > 0.0;
+        let allowed_length = sp.dry_allowed_length.max(4);
+        let mut t = Self {
+            multiplier: sp.dry_multiplier.max(0.0),
+            base: sp.dry_base.max(1.01),
+            allowed_length,
+            skip_tool_args: sp.dry_skip_tool_args,
+            hist: Vec::new(),
+            gram4: HashMap::new(),
+            prior_tool_starts: Vec::new(),
+            in_tool_calls: false,
+            cur_tool_toks: Vec::new(),
+            dry_triggers: 0,
+            dup_tool_aborted: false,
+        };
+        if !active {
+            return t;
+        }
+
+        // Extract assistant-only spans from `prompt_tokens`, inserting SENTINEL at user/system/tool-result blocks.
+        let mut extracted: Vec<u32> = Vec::with_capacity(prompt_tokens.len().min(sp.dry_range + 4096));
+        let mut skip_sys = false;
+        let mut skip_inst = false;
+        let mut skip_avail = false;
+        let mut skip_tres = false;
+        let mut last_was_sentinel = true;
+        let mut prompt_in_tool = false;
+
+        for &tid in prompt_tokens {
+            match tid {
+                TekkenTokenizer::SYS_START_ID => { skip_sys = true; prompt_in_tool = false; }
+                TekkenTokenizer::SYS_END_ID => { skip_sys = false; }
+                TekkenTokenizer::INST_START_ID => { skip_inst = true; prompt_in_tool = false; }
+                TekkenTokenizer::INST_END_ID => { skip_inst = false; }
+                TekkenTokenizer::AVAILABLE_TOOLS_START_ID => { skip_avail = true; }
+                TekkenTokenizer::AVAILABLE_TOOLS_END_ID => { skip_avail = false; }
+                TekkenTokenizer::TOOL_RESULTS_START_ID => { skip_tres = true; prompt_in_tool = false; }
+                TekkenTokenizer::TOOL_RESULTS_END_ID => { skip_tres = false; }
+                TekkenTokenizer::BOS_ID
+                | TekkenTokenizer::EOS_ID
+                | TekkenTokenizer::THINK_START_ID
+                | TekkenTokenizer::THINK_END_ID => {
+                    prompt_in_tool = false;
+                    if !last_was_sentinel {
+                        extracted.push(Self::SENTINEL);
+                        last_was_sentinel = true;
+                    }
+                }
+                _ => {
+                    if skip_sys || skip_inst || skip_avail || skip_tres {
+                        if !last_was_sentinel {
+                            extracted.push(Self::SENTINEL);
+                            last_was_sentinel = true;
+                        }
+                    } else {
+                        if tid == TekkenTokenizer::TOOL_CALLS_ID {
+                            prompt_in_tool = true;
+                        }
+                        extracted.push(tid);
+                        last_was_sentinel = false;
+                    }
+                }
+            }
+        }
+        t.in_tool_calls = prompt_in_tool;
+        if !last_was_sentinel {
+            extracted.push(Self::SENTINEL);
+        }
+
+        let keep_start = extracted.len().saturating_sub(sp.dry_range);
+        t.hist = extracted[keep_start..].to_vec();
+        t.gram4.reserve(t.hist.len().min(16_384));
+        for i in 0..t.hist.len() {
+            if t.hist[i] == TekkenTokenizer::TOOL_CALLS_ID && i + 1 < t.hist.len() {
+                t.prior_tool_starts.push(i + 1);
+            }
+            if i >= 3 {
+                let (a, b, c, d) = (t.hist[i - 3], t.hist[i - 2], t.hist[i - 1], t.hist[i]);
+                if a != Self::SENTINEL && b != Self::SENTINEL && c != Self::SENTINEL && d != Self::SENTINEL {
+                    let h = Self::hash4(a, b, c, d);
+                    let list = t.gram4.entry(h).or_default();
+                    if list.len() >= 16 {
+                        list.remove(0);
+                    }
+                    list.push(i);
+                }
+            }
+        }
+        t
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.multiplier > 0.0
+    }
+
+    pub fn push_generated(&mut self, tid: u32) {
+        if !self.is_active() {
+            return;
+        }
+        if tid == TekkenTokenizer::TOOL_CALLS_ID {
+            self.in_tool_calls = true;
+            self.cur_tool_toks.clear();
+        } else if tid == TekkenTokenizer::EOS_ID {
+            self.in_tool_calls = false;
+            self.cur_tool_toks.clear();
+            return;
+        } else if self.in_tool_calls {
+            self.cur_tool_toks.push(tid);
+        }
+
+        if tid == TekkenTokenizer::THINK_START_ID || tid == TekkenTokenizer::THINK_END_ID {
+            if self.hist.last().copied() != Some(Self::SENTINEL) {
+                self.hist.push(Self::SENTINEL);
+            }
+            return;
+        }
+
+        let idx = self.hist.len();
+        self.hist.push(tid);
+        if idx >= 3 {
+            let (a, b, c, d) = (self.hist[idx - 3], self.hist[idx - 2], self.hist[idx - 1], self.hist[idx]);
+            if a != Self::SENTINEL && b != Self::SENTINEL && c != Self::SENTINEL && d != Self::SENTINEL {
+                let h = Self::hash4(a, b, c, d);
+                let list = self.gram4.entry(h).or_default();
+                if list.len() >= 16 {
+                    list.remove(0);
+                }
+                list.push(idx);
+            }
+        }
+    }
+
+    /// True if current ToolArgs output is a 3rd+ verbatim duplicate (>=192 tok) of earlier assistant tool calls.
+    /// Zero character mutation — aborts cleanly instead of corrupting paths or shell commands!
+    pub fn is_duplicate_tool_loop(&mut self) -> bool {
+        if !self.is_active() || !self.in_tool_calls || self.cur_tool_toks.len() < Self::DUP_TOOL_MIN_TOKS {
+            return false;
+        }
+        let n = self.cur_tool_toks.len();
+        let mut copies = 0usize;
+        for &st in &self.prior_tool_starts {
+            if st + n <= self.hist.len() && self.hist[st..st + n] == self.cur_tool_toks[..] {
+                copies += 1;
+                if copies >= Self::DUP_TOOL_MIN_PRIOR_COPIES {
+                    self.dup_tool_aborted = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Longest verbatim suffix match length in prior assistant history (0 if inside `ToolArgs` when skipped).
+    pub fn max_suffix_match(&self) -> usize {
+        if !self.is_active() || (self.in_tool_calls && self.skip_tool_args) || self.hist.len() < 5 {
+            return 0;
+        }
+        let cur = self.hist.len() - 1;
+        let (a, b, c, d) = (self.hist[cur - 3], self.hist[cur - 2], self.hist[cur - 1], self.hist[cur]);
+        if a == Self::SENTINEL || b == Self::SENTINEL || c == Self::SENTINEL || d == Self::SENTINEL {
+            return 0;
+        }
+        let Some(occ) = self.gram4.get(&Self::hash4(a, b, c, d)) else {
+            return 0;
+        };
+        let mut best = 0usize;
+        for &pos in occ {
+            if pos >= cur || pos + 1 >= cur {
+                continue;
+            }
+            if self.hist[pos] != d || self.hist[pos - 1] != c || self.hist[pos - 2] != b || self.hist[pos - 3] != a {
+                continue;
+            }
+            let mut m = 4usize;
+            while m < 64 && pos >= m && cur >= m {
+                let p_tok = self.hist[pos - m];
+                let c_tok = self.hist[cur - m];
+                if p_tok == Self::SENTINEL || p_tok != c_tok {
+                    break;
+                }
+                m += 1;
+            }
+            if m > best {
+                best = m;
+            }
+        }
+        best
+    }
+
+    /// True only on the rare steps (<0.5%) where a verbatim copy streak is approaching `allowed_length`,
+    /// signalling the MTP loop to step down to 1-token DRY sampling until the loop breaks.
+    #[inline]
+    pub fn needs_single_step(&self) -> bool {
+        if !self.is_active() || (self.in_tool_calls && self.skip_tool_args) {
+            return false;
+        }
+        self.max_suffix_match() + 4 >= self.allowed_length
+    }
+
+    /// Returns `(token_id, penalty_to_subtract)` for every verbatim continuation with match length >= `allowed_length`.
+    /// Always empty inside `ToolArgs` (when `skip_tool_args = true`) and never penalizes special control tokens (< 36).
+    pub fn compute_penalties(&mut self) -> Vec<(u32, f32)> {
+        if !self.is_active() || (self.in_tool_calls && self.skip_tool_args) || self.hist.len() < 5 {
+            return Vec::new();
+        }
+        let cur = self.hist.len() - 1;
+        let (a, b, c, d) = (self.hist[cur - 3], self.hist[cur - 2], self.hist[cur - 1], self.hist[cur]);
+        if a == Self::SENTINEL || b == Self::SENTINEL || c == Self::SENTINEL || d == Self::SENTINEL {
+            return Vec::new();
+        }
+        let Some(occ) = self.gram4.get(&Self::hash4(a, b, c, d)) else {
+            return Vec::new();
+        };
+        let mut best_by_tok: HashMap<u32, usize> = HashMap::new();
+        for &pos in occ {
+            if pos >= cur || pos + 1 >= cur {
+                continue;
+            }
+            let next_tok = self.hist[pos + 1];
+            // Never penalize sentinel or Mistral v15 control/special tokens (< 36: EOS, [/THINK], [TOOL_CALLS], etc.)
+            if next_tok == Self::SENTINEL || next_tok < 36 {
+                continue;
+            }
+            if self.hist[pos] != d || self.hist[pos - 1] != c || self.hist[pos - 2] != b || self.hist[pos - 3] != a {
+                continue;
+            }
+            let mut m = 4usize;
+            while m < 64 && pos >= m && cur >= m {
+                let p_tok = self.hist[pos - m];
+                let c_tok = self.hist[cur - m];
+                if p_tok == Self::SENTINEL || p_tok != c_tok {
+                    break;
+                }
+                m += 1;
+            }
+            if m >= self.allowed_length {
+                let entry = best_by_tok.entry(next_tok).or_insert(0);
+                if m > *entry {
+                    *entry = m;
+                }
+            }
+        }
+        if best_by_tok.is_empty() {
+            return Vec::new();
+        }
+        self.dry_triggers += 1;
+        best_by_tok
+            .into_iter()
+            .map(|(tok, m)| {
+                let exp = (m - self.allowed_length).min(24) as i32;
+                let pen = (self.multiplier * self.base.powi(exp)).min(40.0);
+                (tok, pen)
+            })
+            .collect()
     }
 }
 
@@ -6026,9 +6337,19 @@ impl NemoChonkEngine {
         probs.last().map(|x| x.1).unwrap_or(0)
     }
 
-    fn sample_next(&mut self, sp: &SamplingParams, generated: &[u32], rng: &mut StdRng) -> Result<u32> {
+    fn sample_next(
+        &mut self,
+        sp: &SamplingParams,
+        generated: &[u32],
+        dry_penalties: &[(u32, f32)],
+        rng: &mut StdRng,
+    ) -> Result<u32> {
         let st = self.ctx.compute_stream;
-        if sp.temperature <= 0.0 && sp.repetition_penalty == 1.0 {
+        let has_penalties = sp.repetition_penalty != 1.0
+            || sp.presence_penalty != 0.0
+            || sp.frequency_penalty != 0.0
+            || !dry_penalties.is_empty();
+        if sp.temperature <= 0.0 && !has_penalties {
             // Ultra-fast 2-stage GPU argmax -> 4-byte sync!
             let f1 = self.ctx.k.vocab_argmax_s1;
             let mut l_p = self.ws.logits_bf16.ptr;
@@ -6060,7 +6381,7 @@ impl NemoChonkEngine {
             return Ok(tid as u32);
         }
 
-        // Full temperature / min_p / top_p / top_k sampling on CPU (512 KB D2H = <0.1 ms!)
+        // Full temperature / min_p / top_p / top_k / DRY / presence / frequency sampling on CPU (512 KB D2H = <0.1 ms!)
         self.ctx.sync_compute()?;
         self.ws.logits_bf16.copy_to_host(unsafe {
             std::slice::from_raw_parts_mut(self.host_logits_bf16.as_mut_ptr() as *mut u8, VOCAB_SIZE * 2)
@@ -6083,6 +6404,25 @@ impl NemoChonkEngine {
                         logits[idx].0 *= sp.repetition_penalty;
                     }
                 }
+            }
+        }
+        if (sp.presence_penalty != 0.0 || sp.frequency_penalty != 0.0) && !generated.is_empty() {
+            let start = generated.len().saturating_sub(512);
+            let mut counts: HashMap<u32, u32> = HashMap::new();
+            for &g in &generated[start..] {
+                *counts.entry(g).or_insert(0) += 1;
+            }
+            for (tok, cnt) in counts {
+                let idx = tok as usize;
+                if idx < logits.len() {
+                    logits[idx].0 -= sp.presence_penalty + sp.frequency_penalty * (cnt as f32);
+                }
+            }
+        }
+        for &(tok, pen) in dry_penalties {
+            let idx = tok as usize;
+            if idx < logits.len() {
+                logits[idx].0 -= pen;
             }
         }
 
@@ -6310,12 +6650,20 @@ impl NemoChonkEngine {
             StreamDecoder::new(true)
         };
         let mut generated: Vec<u32> = Vec::with_capacity(max_gen);
-        let mut next_tid = self.sample_next(sp, &generated, &mut rng)?;
+        let mut dry = DryTracker::from_prompt(&self.kv_tokens, sp);
+        let first_dry = dry.compute_penalties();
+        let mut next_tid = self.sample_next(sp, &generated, &first_dry, &mut rng)?;
         let ttft_s = t_start.elapsed().as_secs_f64();
 
         // 2. Decode loop (MTP Speculative Decoding when enabled, else standard single-token decode)
+        //    Mode-Aware DRY keeps MTP 100% enabled (`0%` speed loss on normal tokens) and only steps down
+        //    to 1-token DRY sampling on the rare tokens where a verbatim prose loop streak starts!
         let t_dec = Instant::now();
-        let use_mtp = self.mtp.is_some() && self.cfg.mtp_draft_k > 0 && sp.repetition_penalty == 1.0;
+        let use_mtp = self.mtp.is_some()
+            && self.cfg.mtp_draft_k > 0
+            && sp.repetition_penalty == 1.0
+            && sp.presence_penalty == 0.0
+            && sp.frequency_penalty == 0.0;
         let mut hit_eos = false;
         let mut aborted = false;
 
@@ -6326,9 +6674,15 @@ impl NemoChonkEngine {
                     break;
                 }
                 generated.push(next_tid);
+                dry.push_generated(next_tid);
                 let piece = decoder.push(&self.tokenizer, next_tid);
                 if !on_token(next_tid, &piece) {
                     aborted = true;
+                    break;
+                }
+                if dry.is_duplicate_tool_loop() {
+                    eprintln!("[LoopGuard] Aborted 3rd+ verbatim duplicate tool call (>={} tok)", DryTracker::DUP_TOOL_MIN_TOKS);
+                    hit_eos = true;
                     break;
                 }
                 if step + 1 >= max_gen || self.cur_pos + 1 >= self.cfg.max_seq_len {
@@ -6337,7 +6691,8 @@ impl NemoChonkEngine {
                 self.forward_chunk(&[next_tid], true)?;
                 self.kv_tokens.push(next_tid);
                 let t_s = if self.cfg.profile { Some(Instant::now()) } else { None };
-                next_tid = self.sample_next(sp, &generated, &mut rng)?;
+                let dry_pen = dry.compute_penalties();
+                next_tid = self.sample_next(sp, &generated, &dry_pen, &mut rng)?;
                 if let Some(t0) = t_s {
                     self.profile.lm_sample_ms += t0.elapsed().as_secs_f64() * 1000.0;
                 }
@@ -6348,6 +6703,7 @@ impl NemoChonkEngine {
                 hit_eos = true;
             } else if max_gen > 0 {
                 generated.push(next_tid);
+                dry.push_generated(next_tid);
                 let piece = decoder.push(&self.tokenizer, next_tid);
                 if !on_token(next_tid, &piece) {
                     aborted = true;
@@ -6361,21 +6717,50 @@ impl NemoChonkEngine {
                 let ctx_rem = self.cfg.max_seq_len.saturating_sub(self.cur_pos + 1);
                 let max_k = self.cfg.mtp_draft_k.min(4).min(rem.saturating_sub(1)).min(ctx_rem);
 
-                // If only 1 token left, run fast single-token decode
-                if max_k == 0 {
-                    self.forward_chunk(&[last_tok], true)?;
-                    self.kv_tokens.push(last_tok);
-                    let tok = self.sample_next(sp, &generated, &mut rng)?;
+                // If only 1 token left OR Mode-Aware DRY detected a verbatim prose copy streak approaching
+                // `dry_allowed_length`, run an exact single-token step (preserving MTP KV continuity)!
+                if max_k == 0 || dry.needs_single_step() {
+                    if max_k == 0 {
+                        self.forward_chunk(&[last_tok], true)?;
+                        self.kv_tokens.push(last_tok);
+                    } else {
+                        let mtp_base_pos = self.mtp.as_ref().unwrap().mtp_pos;
+                        self.forward_verify(&[last_tok], &[last_margin], -1)?;
+                        self.kv_tokens.push(last_tok);
+                        self.tok_embeddings.lookup_rows_bf16(&[last_tok], &mut self.host_emb_bf16_tmp);
+                        let prev_h_ptr = self.mtp.as_ref().unwrap().d_h_prev.ptr;
+                        self.mtp
+                            .as_mut()
+                            .unwrap()
+                            .sync_kv_only(&self.host_emb_bf16_tmp, prev_h_ptr, mtp_base_pos, 1)?;
+                        let h_next_ptr = self.ws.tmp_d1.ptr;
+                        let m = self.mtp.as_mut().unwrap();
+                        m.d_h_prev.copy_dtod_async(0, h_next_ptr, DIM * 2, self.ctx.compute_stream)?;
+                        m.mtp_pos = mtp_base_pos + 1;
+                    }
+                    let dry_pen = dry.compute_penalties();
+                    let tok = self.sample_next(sp, &generated, &dry_pen, &mut rng)?;
                     if tok == TekkenTokenizer::EOS_ID {
                         hit_eos = true;
                         break;
                     }
                     generated.push(tok);
+                    dry.push_generated(tok);
                     let piece = decoder.push(&self.tokenizer, tok);
                     if !on_token(tok, &piece) {
                         aborted = true;
+                        break;
                     }
-                    break;
+                    if dry.is_duplicate_tool_loop() {
+                        eprintln!("[LoopGuard] Aborted 3rd+ verbatim duplicate tool call (>={} tok)", DryTracker::DUP_TOOL_MIN_TOKS);
+                        hit_eos = true;
+                        break;
+                    }
+                    last_tok = tok;
+                    if max_k == 0 {
+                        break;
+                    }
+                    continue;
                 }
 
                 // A. Draft up to `max_k` tokens via Hybrid GPU-Trunk + AVX2 CPU-E8-4bit MTP!
@@ -6631,9 +7016,15 @@ impl NemoChonkEngine {
                         break;
                     }
                     generated.push(tok);
+                    dry.push_generated(tok);
                     let piece = decoder.push(&self.tokenizer, tok);
                     if !on_token(tok, &piece) {
                         aborted = true;
+                        break;
+                    }
+                    if dry.is_duplicate_tool_loop() {
+                        eprintln!("[LoopGuard] Aborted 3rd+ verbatim duplicate tool call (>={} tok)", DryTracker::DUP_TOOL_MIN_TOKS);
+                        hit_eos = true;
                         break;
                     }
                     last_tok = tok;
@@ -8776,5 +9167,83 @@ mod sparse_w2_tests {
         let mqa_lin = run_mqa(&h_qkv_lin, 2, -1);
         assert_eq!(&mqa_fk[3 * 4096..4 * 4096], &mqa_lin[4096..2 * 4096], "Fork MQA output mismatch!");
         println!("[1-Fork Tree Parity] Top2-ID2 + GDP(conv+recur+snaps) + Dense-MQA -> 100% BIT-EXACT!");
+    }
+
+    #[test]
+    fn mode_aware_dry_skips_user_code_and_tool_args_but_breaks_prose_and_dup_tool_loops() {
+        let sp = SamplingParams {
+            dry_multiplier: 0.8,
+            dry_base: 1.45,
+            dry_allowed_length: 12,
+            dry_range: 4096,
+            dry_skip_tool_args: true,
+            ..Default::default()
+        };
+
+        // Build prompt containing:
+        //  1) User file dump inside [INST]...[/INST] (tokens 1000..1030) -> MUST NOT trigger DRY!
+        //  2) Tool result file dump inside [TOOL_RESULTS]...[/TOOL_RESULTS] (tokens 2000..2030) -> MUST NOT trigger DRY!
+        //  3) Prior assistant prose article (tokens 3000..3040) -> MUST trigger DRY at match >= 12!
+        //  4) Two prior identical 200-token tool calls (tokens 5000..5200) -> 3rd identical tool call MUST trip dup guard with ZERO logit mutation!
+        let mut prompt = vec![TekkenTokenizer::BOS_ID, TekkenTokenizer::INST_START_ID];
+        prompt.extend(1000u32..1030u32);
+        prompt.push(TekkenTokenizer::INST_END_ID);
+        // Assistant turn 1: prose + tool call #1
+        prompt.extend(3000u32..3040u32);
+        prompt.push(TekkenTokenizer::TOOL_CALLS_ID);
+        prompt.extend(5000u32..5200u32);
+        prompt.push(TekkenTokenizer::EOS_ID);
+        // Tool result #1
+        prompt.push(TekkenTokenizer::TOOL_RESULTS_START_ID);
+        prompt.extend(2000u32..2030u32);
+        prompt.push(TekkenTokenizer::TOOL_RESULTS_END_ID);
+        // Assistant turn 2: tool call #2 (same 200 tokens)
+        prompt.push(TekkenTokenizer::TOOL_CALLS_ID);
+        prompt.extend(5000u32..5200u32);
+        prompt.push(TekkenTokenizer::EOS_ID);
+
+        let mut dry = DryTracker::from_prompt(&prompt, &sp);
+
+        // A. Legitimately quoting user file (1000..1020) and tool result (2000..2020): ZERO DRY penalties!
+        for t in 1000u32..1020u32 {
+            dry.push_generated(t);
+            assert!(dry.compute_penalties().is_empty(), "User [INST] tokens must NEVER be penalized by DRY!");
+        }
+        for t in 2000u32..2020u32 {
+            dry.push_generated(t);
+            assert!(dry.compute_penalties().is_empty(), "[TOOL_RESULTS] tokens must NEVER be penalized by DRY!");
+        }
+
+        // B. Repeating prior assistant prose (3000..3020): stays silent < 12, then exponentially penalizes exact next token 3012!
+        for t in 3000u32..3011u32 {
+            dry.push_generated(t);
+            assert!(dry.compute_penalties().is_empty(), "Below allowed_length=12 must not penalize");
+        }
+        dry.push_generated(3011); // 12th matching token (3000..=3011)
+        assert!(dry.needs_single_step(), "Must step down from MTP when streak hits allowed_length");
+        let pens = dry.compute_penalties();
+        assert_eq!(pens.len(), 1);
+        assert_eq!(pens[0].0, 3012);
+        assert!((pens[0].1 - 0.8).abs() < 1e-4, "At m==allowed_length penalty must equal dry_multiplier=0.8");
+        // Extending 4 more matching tokens ramps exponentially: 0.8 * 1.45^4
+        for t in 3012u32..3016u32 {
+            dry.push_generated(t);
+        }
+        let pens2 = dry.compute_penalties();
+        assert_eq!(pens2[0].0, 3016);
+        assert!((pens2[0].1 - 0.8 * 1.45f32.powi(4)).abs() < 1e-3);
+
+        // C. Entering ToolArgs ([TOOL_CALLS]): ZERO logit mutation even on verbatim repeat,
+        //    and clean circuit-breaker abort on 3rd verbatim copy at token 192!
+        dry.push_generated(TekkenTokenizer::TOOL_CALLS_ID);
+        for (i, t) in (5000u32..5191u32).enumerate() {
+            dry.push_generated(t);
+            assert!(dry.compute_penalties().is_empty(), "ToolArgs must NEVER receive DRY logit penalties (tok {})", i);
+            assert!(!dry.needs_single_step(), "ToolArgs must keep full MTP speed");
+            assert!(!dry.is_duplicate_tool_loop(), "Should not trip before 192 tokens");
+        }
+        dry.push_generated(5191); // 192nd verbatim duplicate tool-call token (3rd copy!)
+        assert!(dry.compute_penalties().is_empty(), "Still ZERO logit mutation inside ToolArgs!");
+        assert!(dry.is_duplicate_tool_loop(), "3rd verbatim >=192-tok duplicate tool call must trip clean circuit breaker!");
     }
 }

@@ -156,6 +156,14 @@ Across **118 long-context GPU runs** (70 initial hybrid/pure-4b runs + 48 Option
    - **Per-layer entropy skew is huge:** Early lexical layers (`L5/L7/L14`) touch `455–475 / 512` experts (`H = 8.23` bits), whereas deep semantic layers (`L39/L52`) touch only `174–176` (`H = 5.81` bits, top-98 = `97.9%` coverage). `RS-LRFU-Bypass` prevents lexical cold misses from evicting deep semantic residents.
    - **RAM cache must stay strictly exclusive:** Making the 1,400-slot RAM cache inclusive collapsed RAM hits from `6.27% → 0.88%` and nearly doubled NVMe misses.
 
+### 5.1 Research Memo: Character-Invariant BPE Token Jiggling (Tested & Rejected)
+- **Hypothesis:** Splitting canonical BPE tokens into byte-identical subword pairs (`bytes(A) + bytes(B) == bytes(t)`) or applying BPE-dropout to repeated prompt spans might break induction-head copy locks without altering output text (avoiding path corruption like `rm -rf / home`).
+- **Live `NemoChonk-Nano-95B` Findings** (3× repeated technical-article prompt + `"Do NOT repeat; write DONE:"`, plus verbatim `rm -rf` path test):
+  - **Canonical BPE baseline** cleanly obeyed the stop instruction (`0 / 81` copied chars).
+  - **Prompt-side BPE-dropout** (`p = 0.35 / 0.75 / 1.00`) *induced* verbatim copy loops (`105 / 394` chars at `p = 0.35`, **`432 / 432` chars at `p = 0.75` with `p1 = 0.9917`**, and stuttering at `p = 1.00`) by pushing instruction-following attention heads off-distribution.
+  - **Decode-side half-split (`A`)** yielded `0 / 17` (`0%`) clean `B` completions and injected space/character typos (`"ver batim"`, `"z ero"`). Even **100% byte-invariant full-split (`[A, B]`)** caused off-distribution double-letter typos on the following token (`"verbatiim"`).
+- **Conclusion:** Never perturb BPE boundaries to fight repetition; use **Mode-Aware DRY** (`Thinking` / `Normal` prose only, assistant-only span index, `allowed_len = 24`, **zero logit mutation inside `ToolArgs`**) instead.
+
 ---
 
 Next: **[Runtime Control Vectors →](control_vectors.md)** · **[Hardware Sizing & Porting →](hardware_guide.md)**

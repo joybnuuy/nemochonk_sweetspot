@@ -754,6 +754,7 @@ impl MqaLayerKv {
 
     /// Rewind logical KV state to `target_len` (for prefix checkpoint restore!).
     pub fn rewind_to(&mut self, target_len: usize) -> Result<()> {
+        let full_pages = target_len / KV_PAGE_TOKENS;
         let keep_pages = (target_len + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
         let to_drop: Vec<usize> = self
             .archived
@@ -841,6 +842,18 @@ impl MqaLayerKv {
                     self.hot_slot_page[slot] = pid as i32;
                 }
             }
+        }
+
+        // Critical: if `target_len` lands mid-page (`full_pages < keep_pages`), its prefix is now safely
+        // restored in `k_hot`, while its tail (`target_len % 256 .. 256`) will be overwritten on the next
+        // prefill/decode! Drop any stale archived copy of `full_pages` so future hot-ring eviction archives
+        // the freshly written page instead of keeping the stale pre-rewind archive entry.
+        if full_pages < keep_pages {
+            if let Some(PageLoc::Ram(p)) = self.archived.remove(&full_pages) {
+                self.swap.note_ram_free(p.byte_size());
+            }
+            self.ram_splitzip_order.retain(|&pid| pid != full_pages);
+            self.ram_fp8_order.retain(|&pid| pid != full_pages);
         }
         Ok(())
     }
@@ -2264,5 +2277,59 @@ mod tests {
             "Expected >= 90% top-64 recall in top-12.5% blocks, got {}/64",
             top64_hits
         );
+    }
+
+    #[test]
+    fn rewind_to_drops_stale_partial_boundary_page() {
+        let cache_dir = std::path::PathBuf::from(".cuda_cache");
+        let ctx = match crate::cuda::CudaContext::new(0, include_str!("../kernels/sm120_kernels.cu"), &cache_dir) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let swap = KvSwapPool::new(256);
+        let mut kv = MqaLayerKv::new(ctx, swap).unwrap();
+
+        // Populate 65 pages (0..=64) so page 0 is evicted & archived into RAM with sentinel 0x3F80 (1.0 bf16).
+        let old_k_page = vec![0x3F80u16; KV_PAGE_TOKENS * KV_HEAD_DIM];
+        let old_v_page = vec![0x38u8; KV_PAGE_TOKENS * KV_HEAD_DIM];
+        let old_s_page = vec![0x3C00u16; KV_PAGE_TOKENS * KV_V_GROUPS];
+        kv.prepare_hot_write(0, KV_PAGE_TOKENS).unwrap();
+        let old_k_bytes = unsafe {
+            std::slice::from_raw_parts(old_k_page.as_ptr() as *const u8, old_k_page.len() * 2)
+        };
+        let old_s_bytes = unsafe {
+            std::slice::from_raw_parts(old_s_page.as_ptr() as *const u8, old_s_page.len() * 2)
+        };
+        kv.k_hot.copy_from_host_at(0, old_k_bytes).unwrap();
+        kv.v_hot_fp8.copy_from_host_at(0, &old_v_page).unwrap();
+        kv.v_hot_sc.copy_from_host_at(0, old_s_bytes).unwrap();
+        // Force page 0 eviction by writing page 64 (same hot slot 0)
+        kv.prepare_hot_write(HOT_KV_PAGES * KV_PAGE_TOKENS, KV_PAGE_TOKENS).unwrap();
+        assert!(kv.archived.contains_key(&0), "Page 0 must be archived after hot ring wrap");
+
+        // Rewind mid-page into page 0 (target_len = 100): prefix 0..100 must restore into k_hot,
+        // AND stale archived page 0 must be dropped so overwriting 100..256 re-archives fresh data!
+        kv.rewind_to(100).unwrap();
+        assert_eq!(kv.hot_slot_page[0], 0, "Page 0 must be resident in hot slot 0 after rewind");
+        assert!(!kv.archived.contains_key(&0), "Stale archived partial boundary page 0 must be dropped");
+
+        // Overwrite tail [100..256) in hot slot 0 with sentinel 0x4000 (2.0 bf16), then evict page 0 again
+        let new_tail = vec![0x4000u16; (KV_PAGE_TOKENS - 100) * KV_HEAD_DIM];
+        let new_tail_bytes = unsafe {
+            std::slice::from_raw_parts(new_tail.as_ptr() as *const u8, new_tail.len() * 2)
+        };
+        kv.k_hot.copy_from_host_at(100 * KV_HEAD_DIM * 2, new_tail_bytes).unwrap();
+        kv.prepare_hot_write(HOT_KV_PAGES * KV_PAGE_TOKENS, KV_PAGE_TOKENS).unwrap();
+        assert!(kv.archived.contains_key(&0), "Updated page 0 must re-archive on next eviction");
+
+        // Verify prefix [0..100) stayed 0x3F80 and overwritten tail [100..256) became 0x4000!
+        let mut unpacked = vec![0u16; KV_PAGE_TOKENS * KV_HEAD_DIM];
+        match kv.archived.get(&0).unwrap() {
+            PageLoc::Ram(p) => p.k.decompress_full(&mut unpacked),
+            _ => panic!("Expected page 0 in RAM archive"),
+        }
+        assert_eq!(unpacked[99 * KV_HEAD_DIM], 0x3F80, "Prefix token 99 must preserve pre-rewind K");
+        assert_eq!(unpacked[100 * KV_HEAD_DIM], 0x4000, "Tail token 100 must reflect post-rewind K");
+        assert_eq!(unpacked[255 * KV_HEAD_DIM], 0x4000, "Tail token 255 must reflect post-rewind K");
     }
 }

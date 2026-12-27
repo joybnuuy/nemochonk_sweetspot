@@ -368,6 +368,7 @@ fn main() -> Result<()> {
                 min_p,
                 repetition_penalty: rep_penalty,
                 seed,
+                ..Default::default()
             };
 
             let (ids, img_embeds_map, img_sigs) = if !image.is_empty() {

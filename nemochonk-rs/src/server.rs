@@ -129,6 +129,16 @@ struct ChatReq {
     #[serde(default)]
     repetition_penalty: Option<f32>,
     #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    dry_multiplier: Option<f32>,
+    #[serde(default)]
+    dry_base: Option<f32>,
+    #[serde(default)]
+    dry_allowed_length: Option<usize>,
+    #[serde(default)]
     stop: Option<Value>,
     #[serde(default)]
     stream: Option<bool>,
@@ -1285,6 +1295,15 @@ pub fn run_server(
                 top_k: parsed.top_k.unwrap_or(0),
                 min_p: parsed.min_p.unwrap_or(0.005),
                 repetition_penalty: parsed.repetition_penalty.unwrap_or(1.0),
+                presence_penalty: parsed.presence_penalty.unwrap_or(0.0),
+                frequency_penalty: parsed.frequency_penalty.unwrap_or(0.0),
+                // Mode-Aware DRY enabled by default in serve mode (`Thinking`/`Normal` prose only,
+                // assistant-only spans, ZERO logit mutation inside `ToolArgs`!)
+                dry_multiplier: parsed.dry_multiplier.unwrap_or(0.8),
+                dry_base: parsed.dry_base.unwrap_or(1.45),
+                dry_allowed_length: parsed.dry_allowed_length.unwrap_or(24),
+                dry_range: 32_768,
+                dry_skip_tool_args: true,
                 seed: parsed.seed,
             };
             let stop_seqs = extract_stop_seqs(parsed.stop);
