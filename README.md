@@ -128,14 +128,12 @@ Live decode sweep (`nemochonk.exe bench-ctx`) comparing our v1–v3 1M stack aga
 
 ---
 
-## Research Paper Included (`paper/`)
+## Research Papers Included (`paper/`)
 
-**[Fermi-Dirac Occupancy Calibration for Cross-Layer Mixture-of-Experts Prefetching (PDF)](paper/main.pdf)** · [Markdown](paper/fermi_dirac_moe_prefetch.md) · [LaTeX](paper/main.tex) · [BibTeX](paper/references.bib)
-
-Evaluated on **20,832 held-out decode routing events** from Mistral 5 Nano (`L=28, N=512, K=10`) plus 1-layer lookahead traces:
-- Shows Top-$K$ expert inclusion obeys **Pauli exclusion** ($n_i \in \{0,1\}, \sum_i n_i = K$), making **Fermi-Dirac statistics** — not scaled softmax — the canonical probability calibration law for global cross-layer I/O budgeting.
-- $O(N)$ Grand-Canonical solver matches exact $O(NK)$ Canonical $Z_{10}$ DP marginals to **`mean |Δp| = 2.0–2.5 × 10⁻⁴`** across 7,168 exact evaluations (`<5 µs` online).
-- Cuts Bernoulli cross-entropy by **`-1.76` to `-3.21 nats`** on temporal/EMA (`-20%` to `-54%` ECE) and **`-7.0 nats`** on 1-layer lookahead, boosts tight-budget (`B=70`) cross-layer recall by **`+34–37%` relative**, and lowers exact-routing NVMe stall by **`30–42%`** with zero head-of-line blocking.
+1. **[Fermi-Dirac Occupancy Calibration for Cross-Layer Mixture-of-Experts Prefetching (PDF)](paper/main.pdf)** · [Markdown](paper/fermi_dirac_moe_prefetch.md) · [LaTeX](paper/main.tex) · [BibTeX](paper/references.bib)
+   - Evaluated on **20,832 held-out decode routing events** from Mistral 5 Nano (`L=28, N=512, K=10`) plus 1-layer lookahead traces: derives the Fermi-Dirac Pauli-exclusion calibration law, matches exact $O(NK)$ Canonical $Z_{10}$ DP to **`2.0–2.5 × 10⁻⁴`** in $O(N)$ (`<5 µs`), cuts BCE by `-1.76` to `-7.0` nats, and lowers exact-routing NVMe stall by **`30–42%`**.
+2. **[Dynamic On-GPU Eviction Requantization for Consumer-GPU Offloaded Mixture-of-Experts Inference (PDF)](paper/eviction_requant.pdf)** · [LaTeX](paper/eviction_requant.tex) · [HTML Preview](paper/eviction_requant.html)
+   - Diagnoses why static dual-file 4b/2b MoE caches fail (`50.3–52.9%` tail-to-core rank inversion, `849–940` wasted SSD upgrade reads, `6.27% → 0.88%` inclusive RAM collapse) and introduces zero-calibration warp-register `FWHT-32` + asymmetric `2D-Abs8` (`2.16 MiB`, `76 µs`, `12.37 dB`) / `Q2` (`1.97 MiB`, `65 µs`) on-GPU eviction requantization + exclusive dynamic RAM — matching `49.9 GB` `UD-Q3_K_XL` fidelity (`KL = 0.0097`) inside `16+16 GB` at `37–53 tok/s` (`0.7K → 361.5K` field logs).
 
 Reproduce the paper HTML preview directly from the checked-in results JSON:
 ```powershell

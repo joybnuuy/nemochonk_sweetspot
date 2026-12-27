@@ -1,0 +1,169 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=green!45!black,
+  urlcolor=blue!60!black
+}
+
+\newtheorem{proposition}{Proposition}
+
+\title{\textbf{Dynamic On-GPU Eviction Requantization for Consumer-GPU\\Offloaded Mixture-of-Experts Inference}}
+\author{Joey Benelli\\
+\small Independent Researcher\\
+\small \texttt{https://github.com/joybnuuy/nemochonk-sweetspot}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Offloaded Mixture-of-Experts (MoE) inference on memory-constrained consumer GPUs faces a sharp capacity--fidelity dilemma: uniform 4-bit expert caching under-utilizes limited VRAM and stalls on PCIe/NVMe misses, whereas static sub-3-bit quantization degrades tail logits globally or---in dual-file static 4-bit/2-bit caches---triggers expensive SSD upgrade storms whenever previously cold experts promote into core router ranks. Across 358,120 real coding-agent expert accesses on Mistral~5 Nano (\texttt{NemoChonk-Nano-95B-A7B-Preview}, 95.2B total / 6.7B active parameters, $L=28$ MoE layers, $N=512$ experts, $K=10$), we observe that $50.3\text{--}52.9\%$ of tail-ranked experts later jump into top-3 core ranks, while $97.3\text{--}97.6\%$ of decode experts are already visited during prefill.
+
+We introduce \textbf{Dynamic On-GPU Eviction Requantization}, a zero-calibration, single-file hierarchical compression scheme that eliminates static sub-4-bit disk stores entirely. All cold experts reside on NVMe in a single lossless GPU-rANS \texttt{MXFP4} archive ($35.65$\,GiB) and always admit into a \emph{Hot 4-bit MXFP4 VRAM slab}. Only upon eviction from the hot tier does an asynchronous CUDA stream requantize the victim expert in-place on GPU ($64.7\text{--}76.0\,\mu\text{s}$) via warp-register 32-point Fast Walsh-Hadamard Rotation (\texttt{FWHT-32}) and closed-form least-squares group scaling into an \emph{asymmetric Warm Sub-Q3 VRAM slab}: 3-bit Lloyd-Max \texttt{W1} paired with either a 2D 8-centroid abs-codebook \texttt{2D-Abs8} \texttt{W2} ($2.16$\,MiB/expert, $2.875$\,eff.\ bpw, $12.37$\,dB SQNR) or zero-shuffle bit-planar \texttt{Q2} \texttt{W2} ($1.97$\,MiB/expert, $2.625$\,eff.\ bpw). Warm victims stream over full-duplex asynchronous D2H into a strictly exclusive, dynamically trimmed host RAM pool ($6$\,GB floor, $2,653\text{--}2,906+$ warm slots).
+
+Implemented in native Rust and Blackwell SM~12.0 CUDA (\texttt{nemochonk-rs}) on a single RTX~5060~Ti 16\,GB over OCuLink (PCIe~4.0~x4) with 16\,GB host RAM, our default \texttt{Balanced} (\texttt{2D-Abs8}) hierarchy expands expert VRAM capacity from $\sim 3,250$ to $3,950$ slots ($4,655$ in \texttt{Max Speed}) with $0$\,GB extra disk and $0$ SSD upgrade reads. Across a 4-domain evaluation suite (Code, Math, 8-language Multilingual, 64K Long Context), \texttt{Balanced} achieves mean $\mathrm{KL} = 0.0097$~nats ($97.4\%$ Top-1, $100.0\%$ Top-5, $99.93\%$ \texttt{min\_p} mass kept)---matching offline $49.9$\,GB \texttt{UD-Q3\_K\_XL} GGUF fidelity inside $16+16$\,GB---while sustaining $37\text{--}44$\,tok/s (\texttt{Balanced}) and $45\text{--}53$\,tok/s (\texttt{Max Speed}) in multi-turn coding and a flat $35\text{--}43$\,tok/s median across $0.7\text{K}\to 256\text{K}$ context ($145.6\text{K}$ real generated tokens, peaking $56.6$\,tok/s at $243.6\text{K}$).
+\end{abstract}
+
+\section{Introduction}
+Large sparse Mixture-of-Experts (MoE) language models decouple total parameter capacity from per-token FLOPs, yet their aggregate weight footprint still far exceeds consumer GPU memory. Mistral~5 Nano (\texttt{NemoChonk-Nano-95B-A7B-Preview}) contains $95.2$\,B parameters across $L=28$ Shortcut LatentMoE layers ($N=512$ routed experts per layer, $K=10$ active, latent width $d_{\text{lat}}=768$, intermediate width $d_{\text{hid}}=4096$, \texttt{clamped\_relu2} activation), consuming $35.65$\,GiB in lossless GPU-rANS \texttt{MXFP4} alongside a $3.94$\,GiB \texttt{MXFP8} dense trunk. On a $16$\,GB GPU ($\approx 10.86$\,GB available for routed experts after trunk, KV cache, and CUDA workspaces), only $\sim 22.7\%$ of the $14,336$ experts fit in native 4-bit VRAM.
+
+Two conventional strategies attempt to close this gap:
+\begin{enumerate}
+  \item \textbf{Uniform static low-bit quantization.} Compressing all experts offline to $2\text{--}3$\,bpw (e.g., \texttt{IQ2\_XXS}, \texttt{Q2\_K\_XL}, or \texttt{IQ3\_XXS}) inflates KL divergence by $4\text{--}24\times$ ($0.042\text{--}0.229$~nats) because the heaviest-weighted Top-3 core experts suffer permanent quantization distortion on every token.
+  \item \textbf{Dual-file static mixed-precision caching.} Maintaining both a 4-bit archive and a static 2-bit companion file on NVMe (e.g., offline \texttt{E8P-512}, $+22.7$\,GB SSD) and routing tail ranks to the 2-bit slab fails under real autoregressive dynamics: router rank assignments are highly non-stationary.
+\end{enumerate}
+
+We resolve both failure modes by inverting \emph{where} and \emph{when} sub-4-bit quantization happens. Rather than quantizing experts statically on disk before inference, we quantize them \textbf{dynamically on-GPU at cache eviction time}. Every newly fetched expert executes in exact native 4-bit \texttt{MXFP4} while hot. When our cache replacement policy evicts a cooling 4-bit victim, an asynchronous CUDA stream applies a warp-register 32-point Hadamard rotation and optimal least-squares quantization into a compact warm VRAM slab in $64.7\text{--}76.0\,\mu\text{s}$---completely hidden behind compute.
+
+Our contributions are:
+\begin{itemize}
+  \item \textbf{Empirical diagnosis of dual-file failure:} Across 118 long-context ablation runs and 358,120 real coding expert accesses, we quantify $50.3\text{--}52.9\%$ tail-to-core rank inversion, $97.3\text{--}97.6\%$ prefill-to-decode overlap, severe per-layer entropy skew ($H \in [5.81, 8.23]$~bits), and inclusive-vs-exclusive RAM cache collapse ($6.27\% \to 0.88\%$ hit rate).
+  \item \textbf{Asymmetric sub-Q3 eviction formats (\texttt{2D-Abs8}, \texttt{Q2}, \texttt{Q3-LM}):} Exploiting \texttt{clamped\_relu2} pre-activation sensitivity, we retain 3-bit Lloyd-Max \texttt{W1} while compressing post-activation \texttt{W2} via a novel 8-centroid 2D abs-codebook (\texttt{2D-Abs8}, $2.50$\,bpw \texttt{W2}, $12.37$\,dB SQNR) or bit-planar \texttt{Q2} ($2.00$\,bpw \texttt{W2}), achieving $2.6\times$ lower MSE than offline \texttt{E8P-512} with $0$\,GB extra disk.
+  \item \textbf{Blackwell SM~12.0 zero-SMEM kernels \& exclusive dynamic RAM:} We fuse register-only \texttt{FWHT-32} eviction, full-warp $2\times$ SIMD centroid search with \texttt{REDUX.SYNC.OR}, hardware \texttt{\_\_byte\_perm} (\texttt{PRMT}) zero-SMEM \texttt{Q3} \texttt{W1} decode ($212.5$\,GB/s), 32-lane warp-register \texttt{SHFL.IDX} signed LUT + Warp-Split sparse \texttt{W2} decode ($2.41\text{--}2.97\,\mu\text{s}$/expert), and a full-duplex exclusive warm-victim RAM tier trimmed via Win32 \texttt{VirtualFree}.
+  \item \textbf{End-to-end fidelity \& field validation:} On a 4-domain Unsloth-protocol suite and $145.6\text{K}$ real generated OpenCode tokens ($0.7\text{K}\to 361.5\text{K}$ context), dynamic eviction requantization delivers \texttt{UD-Q3\_K\_XL}-grade fidelity ($\mathrm{KL}=0.0097$) at $37\text{--}53$\,tok/s on a single $16$\,GB OCuLink GPU.
+\end{itemize}
+
+\section{Why Static Dual-File Offloading Fails}
+Before designing dynamic eviction requantization, we conducted a 118-run controlled sweep on real 4K ($133,700$ accesses) and 8K ($224,420$ accesses) Rust/CUDA OpenCode sessions comparing pure 4-bit caching against a dual-file static 4-bit \texttt{MXFP4} + 2-bit \texttt{E8P-512} hierarchy. Four structural trace properties explain why static dual-file designs are strictly dominated:
+
+\begin{enumerate}
+  \item \textbf{Rank Instability ($50.3\text{--}52.9\%$).} Of experts initially fetched into the 2-bit tier at tail ranks ($r \ge 4$), more than half subsequently appear in core top-3 ranks within the same session. Under rank-gated policies (\texttt{wild}, upgrade threshold $8$), this triggers $849\text{--}940$ secondary 4-bit SSD upgrade reads per session ($2.6\text{--}3.0$\,GB of redundant NVMe traffic), burning $1.5\times$ I/O per promoted expert while still suffering $\mathrm{KL} = 0.0150\text{--}0.0166$~nats.
+  \item \textbf{Prefill-to-Decode Overlap ($97.3\text{--}97.6\%$).} Almost every expert needed during autoregressive decode is already activated during prompt prefill. Static 2-bit caches start decode with an empty 2-bit slab after Layer-Major 4-bit prefill, whereas eviction requantization naturally populates the warm sub-Q3 VRAM and RAM tiers as prefill sweeps each layer.
+  \item \textbf{Extreme Cross-Layer Entropy Skew.} Early lexical layers (\texttt{L5/L7/L14}) touch $455\text{--}475 / 512$ experts ($H = 8.23$~bits), while deep semantic layers (\texttt{L39/L52}) concentrate on $174\text{--}176 / 512$ ($H = 5.81$~bits; top-98 experts cover $97.9\%$ of activations). Global FIFO/LRU replacement lets one-hit lexical misses evict ultra-hot semantic residents.
+  \item \textbf{RAM Inclusivity Collapse.} Configuring the host RAM cache as inclusive (duplicating hot VRAM experts) collapsed RAM hit rate from $6.27\%$ to $0.88\%$ and nearly doubled NVMe misses. A strictly \emph{exclusive} warm-victim RAM tier maximizes unique expert coverage across VRAM + RAM.
+\end{enumerate}
+
+\section{Dynamic On-GPU Eviction Requantization}
+\subsection{Asymmetric \texttt{W1}/\texttt{W2} Sensitivity in LatentMoE}
+Each routed expert in \texttt{NemoChonk-Nano-95B} computes $y = W_2\,\phi(W_1 x)$ with $W_1 \in \mathbb{R}^{4096 \times 768}$, $W_2 \in \mathbb{R}^{768 \times 4096}$, and $\phi(z) = \min(\max(z, 0)^2, c_{\max})$ (\texttt{clamped\_relu2}). Quantization noise $\delta W_1$ perturbs pre-activations before the nonlinear threshold $\phi(\cdot)$, both flipping neuron sparsity masks and amplifying quadratically through $z^2$. By contrast, $\delta W_2$ acts linearly on the sparse subset of active post-$\phi$ neurons. Consequently, retaining 3-bit Lloyd-Max precision for $W_1$ while compressing $W_2$ asymmetrically to $2.50$\,bpw (\texttt{2D-Abs8}) or $2.00$\,bpw (\texttt{Q2}) preserves most of the 3-bit logit fidelity while shrinking total expert slot footprint by $32.4\text{--}38.2\%$ relative to unpacked \texttt{MXFP4} ($3.1875$\,MiB).
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Expert Tier Format} & \textbf{W1 / W2 bpw} & \textbf{Bytes / Expert} & \textbf{Eff.\ bpw} & \textbf{W2 SQNR} & \textbf{Evict / Decode ($M{=}4$)} \\
+\midrule
+Native \texttt{MXFP4} (Hot VRAM) & $4.00 / 4.00$ & $3,342,336$ ($3.19$\,MiB) & $4.250$ & Ref & — / $1.85\,\mu\text{s}$ \\
+\texttt{Q3-LM} (Fidelity Warm) & $3.00 / 3.00$ & $2,457,600$ ($2.34$\,MiB) & $3.125$ & $14.68$\,dB & $85.0\,\mu\text{s}$ / $2.92\,\mu\text{s}$ \\
+\textbf{\texttt{2D-Abs8} (Balanced Warm)} & $\mathbf{3.00 / 2.50}$ & $\mathbf{2,260,992}$ ($\mathbf{2.16}$\,\textbf{MiB}) & $\mathbf{2.875}$ & $\mathbf{12.37}$\,\textbf{dB} & $\mathbf{76.0\,\mu\text{s}}$ / $\mathbf{2.97\,\mu\text{s}}$ \\
+\textbf{\texttt{Q2} Bit-Planar (Max Speed)} & $\mathbf{3.00 / 2.00}$ & $\mathbf{2,064,384}$ ($\mathbf{1.97}$\,\textbf{MiB}) & $\mathbf{2.625}$ & $10.9$\,dB & $\mathbf{64.7\,\mu\text{s}}$ / $\mathbf{2.41\,\mu\text{s}}$ \\
+\midrule
+\textit{Offline \texttt{E8P-512} (Dropped)} & \textit{$2.00 / 2.00$} & \textit{$1,671,168$ (+22.7\,GB SSD)} & \textit{$2.125$} & \textit{$10.49$\,dB} & \textit{$17,930\,\mu\text{s}$ (offline)} \\
+\bottomrule
+\end{tabular}
+\caption{Per-expert storage geometry ($d_{\text{lat}}=768, d_{\text{hid}}=4096, g=128$ FP16 scales), W2 signal-to-quantization-noise ratio, and measured RTX~5060~Ti (SM~12.0) async eviction and $M=4$ W2 decode latency.}
+\label{tab:formats}
+\end{table}
+
+\subsection{Zero-Calibration Warp-Register \texttt{FWHT-32} & Exact Least-Squares Scaling}
+When a 4-bit victim slot $v$ is evicted from the Hot \texttt{MXFP4} slab, the runtime enqueues an asynchronous eviction kernel on \texttt{transfer\_stream} using a pre-allocated 128-entry \texttt{CudaEvent} ring (zero \texttt{cuEventCreate} overhead). Each warp processes contiguous rows with zero shared memory and zero inter-warp barriers:
+\begin{enumerate}
+  \item \textbf{Hardware E2M1 unpack:} Decodes packed \texttt{MXFP4} nibble pairs via Blackwell \texttt{cvt.rn.f16x2.e2m1x2} scaled by the per-32 \texttt{E8M0} exponent.
+  \item \textbf{Online \texttt{FWHT-32} rotation:} Applies an orthonormal 32-point Walsh-Hadamard transform $h = \frac{1}{\sqrt{32}} H_{32} w$ in 5 warp-shuffle stages (\texttt{\_\_shfl\_xor\_sync}), Gaussianizing weight outliers on the fly without any offline calibration dataset (adapting QuIP\#/QuaRot incoherence~\cite{quipsharp,quarot} to the online cache-eviction path).
+  \item \textbf{Group RMS normalization & optimal centroid projection ($g=128$):} Computes $\text{rms}_g = \sqrt{\frac{1}{128}\sum_{m=1}^{128} h_m^2}$ via warp reduction, projects normalized coordinates $u_m = h_m / \text{rms}_g$ onto the format codebook $q_m$, and computes the exact least-squares FP16 group scale:
+  \begin{equation}
+    s_{\text{opt}} = \frac{\sum_{m=1}^{128} h_m q_m}{\sum_{m=1}^{128} q_m^2 + \varepsilon}.
+    \label{eq:lsq}
+  \end{equation}
+\end{enumerate}
+
+\subsection{The \texttt{2D-Abs8} Signed-Pair Codebook & SM~12.0 Decode Kernels}
+Scalar 2-bit quantization wastes radial symmetry on post-Hadamard Gaussian pairs $(u_{2k}, u_{2k+1}) \sim \mathcal{N}(0, I_2)$. \texttt{2D-Abs8} factors out the two sign bits $(\text{sgn}_0, \text{sgn}_1)$ and quantizes the positive-quadrant magnitude pair $(|u_{2k}|, |u_{2k+1}|) \in \mathbb{R}_+^2$ onto an optimal 8-centroid 2D codebook $\mathcal{C}_{\text{2D8}} = \{(c_{r,0}, c_{r,1})\}_{r=0}^7$ ($2\text{ sign bits} + 3\text{ index bits} = 5\text{ bits} / 2\text{ weights} = 2.50$\,bpw):
+\[
+  \mathcal{C}_{\text{2D8}} = \big\{
+  (1.792, 1.620), (0.374, 1.455), (1.062, 0.324), (0.656, 2.251),
+  (1.090, 1.056), (0.335, 0.255), (0.354, 0.799), (1.990, 0.485)
+  \big\}.
+\]
+\paragraph{Full-Warp $2\times$ SIMD Encoding ($76.0\,\mu\text{s}$).} Even warp lanes evaluate centroids $c \in \{0..3\}$ while odd lanes evaluate $c \in \{4..7\}$ via precomputed half-norm FFMA scores $a_0 c_0 + a_1 c_1 - \tfrac{1}{2}(c_0^2 + c_1^2)$, exchanging winners across pairs in 1 butterfly shuffle and bit-packing 16 pair indices via Blackwell \texttt{REDUX.SYNC.OR} ($131.6 \to 76.0\,\mu\text{s}$, $1.73\times$ speedup).
+
+\paragraph{Zero-SMEM Decode Kernels.}
+For \texttt{Q3} \texttt{W1}, the 8-entry FP16 Lloyd-Max codebook is packed into two 32-bit immediate constants (\texttt{0x4E600CD8}, \texttt{0x403D3A33}) and decoded directly in registers via SM~12.0 \texttt{\_\_byte\_perm} (\texttt{PRMT}) with coalesced SOA loads ($5.78\,\mu\text{s}$/exp, $212.5$\,GB/s at $M=4$). For \texttt{2D-Abs8} \texttt{W2}, contiguous 3-bit pair packing requires just 3 warp-uniform \texttt{u32} loads and 1 funnel shift per chunk, decoded through a \textbf{32-lane warp-register signed LUT} (1 \texttt{SHFL.IDX}, zero shared memory) inside a \textbf{Warp-Split $(24, U, 1)$ Sparse W2} grid that distributes active post-\texttt{clamped\_relu2} neurons across 24 warps ($4.85 \to 2.97\,\mu\text{s}$/exp, $1.63\times$; \texttt{Q2} reaches $2.41\,\mu\text{s}$/exp).
+
+\section{Three-Tier Hierarchy, Two-Tier \texttt{RS-LRFU-Bypass} & Exclusive Dynamic RAM}
+Hot 4-bit VRAM, Warm Sub-Q3 VRAM, and Warm Exclusive Host RAM form a strictly disjoint 3-tier hierarchy ($0$ duplicated experts across tiers):
+\begin{itemize}
+  \item \textbf{Two-Tier Multi-Scale \texttt{RS-LRFU-Bypass}:} A compact $14,336$-entry CPU-L2 metadata table tracks fast ($\tau_{\text{fast}}=24$ tokens) and slow ($\tau_{\text{slow}}=96$ tokens) exponential recency-frequency scores without per-touch \texttt{exp()} calls, warmed for free by the router's shadow ranks $10..15$. Fast $\tau=24$ admission with $1.08\times$ hysteresis governs Hot 4-bit VRAM (adapting quickly to topic shifts), while blended $0.45\cdot s_{\text{fast}} + 0.55\cdot s_{\text{slow}}$ governs Warm VRAM/RAM retention (cutting GPU eviction churn $>2\times$ and $\mathrm{KL}_{p95}$ from $0.0457 \to 0.0346$). Cold one-hit lexical misses bypass the hot slab via a 32-slot transient 4-bit ring.
+  \item \textbf{Full-Duplex Exclusive Dynamic RAM Pool:} Victims evicted from the warm VRAM slab stream over asynchronous D2H (capped at 1 in-flight transfer so \texttt{compute\_stream} never stalls) into an exclusive host RAM pool holding $2,653$ \texttt{2D-Abs8} ($2,906$ \texttt{Q2}) warm slots at its $6.0$\,GB guaranteed floor. A Win32 memory governor dynamically expands into idle host RAM and trims surplus slots back to the OS via \texttt{VirtualFree} whenever system free RAM drops below a $2.0$\,GB headroom target. Warm RAM hits restore straight into the Warm VRAM slab via H2D with zero NVMe I/O and zero re-quantization.
+\end{itemize}
+
+\section{Experimental Evaluation}
+All measurements were collected live on an RTX~5060~Ti 16\,GB (SM~12.0) connected via OCuLink PCIe~4.0~x4, Ryzen~5 PRO~6650H, 16\,GB DDR5 host RAM, and a WD~SN740 1\,TB NVMe SSD running Windows~11.
+
+\subsection{Four-Domain Fidelity Comparison (Unsloth Protocol)}
+We evaluate 96 greedy trajectory steps ($b=4$ verify batches, $384$ positions/preset) across four domains---Code ($6,497$\,tok), Math ($5,205$\,tok), 8-language Multilingual ($3,756$\,tok), and 64K Long Context ($65,484$\,tok with lossless SplitZip-BF16 K + FP8 V + Native DSA)---against our exact Pure-4b \texttt{MXFP4}+\texttt{MXFP8} reference (\texttt{--no-psr}). All prompts are sized so $28\text{--}44\%$ of decode expert hits execute actively from the warm evicted slab ($7.4\text{K}\text{--}21.1\text{K}$ evictions). Table~\ref{tab:kld} compares our presets alongside Unsloth's published \texttt{NemoChonk-Nano-95B} Dynamic GGUF table.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Engine / Preset / Quant} & \textbf{Memory Req.} & \textbf{Avg Top-1} & \textbf{Avg KLD} & \textbf{Top-5} & \textbf{Code KLD} & \textbf{64K KLD} \\
+\midrule
+\textit{Unsloth \texttt{UD-IQ2\_XXS}} & 32\,GB RAM (26.8\,GB) & 81.84\% & 0.2286 & — & — & — \\
+\textit{Unsloth \texttt{UD-Q2\_K\_XL}} & 48\,GB RAM (38.3\,GB) & 91.27\% & 0.0512 & — & — & — \\
+\textit{Unsloth \texttt{UD-IQ3\_XXS}} & 48\,GB RAM (41.4\,GB) & 92.19\% & 0.0418 & — & — & — \\
+\textit{Unsloth \texttt{UD-Q3\_K\_XL}} & 48--64\,GB (49.9\,GB) & 96.28\% & 0.0081 & — & — & — \\
+\textit{Unsloth \texttt{UD-Q4\_K\_XL}} & 64\,GB RAM (53.4\,GB) & 98.28\% & 0.0016 & — & — & — \\
+\midrule
+\textbf{Max Speed (\texttt{Q2 r=0.70, k=9})} & \textbf{16+16\,GB} & 93.8\%\textsuperscript{\dag} & \textbf{0.0268--0.0289} & \textbf{99--100\%} & 0.0268 & 0.0289 \\
+\textbf{Max Speed (\texttt{Q2 r=0.50, k=10})} & \textbf{16+16\,GB} & \textbf{96.60\%} & \textbf{0.0150} & \textbf{100.0\%} & 0.0159 & 0.0159 \\
+\textbf{Balanced (\texttt{2D-Abs8 r=0.45})} & \textbf{16+16\,GB} & \textbf{97.40\%} & \textbf{0.0097} & \textbf{100.0\%} & \textbf{0.0095} & \textbf{0.0107} \\
+\textbf{Q3 Fidelity (\texttt{Q3-LM r=0.45})} & \textbf{16+16\,GB} & 96.08\% & \textbf{0.0086} & \textbf{100.0\%} & 0.0093 & 0.0101 \\
+\textbf{Ultra-Fidelity (Pure 4b + PSR)} & \textbf{16+16\,GB} & \textbf{97.68\%} & \textbf{0.0030} & \textbf{100.0\%} & 0.0032 & 0.0038 \\
+\bottomrule
+\end{tabular}
+\caption{Four-domain fidelity comparison. Across all 16 core \texttt{nemochonk-rs} runs ($1,536$ steps), Top-5 agreement is $100.0\%$ and \texttt{min\_p=0.005} mass retained is $99.82\text{--}99.98\%$. \textsuperscript{\dag}Measured on Code 4K + 64K Long Context with $k=9$ tail pruning and \texttt{dsa=1024}.}
+\label{tab:kld}
+\end{table}
+
+\subsection{Throughput, Cold Prefill & Real-World Field Logs ($0.7\text{K}\to 361.5\text{K}$)}
+Combined with SM~12.0 Tensor-Core MoE prefill (\texttt{TC16}, $4.0\text{--}4.2\times$), Fused Direct-Pinned Cold-Start windows ($W=16\text{K}\text{--}32\text{K}$), and zero-cost 1-fork 2nd-rank tree speculation ($+13.7\%$, $0.0000$\,KLD), dynamic eviction requantization yields:
+\begin{itemize}
+  \item \textbf{Multi-turn 4K--6.8K coding:} \texttt{Balanced} sustains $37.2\text{--}44.4$\,tok/s ($93.4\%$ VRAM hit, $483\text{--}528$\,tok/s @ 6.8K prefill; $168.5$\,s / $388.6$\,tok/s @ 65.5K cold prefill). \texttt{Max Speed} (\texttt{Q2 r=0.70}, $4,655$ slots, $k=9$, \texttt{dsa=1024}) reaches \textbf{$44.8\text{--}53.3$\,tok/s} ($+30.1\%$ over Balanced) and \textbf{$489.8$\,tok/s} ($133.7$\,s) cold 65.5K prefill.
+  \item \textbf{Real production OpenCode logs ($244$ Balanced turns, $145,596$ generated tokens):} Across live agent sessions spanning $0.7\text{K}\to 361.5\text{K}$ context, field decode holds a flat \textbf{$35\text{--}43$\,tok/s median} up to $256\text{K}$ ($40.3$\,tok/s token-weighted at $192\text{--}256\text{K}$, peaking \textbf{$56.6$\,tok/s} at $243.6\text{K}$ and sustaining $46.0$\,tok/s across an $8,121$-token response at $244.6\text{K}$), then steps cleanly past the $256\text{K}$ FP8-K + 16-tok coarse DSA boundary to $31.6$\,tok/s ($262\text{--}295\text{K}$), $23.7$\,tok/s ($295\text{--}325\text{K}$), and $18.8$\,tok/s ($325\text{--}361.5\text{K}$).
+\end{itemize}
+
+\section{Limitations & Conclusion}
+Our evaluation targets \texttt{NemoChonk-Nano-95B} on Blackwell SM~12.0; however, both principles---asymmetric pre/post-activation eviction quantization and online warp-register \texttt{FWHT-32} with least-squares group scaling---generalize directly to SwiGLU/ReLU$^2$ MoE families (e.g., Qwen3-MoE, DeepSeek-V3) and prior CUDA/ROCm architectures using standard FP16 dequantization. By treating sub-4-bit compression as a \emph{transient cache-tier transform} rather than a permanent disk format, Dynamic On-GPU Eviction Requantization recovers $49.9$\,GB-class \texttt{Q3\_K\_XL} fidelity at $40\text{--}53$\,tok/s inside a $16$\,GB consumer GPU with zero calibration data and zero extra storage.
+
+\begin{thebibliography}{9}
+\bibitem{quipsharp} A. Tseng, J. Chee, Q. Sun, V. Kuleshov, and C. De~Sa. \emph{QuIP\#: Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks}. ICML 2024 (arXiv:2402.04396).
+\bibitem{quarot} S. Ashkboos, A. Mohtashami, M. L. Croci, B. Li, M. Jaggi, D. Alistarh, T. Hoefler, and J. Hensman. \emph{QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs}. NeurIPS 2024 (arXiv:2404.00456).
+\bibitem{lrfu} D. Lee, J. Choi, J.-H. Kim, S. H. Noh, S. L. Min, Y. Cho, and C. S. Kim. \emph{LRFU: A Spectrum of Policies that Subsumes the Least Recently Used and Least Frequently Used Policies}. IEEE Trans.\ Computers, 50(12):1352--1361, 2001.
+\bibitem{flashdec} T. Dao, D. Haziza, F. Massa, and G. Sizov. \emph{Flash-Decoding for Long-Context Inference}. PyTorch Blog / Stanford CRFM, 2023.
+\bibitem{benelli2026fd} J. Benelli. \emph{Fermi-Dirac Occupancy Calibration for Cross-Layer Mixture-of-Experts Prefetching}. Technical Report, \texttt{nemochonk-sweetspot}, 2026.
+\end{thebibliography}
+
+\end{document}
