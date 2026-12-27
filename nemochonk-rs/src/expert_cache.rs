@@ -1340,6 +1340,23 @@ impl TieredExpertCache {
         }
     }
 
+    /// Immediately release any dynamically expanded RAM above `ram_min_gb` back to the OS
+    /// (called before large cold-start 32K prefills so `/compact` gets the full 32K window!).
+    pub fn trim_dynamic_ram_to_floor(&mut self) {
+        if self.ram_headroom_gb <= 0.0 || self.ram_lru.is_none() {
+            return;
+        }
+        let slot_b = self.ram_slot_bytes().max(1);
+        let floor_bytes = ((self.ram_min_gb.max(0.0) * 1e9) as usize).max(slot_b);
+        if self.ram_budget_bytes > floor_bytes {
+            self.ram_budget_bytes = floor_bytes;
+            self.ram_cap = floor_bytes / slot_b;
+        }
+        if self.ram_used_bytes > self.ram_budget_bytes {
+            self.trim_ram_to_budget();
+        }
+    }
+
     /// Evict coldest RAM entries and drop their `Vec<u8>` allocations immediately (VirtualFree on Win32)
     /// until `ram_used_bytes <= ram_budget_bytes`.
     fn trim_ram_to_budget(&mut self) {

@@ -3,7 +3,9 @@
 use crate::control_vector::{parse_layer_range, RuntimeControlVector, SteerMode};
 use crate::cuda::{CUdeviceptr, CudaContext, CudaGraphExec, DeviceBuf, PinnedBuf};
 use crate::expert_cache::{E8pPolicy, TieredExpertCache};
-use crate::kv_backup::{FullSessionSnapshot, KvBackupStore, RewindCheckpointSnap, SessionHeader, StashSlotInfo};
+use crate::kv_backup::{
+    write_bytes, write_u32, write_u64, write_u8, KvBackupStore, SessionHeader, StashSlotInfo,
+};
 use crate::kv_cache::{
     KvSwapPool, MqaLayerKv, SeedKvPages, DSA_COARSE_ALPHA, DSA_COARSE_BLK, DSA_COARSE_MAX_CAND_BLOCKS,
     DSA_IDX_DIM, DSA_TOPK, DSA_VRAM_MAX_TOKENS, FP8_K_DEMOTE_TOKENS, HOT_KV_TOKENS, KV_HEAD_DIM,
@@ -2213,38 +2215,22 @@ impl NemoChonkEngine {
         Ok(self.get_policy())
     }
 
-    /// Snapshot current active KV + GDP + MTP session to `.kv_backups/` on NVMe (~40-150 ms).
+    /// Snapshot current active KV + GDP + MTP session to `.kv_backups/` on NVMe using
+    /// zero-RAM-spike streaming Zstd (eliminates +3.4 GB transient allocation & Windows pagefile thrash!).
     pub fn backup_kv_session(&mut self, reason: &str) -> Result<Option<StashSlotInfo>> {
         if self.kv_tokens.len() < 16 {
             return Ok(None);
         }
-        let t0 = Instant::now();
-        self.ctx.sync_compute()?;
-
-        let mut gdp_states = Vec::with_capacity(32);
-        let mut mqa_layers = Vec::with_capacity(8);
+        // Fast O(1) pre-check: skip backup cleanly if any MQA layer has spilled to >~384K NVMe swap.
         for b in &self.blocks {
-            match &b.mixer {
-                MixerKind::Gdp(g) => {
-                    let mut s = vec![0u8; g.state_s.len];
-                    g.state_s.copy_to_host(&mut s)?;
-                    let mut c = vec![0u8; g.conv_buf.len];
-                    g.conv_buf.copy_to_host(&mut c)?;
-                    gdp_states.push((s, c));
+            if let MixerKind::Mqa(m) = &b.mixer {
+                if m.kv.has_swap_pages() {
+                    return Ok(None);
                 }
-                MixerKind::Mqa(m) => {
-                    let Some(msnap) = m.kv.snapshot_export(self.cur_pos)? else {
-                        return Ok(None);
-                    };
-                    mqa_layers.push(msnap);
-                }
-                MixerKind::None => {}
             }
         }
-        let mtp_snap = match &self.mtp {
-            Some(m) => Some(m.snapshot_export()?),
-            None => None,
-        };
+        let t0 = Instant::now();
+        self.ctx.sync_compute()?;
 
         let tail_start = self.kv_tokens.len().saturating_sub(28);
         let preview_raw = self.tokenizer.decode(&self.kv_tokens[tail_start..], true);
@@ -2254,44 +2240,96 @@ impl NemoChonkEngine {
             .take(88)
             .collect();
 
-        let rewind_ckpt = self.prefill_ckpts.last().and_then(|ck| {
+        let rewind_idx = self.prefill_ckpts.last().and_then(|ck| {
             let rpos = ck.tokens.len();
             if rpos >= 16 && rpos < self.kv_tokens.len() && self.kv_tokens.starts_with(&ck.tokens) {
-                let gdp_pairs: Vec<(Vec<u8>, Vec<u8>)> = ck
-                    .gdp_states
-                    .iter()
-                    .zip(ck.gdp_convs.iter())
-                    .map(|(s, c)| (s.clone(), c.clone()))
-                    .collect();
-                Some(RewindCheckpointSnap {
-                    rewind_pos: rpos,
-                    gdp_states: gdp_pairs,
-                    mtp_h_prev: ck.mtp_h_prev.clone(),
-                    mtp_pos: ck.mtp_pos,
-                })
+                Some(self.prefill_ckpts.len() - 1)
             } else {
                 None
             }
         });
-        let rewind_pos = rewind_ckpt.as_ref().map_or(0, |r| r.rewind_pos);
+        let rewind_pos = rewind_idx.map_or(0, |idx| self.prefill_ckpts[idx].tokens.len());
 
-        let snap = FullSessionSnapshot {
-            header: SessionHeader {
-                id: String::new(),
-                created_unix: 0,
-                updated_unix: 0,
-                cur_pos: self.cur_pos,
-                rewind_pos,
-                preview,
-                img_sigs: self.kv_img_sigs.clone(),
-                tokens: self.kv_tokens.clone(),
-            },
-            gdp_states,
-            mqa_layers,
-            mtp: mtp_snap,
-            rewind_ckpt,
+        let header = SessionHeader {
+            id: String::new(),
+            created_unix: 0,
+            updated_unix: 0,
+            cur_pos: self.cur_pos,
+            rewind_pos,
+            preview,
+            img_sigs: self.kv_img_sigs.clone(),
+            tokens: self.kv_tokens.clone(),
         };
-        let info = self.kv_backup.save(snap)?;
+
+        let blocks = &self.blocks;
+        let mtp = &self.mtp;
+        let prefill_ckpts = &self.prefill_ckpts;
+        let cur_pos = self.cur_pos;
+
+        let info = self.kv_backup.save_streaming(header, |w| {
+            // 1. GDP states (reuse one small scratch buffer across all 32 layers!)
+            let n_gdp = blocks
+                .iter()
+                .filter(|b| matches!(b.mixer, MixerKind::Gdp(_)))
+                .count();
+            write_u32(w, n_gdp as u32)?;
+            let mut s_buf: Vec<u8> = Vec::new();
+            let mut c_buf: Vec<u8> = Vec::new();
+            for b in blocks {
+                if let MixerKind::Gdp(g) = &b.mixer {
+                    s_buf.resize(g.state_s.len, 0);
+                    g.state_s.copy_to_host(&mut s_buf)?;
+                    c_buf.resize(g.conv_buf.len, 0);
+                    g.conv_buf.copy_to_host(&mut c_buf)?;
+                    write_bytes(w, &s_buf)?;
+                    write_bytes(w, &c_buf)?;
+                }
+            }
+            drop(s_buf);
+            drop(c_buf);
+
+            // 2. MQA layers (stream directly from GPU hot ring + RAM archive with ~200 KB scratch!)
+            let n_mqa = blocks
+                .iter()
+                .filter(|b| matches!(b.mixer, MixerKind::Mqa(_)))
+                .count();
+            write_u32(w, n_mqa as u32)?;
+            for b in blocks {
+                if let MixerKind::Mqa(m) = &b.mixer {
+                    m.kv.stream_snapshot_to(cur_pos, w)?;
+                }
+            }
+
+            // 3. MTP drafter state
+            if let Some(m) = mtp {
+                let ms = m.snapshot_export()?;
+                write_u8(w, 1)?;
+                write_u64(w, ms.mtp_pos as u64)?;
+                write_bytes(w, &ms.h_prev)?;
+                write_bytes(w, &ms.k_bytes)?;
+                write_bytes(w, &ms.v_bytes)?;
+            } else {
+                write_u8(w, 0)?;
+            }
+
+            // 4. Optional pre-[THINK] rewind checkpoint (streamed directly without cloning!)
+            if let Some(ridx) = rewind_idx {
+                let ck = &prefill_ckpts[ridx];
+                write_u8(w, 1)?;
+                write_u64(w, ck.tokens.len() as u64)?;
+                write_u32(w, ck.gdp_states.len() as u32)?;
+                for (s, c) in ck.gdp_states.iter().zip(ck.gdp_convs.iter()) {
+                    write_bytes(w, s)?;
+                    write_bytes(w, c)?;
+                }
+                write_bytes(w, &ck.mtp_h_prev)?;
+                write_u64(w, ck.mtp_pos as u64)?;
+            } else {
+                write_u8(w, 0)?;
+            }
+            Ok(())
+        })?;
+
         self.kv_dirty = false;
         self.last_kv_backup_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -4515,7 +4553,7 @@ impl NemoChonkEngine {
                 d_fp8: self.ctx.alloc(STAGE_KEYS * DSA_IDX_DIM)?,
                 d_sc: self.ctx.alloc(STAGE_KEYS * 4)?,
                 d_block_ids: self.ctx.alloc(DSA_COARSE_MAX_CAND_BLOCKS * 4)?,
-                d_vram_cut: self.ctx.alloc(MAX_SPEC_VERIFY * 4)?,
+                d_vram_cut: self.ctx.alloc(PREFILL_DSA_MB * 4)?,
                 d_coarse_idx: self.ctx.alloc(DSA_COARSE_MAX_CAND_BLOCKS * 4)?,
                 d_coarse_vals: self.ctx.alloc(DSA_COARSE_MAX_CAND_BLOCKS * 4)?,
                 h_fp8_pin: self.ctx.alloc_pinned(STAGE_KEYS * DSA_IDX_DIM)?,
@@ -4708,7 +4746,7 @@ impl NemoChonkEngine {
         let mut tb = 0usize;
         while tb < t {
             let mb_pos = start_pos + tb;
-            let cand_mb = if !forced_small_mb && t > MAX_SPEC_VERIFY && (mb_pos + (t - tb).min(PREFILL_DSA_MB)) <= DSA_VRAM_MAX_TOKENS {
+            let cand_mb = if !forced_small_mb && t > MAX_SPEC_VERIFY {
                 (t - tb).min(PREFILL_DSA_MB)
             } else {
                 (t - tb).min(MAX_SPEC_VERIFY)
@@ -5284,9 +5322,22 @@ impl NemoChonkEngine {
         prompt_offset: usize,
         img_embeds: Option<&HashMap<usize, Vec<u16>>>,
     ) -> Result<()> {
+        let mut noop = || true;
+        let _ = self.prefill_prompt_with_keepalive(prompt_ids, sync_mtp, prompt_offset, img_embeds, &mut noop)?;
+        Ok(())
+    }
+
+    fn prefill_prompt_with_keepalive(
+        &mut self,
+        prompt_ids: &[u32],
+        sync_mtp: bool,
+        prompt_offset: usize,
+        img_embeds: Option<&HashMap<usize, Vec<u16>>>,
+        keepalive: &mut dyn FnMut() -> bool,
+    ) -> Result<usize> {
         let n = prompt_ids.len();
         if n == 0 {
-            return Ok(());
+            return Ok(0);
         }
         // Pre-grow MQA k_idx (up to 256K) and coarse block boxes (>256K) BEFORE measuring free VRAM
         // or allocating temporary layer-major prefill buffers, so crossing 128K/256K mid-window can
@@ -5306,9 +5357,17 @@ impl NemoChonkEngine {
                 }
             }
             let (free_vram_pre, _) = self.ctx.mem_get_info().unwrap_or((0, 0));
-            let avail_ram = crate::expert_cache::query_system_ram_bytes()
+            let mut avail_ram = crate::expert_cache::query_system_ram_bytes()
                 .map(|(a, _)| a)
                 .unwrap_or(0);
+            // If a large cold prompt arrives (e.g. /compact) while dynamic expert RAM expanded above
+            // ram_min_gb, trim spare expert RAM first so we reliably unlock the 32K cold-start window!
+            if n >= 10_240 && avail_ram < 2_200 * 1024 * 1024 {
+                self.expert_cache.trim_dynamic_ram_to_floor();
+                avail_ram = crate::expert_cache::query_system_ram_bytes()
+                    .map(|(a, _)| a)
+                    .unwrap_or(0);
+            }
             // Cold-Start Large-Window Prefill (0 extra permanent VRAM, 0.0000 KLD):
             // When an uncached prompt suffix exceeds 8K tokens, stage (W, 3, 3072) FP32 streams in
             // temporary Host RAM with fused Pass3(L)+Pass1(L+1) pinned DMA so 16K-32K tokens share
@@ -5344,16 +5403,23 @@ impl NemoChonkEngine {
             if n > adaptive_win {
                 let mut off = 0usize;
                 while off < n {
+                    if off > 0 && !keepalive() {
+                        return Ok(off);
+                    }
                     let win = (n - off).min(adaptive_win);
-                    self.prefill_prompt_with_imgs(
+                    let done = self.prefill_prompt_with_keepalive(
                         &prompt_ids[off..off + win],
                         sync_mtp,
                         prompt_offset + off,
                         img_embeds,
+                        keepalive,
                     )?;
-                    off += win;
+                    off += done;
+                    if done < win {
+                        return Ok(off);
+                    }
                 }
-                return Ok(());
+                return Ok(off);
             }
         }
         let base_pos = self.cur_pos;
@@ -5381,7 +5447,7 @@ impl NemoChonkEngine {
                 m.d_h_prev.copy_dtod_async(0, last_h_ptr, DIM * 2, self.ctx.compute_stream)?;
                 m.mtp_pos = base_pos + n.saturating_sub(1);
             }
-            return Ok(());
+            return Ok(n);
         }
 
         let st = self.ctx.compute_stream;
@@ -5568,6 +5634,9 @@ impl NemoChonkEngine {
         // Stage 1..M: For each MoE block: Pass 2 (single expert sweep across all N tokens) +
         // Fused Pass 3(bi) + intervening non-MoE blocks + Pass 1(next_bi) [or Final Readout + MTP sync]!
         for (mi, &bi) in moe_blocks.iter().enumerate() {
+            if mi > 0 && (mi % 4) == 0 {
+                let _ = keepalive(); // Emit SSE keepalive comment every ~5-10s during large 16K-32K cold windows!
+            }
             let moe_layer_idx = match &self.blocks[bi].ffn {
                 FfnKind::Moe(m) => m.layer_idx,
                 _ => unreachable!(),
@@ -5880,7 +5949,7 @@ impl NemoChonkEngine {
             }
         }
         self.cur_pos = base_pos + n;
-        Ok(())
+        Ok(n)
     }
 
     /// Batched K-token (1 <= t <= 4) Speculative Verification Forward Pass:
@@ -6536,10 +6605,37 @@ impl NemoChonkEngine {
         sp: &SamplingParams,
         mode: PrefixMode,
         content_only_decoder: bool,
+        on_token: F,
+    ) -> Result<GenerationStats>
+    where
+        F: FnMut(u32, &str) -> bool,
+    {
+        self.generate_stream_tokens_multimodal_with_keepalive(
+            prompt_ids,
+            img_embeds,
+            img_sigs,
+            sp,
+            mode,
+            content_only_decoder,
+            || true,
+            on_token,
+        )
+    }
+
+    pub fn generate_stream_tokens_multimodal_with_keepalive<F, K>(
+        &mut self,
+        prompt_ids: &[u32],
+        img_embeds: Option<&HashMap<usize, Vec<u16>>>,
+        img_sigs: &[(usize, u64)],
+        sp: &SamplingParams,
+        mode: PrefixMode,
+        content_only_decoder: bool,
+        mut on_keepalive: K,
         mut on_token: F,
     ) -> Result<GenerationStats>
     where
         F: FnMut(u32, &str) -> bool,
+        K: FnMut() -> bool,
     {
         let (cached_tokens, prefill_slice): (usize, &[u32]) = match mode {
             PrefixMode::Reset => {
@@ -6559,9 +6655,8 @@ impl NemoChonkEngine {
                     let c = self.restore_prefix_checkpoint(ck_idx)?;
                     (c, &prompt_ids[c..])
                 } else {
-                    if self.kv_tokens.len() >= 256 {
-                        let _ = self.backup_kv_session("pre_evict_stash");
-                    }
+                    // Never stall context switches (/compact, subagent exit) with synchronous NVMe backups:
+                    // idle_autosave (>=45s idle) and pre_shutdown handle persistence cleanly!
                     if let Some((hit_id, _, use_rewind)) = self.kv_backup.find_best_prefix_match(prompt_ids, img_sigs) {
                         match self.restore_kv_session_at(Some(&hit_id), use_rewind) {
                             Ok(c) => (c, &prompt_ids[c..]),
@@ -6611,38 +6706,81 @@ impl NemoChonkEngine {
         // 2-3 turns back all rewind in ~4 ms without starting from scratch!
         let t_start = Instant::now();
         let split_trailing_ckpt = mode == PrefixMode::AutoReuse && prefill_slice.len() >= 2;
+        let mut prefill_aborted = false;
+        let mut prefilled_now = 0usize;
         if split_trailing_ckpt {
             let head = &prefill_slice[..prefill_slice.len() - 1];
             let tail_last = &prefill_slice[prefill_slice.len() - 1..];
-            self.prefill_prompt_with_imgs(head, true, cached_tokens, img_embeds)?;
+            let done_head = self.prefill_prompt_with_keepalive(
+                head,
+                true,
+                cached_tokens,
+                img_embeds,
+                &mut on_keepalive,
+            )?;
             self.ctx.sync_compute()?;
-            self.kv_tokens.extend_from_slice(head);
+            self.kv_tokens.extend_from_slice(&head[..done_head]);
+            prefilled_now += done_head;
             for &(pos, h) in img_sigs {
-                if pos >= cached_tokens && pos < cached_tokens + head.len() {
+                if pos >= cached_tokens && pos < cached_tokens + done_head {
                     self.kv_img_sigs.push((pos, h));
                 }
             }
-            if self.kv_tokens.len() >= 16 {
-                let _ = self.save_prefix_checkpoint();
+            if done_head < head.len() || !on_keepalive() {
+                prefill_aborted = true;
+            } else {
+                if self.kv_tokens.len() >= 16 {
+                    let _ = self.save_prefix_checkpoint();
+                }
+                self.prefill_prompt_with_imgs(tail_last, true, cached_tokens + head.len(), img_embeds)?;
+                self.ctx.sync_compute()?;
+                self.kv_tokens.extend_from_slice(tail_last);
+                prefilled_now += tail_last.len();
             }
-            self.prefill_prompt_with_imgs(tail_last, true, cached_tokens + head.len(), img_embeds)?;
-            self.ctx.sync_compute()?;
-            self.kv_tokens.extend_from_slice(tail_last);
         } else {
-            self.prefill_prompt_with_imgs(prefill_slice, true, cached_tokens, img_embeds)?;
+            let done = self.prefill_prompt_with_keepalive(
+                prefill_slice,
+                true,
+                cached_tokens,
+                img_embeds,
+                &mut on_keepalive,
+            )?;
             self.ctx.sync_compute()?;
-            self.kv_tokens.extend_from_slice(prefill_slice);
+            self.kv_tokens.extend_from_slice(&prefill_slice[..done]);
+            prefilled_now += done;
             for &(pos, h) in img_sigs {
-                if pos >= cached_tokens && pos < cached_tokens + prefill_slice.len() {
+                if pos >= cached_tokens && pos < cached_tokens + done {
                     self.kv_img_sigs.push((pos, h));
                 }
             }
-            if mode == PrefixMode::AutoReuse && self.kv_tokens.len() >= 16 {
+            if done < prefill_slice.len() {
+                prefill_aborted = true;
+            } else if mode == PrefixMode::AutoReuse && self.kv_tokens.len() >= 16 {
                 let _ = self.save_prefix_checkpoint();
             }
         }
         self.kv_dirty = true;
         let prefill_s = t_start.elapsed().as_secs_f64();
+
+        if prefill_aborted {
+            return Ok(GenerationStats {
+                prompt_tokens: match mode {
+                    PrefixMode::AppendDelta => prefill_slice.len(),
+                    _ => prompt_ids.len(),
+                },
+                cached_tokens,
+                generated_tokens: 0,
+                finish_reason: "stop".to_string(),
+                prefill_s,
+                decode_s: 0.0,
+                ttft_s: prefill_s,
+                prefill_tps: prefilled_now as f64 / prefill_s.max(1e-6),
+                decode_tps: 0.0,
+                cache_summary: self.expert_cache.stats.summary(),
+                mtp_summary: None,
+                profile_summary: None,
+            });
+        }
 
         let mut decoder = if content_only_decoder {
             StreamDecoder::new_content_only()

@@ -465,7 +465,18 @@ struct KvSwapInner {
 
 impl KvSwapPool {
     pub fn new(ram_budget_mb: usize) -> Arc<Self> {
-        let path = std::env::temp_dir().join(format!("nemochonk_kv_swap_{}.bin", std::process::id()));
+        let my_name = format!("nemochonk_kv_swap_{}.bin", std::process::id());
+        // Sweep orphaned swap files left behind by crashed/killed previous runs (live files fail harmlessly on Windows).
+        if let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with("nemochonk_kv_swap_") && s.ends_with(".bin") && s != my_name {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let path = std::env::temp_dir().join(my_name);
         Arc::new(Self {
             inner: Mutex::new(KvSwapInner {
                 file: None,
@@ -1838,6 +1849,136 @@ pub struct SeedKvPages {
 }
 
 impl MqaLayerKv {
+    /// Returns true if any cold page has spilled to NVMe swap (>~384K tokens).
+    pub fn has_swap_pages(&self) -> bool {
+        self.archived
+            .values()
+            .any(|loc| matches!(loc, PageLoc::SwapFp8 { .. }))
+    }
+
+    /// Stream an exact binary `NCKV` v2 layer snapshot directly into `w` with ~200 KB scratch RAM
+    /// (zero 1.7 GB heap clone, preventing Windows pagefile thrashing during idle/shutdown backups!).
+    pub fn stream_snapshot_to(&self, cur_pos: usize, w: &mut dyn Write) -> Result<()> {
+        fn w_u8(w: &mut dyn Write, v: u8) -> Result<()> {
+            w.write_all(&[v])?;
+            Ok(())
+        }
+        fn w_u16(w: &mut dyn Write, v: u16) -> Result<()> {
+            w.write_all(&v.to_le_bytes())?;
+            Ok(())
+        }
+        fn w_i32(w: &mut dyn Write, v: i32) -> Result<()> {
+            w.write_all(&v.to_le_bytes())?;
+            Ok(())
+        }
+        fn w_u32(w: &mut dyn Write, v: u32) -> Result<()> {
+            w.write_all(&v.to_le_bytes())?;
+            Ok(())
+        }
+        fn w_bytes(w: &mut dyn Write, b: &[u8]) -> Result<()> {
+            w_u32(w, b.len() as u32)?;
+            w.write_all(b)?;
+            Ok(())
+        }
+
+        self.ctx.sync_compute()?;
+        let k_len = KV_PAGE_TOKENS * KV_HEAD_DIM;
+        let v_len = KV_PAGE_TOKENS * KV_HEAD_DIM;
+        let s_len = KV_PAGE_TOKENS * KV_V_GROUPS;
+
+        // 1. Hot GPU slots (reuse ONE 196 KB scratch buffer across all slots!)
+        let n_hot = self.hot_slot_page.iter().filter(|&&pid| pid >= 0).count();
+        w_u32(w, n_hot as u32)?;
+        if n_hot > 0 {
+            let mut k_bf16 = vec![0u8; k_len * 2];
+            let mut v_fp8 = vec![0u8; v_len];
+            let mut v_sc = vec![0u8; s_len * 2];
+            for slot in 0..HOT_KV_PAGES {
+                let pid = self.hot_slot_page[slot];
+                if pid >= 0 {
+                    self.k_hot.copy_to_host_at(slot * k_len * 2, &mut k_bf16)?;
+                    self.v_hot_fp8.copy_to_host_at(slot * v_len, &mut v_fp8)?;
+                    self.v_hot_sc.copy_to_host_at(slot * s_len * 2, &mut v_sc)?;
+                    w_u16(w, slot as u16)?;
+                    w_i32(w, pid)?;
+                    w_bytes(w, &k_bf16)?;
+                    w_bytes(w, &v_fp8)?;
+                    w_bytes(w, &v_sc)?;
+                }
+            }
+        }
+
+        // 2. Cold RAM archive pages (stream directly without cloning page buffers!)
+        let mut pids: Vec<usize> = self
+            .archived
+            .iter()
+            .filter_map(|(&pid, loc)| matches!(loc, PageLoc::Ram(_)).then_some(pid))
+            .collect();
+        pids.sort_unstable();
+        w_u32(w, pids.len() as u32)?;
+        let mut k_scratch = Vec::with_capacity(140 * 1024);
+        let mut vsc_scratch = Vec::with_capacity(s_len * 2);
+        for pid in pids {
+            if let Some(PageLoc::Ram(page)) = self.archived.get(&pid) {
+                k_scratch.clear();
+                let is_fp8 = match &page.k {
+                    ArchivedK::SplitZip(sz) => {
+                        k_scratch.extend_from_slice(&sz.lut);
+                        k_scratch.extend_from_slice(&(sz.escapes.len() as u32).to_le_bytes());
+                        k_scratch.extend_from_slice(&sz.exp_codes);
+                        k_scratch.extend_from_slice(&sz.sm_bytes);
+                        for &eo in &sz.esc_offsets {
+                            k_scratch.extend_from_slice(&eo.to_le_bytes());
+                        }
+                        k_scratch.extend_from_slice(&sz.escapes);
+                        false
+                    }
+                    ArchivedK::Fp8(fp) => {
+                        k_scratch.extend_from_slice(&fp.k_fp8);
+                        for &sc in &fp.k_sc {
+                            k_scratch.extend_from_slice(&sc.to_le_bytes());
+                        }
+                        true
+                    }
+                };
+                vsc_scratch.clear();
+                for &sc in &page.v_sc {
+                    vsc_scratch.extend_from_slice(&sc.to_le_bytes());
+                }
+                w_u32(w, pid as u32)?;
+                w_u8(w, if is_fp8 { 1 } else { 0 })?;
+                w_bytes(w, &k_scratch)?;
+                w_bytes(w, &page.v_fp8)?;
+                w_bytes(w, &vsc_scratch)?;
+            }
+        }
+
+        // 3. DSA k_idx (VRAM + RAM overflow)
+        let vram_kidx_len = cur_pos.min(DSA_VRAM_MAX_TOKENS).min(self.k_idx_vram_cap);
+        w_u32(w, vram_kidx_len as u32)?;
+        if vram_kidx_len > 0 {
+            let mut k_idx_vram_fp8 = vec![0u8; vram_kidx_len * DSA_IDX_DIM];
+            let mut k_idx_vram_sc = vec![0u8; vram_kidx_len * 4];
+            self.k_idx_fp8.copy_to_host_at(0, &mut k_idx_vram_fp8)?;
+            self.k_idx_sc.copy_to_host_at(0, &mut k_idx_vram_sc)?;
+            w_bytes(w, &k_idx_vram_fp8)?;
+            w_bytes(w, &k_idx_vram_sc)?;
+        } else {
+            w_u32(w, 0)?;
+            w_u32(w, 0)?;
+        }
+        w_bytes(w, &self.k_idx_ram_fp8)?;
+        let ram_sc_bytes = self.k_idx_ram_sc.len() * 4;
+        w_u32(w, ram_sc_bytes as u32)?;
+        if !self.k_idx_ram_sc.is_empty() {
+            let sl = unsafe {
+                std::slice::from_raw_parts(self.k_idx_ram_sc.as_ptr() as *const u8, ram_sc_bytes)
+            };
+            w.write_all(sl)?;
+        }
+        Ok(())
+    }
+
     /// Export an exact snapshot of this MQA layer's GPU hot ring + RAM cold pages + DSA `k_idx`.
     /// Returns `Ok(None)` if any page has spilled to NVMe swap (>~384K tokens).
     pub fn snapshot_export(&self, cur_pos: usize) -> Result<Option<MqaLayerSnapshot>> {

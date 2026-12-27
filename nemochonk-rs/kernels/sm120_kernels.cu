@@ -4988,15 +4988,15 @@ extern "C" __global__ void dsa_coarse_score_i8_sm120(
     int wid  = tid >> 5;
     int lane = tid & 31;
 
-    __shared__ float s_q[5][4][128];
-    __shared__ float s_w[5][4];
-    __shared__ float s_cut[5];
+    __shared__ u16   s_q[16][4][128];
+    __shared__ float s_w[16][4];
+    __shared__ float s_cut[16];
 
     int q_tot = mb * 512;
     for (int i = tid; i < q_tot; i += 256) {
         int t = i >> 9;
         int r = i & 511;
-        s_q[t][r >> 7][r & 127] = bf16_to_f32(q_idx[i]);
+        s_q[t][r >> 7][r & 127] = q_idx[i];
     }
     if (tid < mb * 4) {
         s_w[tid >> 2][tid & 3] = w_idx[tid];
@@ -5045,28 +5045,32 @@ extern "C" __global__ void dsa_coarse_score_i8_sm120(
         float dm2 = 0.0f, dr2 = 0.0f, dv2 = 0.0f;
         float dm3 = 0.0f, dr3 = 0.0f, dv3 = 0.0f;
         {
-            float q0 = s_q[t][0][d0], q1 = s_q[t][0][d0+1], q2 = s_q[t][0][d0+2], q3 = s_q[t][0][d0+3];
+            float q0 = bf16_to_f32(s_q[t][0][d0]), q1 = bf16_to_f32(s_q[t][0][d0+1]),
+                  q2 = bf16_to_f32(s_q[t][0][d0+2]), q3 = bf16_to_f32(s_q[t][0][d0+3]);
             float r0 = q0 * rad0, r1 = q1 * rad1, r2 = q2 * rad2, r3 = q3 * rad3;
             dm0 = q0 * mid0 + q1 * mid1 + q2 * mid2 + q3 * mid3;
             dr0 = fabsf(r0) + fabsf(r1) + fabsf(r2) + fabsf(r3);
             dv0 = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3;
         }
         {
-            float q0 = s_q[t][1][d0], q1 = s_q[t][1][d0+1], q2 = s_q[t][1][d0+2], q3 = s_q[t][1][d0+3];
+            float q0 = bf16_to_f32(s_q[t][1][d0]), q1 = bf16_to_f32(s_q[t][1][d0+1]),
+                  q2 = bf16_to_f32(s_q[t][1][d0+2]), q3 = bf16_to_f32(s_q[t][1][d0+3]);
             float r0 = q0 * rad0, r1 = q1 * rad1, r2 = q2 * rad2, r3 = q3 * rad3;
             dm1 = q0 * mid0 + q1 * mid1 + q2 * mid2 + q3 * mid3;
             dr1 = fabsf(r0) + fabsf(r1) + fabsf(r2) + fabsf(r3);
             dv1 = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3;
         }
         {
-            float q0 = s_q[t][2][d0], q1 = s_q[t][2][d0+1], q2 = s_q[t][2][d0+2], q3 = s_q[t][2][d0+3];
+            float q0 = bf16_to_f32(s_q[t][2][d0]), q1 = bf16_to_f32(s_q[t][2][d0+1]),
+                  q2 = bf16_to_f32(s_q[t][2][d0+2]), q3 = bf16_to_f32(s_q[t][2][d0+3]);
             float r0 = q0 * rad0, r1 = q1 * rad1, r2 = q2 * rad2, r3 = q3 * rad3;
             dm2 = q0 * mid0 + q1 * mid1 + q2 * mid2 + q3 * mid3;
             dr2 = fabsf(r0) + fabsf(r1) + fabsf(r2) + fabsf(r3);
             dv2 = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3;
         }
         {
-            float q0 = s_q[t][3][d0], q1 = s_q[t][3][d0+1], q2 = s_q[t][3][d0+2], q3 = s_q[t][3][d0+3];
+            float q0 = bf16_to_f32(s_q[t][3][d0]), q1 = bf16_to_f32(s_q[t][3][d0+1]),
+                  q2 = bf16_to_f32(s_q[t][3][d0+2]), q3 = bf16_to_f32(s_q[t][3][d0+3]);
             float r0 = q0 * rad0, r1 = q1 * rad1, r2 = q2 * rad2, r3 = q3 * rad3;
             dm3 = q0 * mid0 + q1 * mid1 + q2 * mid2 + q3 * mid3;
             dr3 = fabsf(r0) + fabsf(r1) + fabsf(r2) + fabsf(r3);

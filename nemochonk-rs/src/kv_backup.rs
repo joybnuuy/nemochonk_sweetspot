@@ -13,7 +13,7 @@ use crate::mtp::MtpSnapshot;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -216,19 +216,22 @@ impl KvBackupStore {
             .map(|s| s.header.id.clone())
     }
 
-    /// Save snapshot atomically, replacing any existing slot that belongs to the same conversation
-    /// (matching first 64 tokens or strict prefix/extension) so one growing thread doesn't fill all slots!
-    pub fn save(&mut self, mut snap: FullSessionSnapshot) -> Result<StashSlotInfo> {
+    /// Stream a snapshot atomically into `.kv_backups/` with ~0 MB transient RAM spike
+    /// (no intermediate multi-GB `Vec<u8>` buffer), deduplicating growing sessions in place!
+    pub fn save_streaming<F>(&mut self, mut header: SessionHeader, write_body: F) -> Result<StashSlotInfo>
+    where
+        F: FnOnce(&mut dyn Write) -> Result<()>,
+    {
         fs::create_dir_all(&self.dir)
             .with_context(|| format!("Failed to create KV backup dir {}", self.dir.display()))?;
         let now = now_unix();
-        let toks = &snap.header.tokens;
+        let toks = &header.tokens;
         let anchor_len = toks.len().min(64);
         let existing_idx = self.slots.iter().position(|s| {
             let st = &s.header.tokens;
             let cmp = anchor_len.min(st.len());
             cmp >= 16 && st[..cmp] == toks[..cmp]
-                && img_sigs_match_prefix(&s.header.img_sigs, &snap.header.img_sigs, cmp)
+                && img_sigs_match_prefix(&s.header.img_sigs, &header.img_sigs, cmp)
         });
 
         let (id, created_unix) = if let Some(idx) = existing_idx {
@@ -238,13 +241,13 @@ impl KvBackupStore {
             let sig = fnv1a_tokens(&toks[..anchor_len]);
             (format!("sess_{:012x}_{}", sig & 0xFFFF_FFFF_FFFF, now), now)
         };
-        snap.header.id = id.clone();
-        snap.header.created_unix = created_unix;
-        snap.header.updated_unix = now;
+        header.id = id.clone();
+        header.created_unix = created_unix;
+        header.updated_unix = now;
 
         let path = self.dir.join(format!("{}.nckv", id));
         let tmp_path = self.dir.join(format!("{}.nckv.tmp", id));
-        let file_bytes = write_snapshot_file(&tmp_path, &snap)?;
+        let file_bytes = write_snapshot_streaming(&tmp_path, &header, write_body)?;
         fs::rename(&tmp_path, &path)
             .with_context(|| format!("Failed to commit KV snapshot {}", path.display()))?;
 
@@ -252,21 +255,21 @@ impl KvBackupStore {
             id: id.clone(),
             created_unix,
             updated_unix: now,
-            tokens: snap.header.cur_pos,
+            tokens: header.cur_pos,
             file_bytes,
-            preview: snap.header.preview.clone(),
-            num_images: snap.header.img_sigs.len(),
+            preview: header.preview.clone(),
+            num_images: header.img_sigs.len(),
         };
 
         if let Some(idx) = existing_idx {
             self.slots[idx] = CachedSlot {
-                header: snap.header,
+                header,
                 path,
                 file_bytes,
             };
         } else {
             self.slots.push(CachedSlot {
-                header: snap.header,
+                header,
                 path,
                 file_bytes,
             });
@@ -274,6 +277,70 @@ impl KvBackupStore {
         self.slots.sort_by(|a, b| b.header.updated_unix.cmp(&a.header.updated_unix));
         self.prune();
         Ok(info)
+    }
+
+    /// Save snapshot atomically, replacing any existing slot that belongs to the same conversation
+    /// (matching first 64 tokens or strict prefix/extension) so one growing thread doesn't fill all slots!
+    pub fn save(&mut self, snap: FullSessionSnapshot) -> Result<StashSlotInfo> {
+        let header = snap.header;
+        let gdp_states = snap.gdp_states;
+        let mqa_layers = snap.mqa_layers;
+        let mtp = snap.mtp;
+        let rewind_ckpt = snap.rewind_ckpt;
+        self.save_streaming(header, |w| {
+            write_u32(w, gdp_states.len() as u32)?;
+            for (s, c) in &gdp_states {
+                write_bytes(w, s)?;
+                write_bytes(w, c)?;
+            }
+            write_u32(w, mqa_layers.len() as u32)?;
+            for m in &mqa_layers {
+                write_u32(w, m.hot_slots.len() as u32)?;
+                for hs in &m.hot_slots {
+                    write_u16(w, hs.slot)?;
+                    write_i32(w, hs.pid)?;
+                    write_bytes(w, &hs.k_bf16)?;
+                    write_bytes(w, &hs.v_fp8)?;
+                    write_bytes(w, &hs.v_sc)?;
+                }
+                write_u32(w, m.ram_pages.len() as u32)?;
+                for rp in &m.ram_pages {
+                    write_u32(w, rp.pid)?;
+                    write_u8(w, if rp.is_fp8 { 1 } else { 0 })?;
+                    write_bytes(w, &rp.k_bytes)?;
+                    write_bytes(w, &rp.v_fp8)?;
+                    write_bytes(w, &rp.v_sc)?;
+                }
+                write_u32(w, m.k_idx_vram_len)?;
+                write_bytes(w, &m.k_idx_vram_fp8)?;
+                write_bytes(w, &m.k_idx_vram_sc)?;
+                write_bytes(w, &m.k_idx_ram_fp8)?;
+                write_bytes(w, &m.k_idx_ram_sc)?;
+            }
+            if let Some(ref mtp) = mtp {
+                write_u8(w, 1)?;
+                write_u64(w, mtp.mtp_pos as u64)?;
+                write_bytes(w, &mtp.h_prev)?;
+                write_bytes(w, &mtp.k_bytes)?;
+                write_bytes(w, &mtp.v_bytes)?;
+            } else {
+                write_u8(w, 0)?;
+            }
+            if let Some(ref rc) = rewind_ckpt {
+                write_u8(w, 1)?;
+                write_u64(w, rc.rewind_pos as u64)?;
+                write_u32(w, rc.gdp_states.len() as u32)?;
+                for (s, c) in &rc.gdp_states {
+                    write_bytes(w, s)?;
+                    write_bytes(w, c)?;
+                }
+                write_bytes(w, &rc.mtp_h_prev)?;
+                write_u64(w, rc.mtp_pos as u64)?;
+            } else {
+                write_u8(w, 0)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn load(&self, id: &str) -> Result<FullSessionSnapshot> {
@@ -318,26 +385,32 @@ impl KvBackupStore {
 }
 
 // ---------------------------------------------------------------------------
-// Fast Binary Serialization (`NCKV` v1 + Zstd-L1)
+// Fast Streaming Binary Serialization (`NCKV` v2 + Zstd-L1, ~0 MB RAM overhead!)
 // ---------------------------------------------------------------------------
-fn put_u8(out: &mut Vec<u8>, v: u8) {
-    out.push(v);
+pub fn write_u8(w: &mut dyn Write, v: u8) -> Result<()> {
+    w.write_all(&[v])?;
+    Ok(())
 }
-fn put_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_le_bytes());
+pub fn write_u16(w: &mut dyn Write, v: u16) -> Result<()> {
+    w.write_all(&v.to_le_bytes())?;
+    Ok(())
 }
-fn put_i32(out: &mut Vec<u8>, v: i32) {
-    out.extend_from_slice(&v.to_le_bytes());
+pub fn write_i32(w: &mut dyn Write, v: i32) -> Result<()> {
+    w.write_all(&v.to_le_bytes())?;
+    Ok(())
 }
-fn put_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
+pub fn write_u32(w: &mut dyn Write, v: u32) -> Result<()> {
+    w.write_all(&v.to_le_bytes())?;
+    Ok(())
 }
-fn put_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
+pub fn write_u64(w: &mut dyn Write, v: u64) -> Result<()> {
+    w.write_all(&v.to_le_bytes())?;
+    Ok(())
 }
-fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
-    put_u32(out, b.len() as u32);
-    out.extend_from_slice(b);
+pub fn write_bytes(w: &mut dyn Write, b: &[u8]) -> Result<()> {
+    write_u32(w, b.len() as u32)?;
+    w.write_all(b)?;
+    Ok(())
 }
 
 fn get_u8(r: &mut Cursor<&[u8]>) -> Result<u8> {
@@ -372,73 +445,22 @@ fn get_bytes(r: &mut Cursor<&[u8]>) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn write_snapshot_file(path: &Path, snap: &FullSessionSnapshot) -> Result<u64> {
-    let hdr_json = serde_json::to_vec(&snap.header)?;
-    let mut raw = Vec::with_capacity(64 * 1024 * 1024);
-
-    put_u32(&mut raw, snap.gdp_states.len() as u32);
-    for (s, c) in &snap.gdp_states {
-        put_bytes(&mut raw, s);
-        put_bytes(&mut raw, c);
-    }
-
-    put_u32(&mut raw, snap.mqa_layers.len() as u32);
-    for m in &snap.mqa_layers {
-        put_u32(&mut raw, m.hot_slots.len() as u32);
-        for hs in &m.hot_slots {
-            put_u16(&mut raw, hs.slot);
-            put_i32(&mut raw, hs.pid);
-            put_bytes(&mut raw, &hs.k_bf16);
-            put_bytes(&mut raw, &hs.v_fp8);
-            put_bytes(&mut raw, &hs.v_sc);
-        }
-        put_u32(&mut raw, m.ram_pages.len() as u32);
-        for rp in &m.ram_pages {
-            put_u32(&mut raw, rp.pid);
-            put_u8(&mut raw, if rp.is_fp8 { 1 } else { 0 });
-            put_bytes(&mut raw, &rp.k_bytes);
-            put_bytes(&mut raw, &rp.v_fp8);
-            put_bytes(&mut raw, &rp.v_sc);
-        }
-        put_u32(&mut raw, m.k_idx_vram_len);
-        put_bytes(&mut raw, &m.k_idx_vram_fp8);
-        put_bytes(&mut raw, &m.k_idx_vram_sc);
-        put_bytes(&mut raw, &m.k_idx_ram_fp8);
-        put_bytes(&mut raw, &m.k_idx_ram_sc);
-    }
-
-    if let Some(ref mtp) = snap.mtp {
-        put_u8(&mut raw, 1);
-        put_u64(&mut raw, mtp.mtp_pos as u64);
-        put_bytes(&mut raw, &mtp.h_prev);
-        put_bytes(&mut raw, &mtp.k_bytes);
-        put_bytes(&mut raw, &mtp.v_bytes);
-    } else {
-        put_u8(&mut raw, 0);
-    }
-
-    if let Some(ref rc) = snap.rewind_ckpt {
-        put_u8(&mut raw, 1);
-        put_u64(&mut raw, rc.rewind_pos as u64);
-        put_u32(&mut raw, rc.gdp_states.len() as u32);
-        for (s, c) in &rc.gdp_states {
-            put_bytes(&mut raw, s);
-            put_bytes(&mut raw, c);
-        }
-        put_bytes(&mut raw, &rc.mtp_h_prev);
-        put_u64(&mut raw, rc.mtp_pos as u64);
-    } else {
-        put_u8(&mut raw, 0);
-    }
-
-    // Fast Zstd level 1 (~1.5-2.0 GB/s compress on 12T / single stream ~400 MB/s -> ~100 ms!)
+fn write_snapshot_streaming<F>(path: &Path, header: &SessionHeader, write_body: F) -> Result<u64>
+where
+    F: FnOnce(&mut dyn Write) -> Result<()>,
+{
+    let hdr_json = serde_json::to_vec(header)?;
     let mut f = File::create(path)?;
     f.write_all(MAGIC)?;
     f.write_all(&VERSION.to_le_bytes())?;
     f.write_all(&(hdr_json.len() as u32).to_le_bytes())?;
     f.write_all(&hdr_json)?;
     let mut enc = zstd::stream::write::Encoder::new(f, 1)?;
-    enc.write_all(&raw)?;
+    {
+        let mut bw = BufWriter::with_capacity(256 * 1024, &mut enc);
+        write_body(&mut bw)?;
+        bw.flush()?;
+    }
     let mut f = enc.finish()?;
     f.flush()?;
     Ok(f.metadata()?.len())

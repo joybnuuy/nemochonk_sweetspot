@@ -24,7 +24,6 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const KV_AUTO_BACKUP_IDLE_SECS: u64 = 45;
-const KV_AUTO_BACKUP_PERIOD_SECS: u64 = 600; // 10-minute periodic dirty backup!
 // Coalesce SSE text chunks (~3 tokens or >=65 ms -> ~10-15 FPS smooth UI cadence, ~3x fewer JSON parses/reflows!)
 const SSE_COALESCE_TOKS: usize = 3;
 const SSE_COALESCE_MS: u64 = 65;
@@ -813,7 +812,6 @@ pub fn run_server(
     );
 
     let mut last_activity = Instant::now();
-    let mut last_backup_tick = Instant::now();
 
     loop {
         let mut req = match server.recv_timeout(Duration::from_secs(2)) {
@@ -821,20 +819,13 @@ pub fn run_server(
             Ok(None) => {
                 // Dynamically release spare expert RAM back to the OS within ~2s if another app needs memory!
                 engine.expert_cache.poll_dynamic_ram_budget();
-                // Idle tick: automatic dirty KV backup after 45s idle OR every 10 minutes!
+                // Idle-only dirty KV backup: wait until no requests are coming (>= 45s idle) so active
+                // tool-calling loops and /compact are never stalled mid-flight!
                 if engine.kv_dirty && engine.cached_prefix_len() >= 256 {
-                    let idle_s = last_activity.elapsed().as_secs();
-                    let since_bak = last_backup_tick.elapsed().as_secs();
-                    if idle_s >= KV_AUTO_BACKUP_IDLE_SECS || since_bak >= KV_AUTO_BACKUP_PERIOD_SECS {
-                        let reason = if since_bak >= KV_AUTO_BACKUP_PERIOD_SECS {
-                            "periodic_10m"
-                        } else {
-                            "idle_autosave"
-                        };
-                        if let Err(e) = engine.backup_kv_session(reason) {
+                    if last_activity.elapsed().as_secs() >= KV_AUTO_BACKUP_IDLE_SECS {
+                        if let Err(e) = engine.backup_kv_session("idle_autosave") {
                             eprintln!("[KV Backup] Auto-backup skipped/error: {}", e);
                         }
-                        last_backup_tick = Instant::now();
                     }
                 }
                 continue;
@@ -956,7 +947,6 @@ pub fn run_server(
         if method == Method::Post && (path == "/v1/kv/backup" || path == "/kv/backup") {
             match engine.backup_kv_session("manual_api") {
                 Ok(Some(slot)) => {
-                    last_backup_tick = Instant::now();
                     let body = json!({"saved": true, "slot": slot}).to_string();
                     let _ = req.respond(make_json_response(body, 200));
                 }
@@ -1355,15 +1345,31 @@ pub fn run_server(
                     stop_seqs,
                     Some(&tx),
                 );
-                let gen_res = engine.generate_stream_tokens_multimodal(
+                let mut prefill_aborted = false;
+                let tx_ka = tx.clone();
+                let gen_res = engine.generate_stream_tokens_multimodal_with_keepalive(
                     &prompt_ids,
                     img_embeds_map.as_ref(),
                     &img_sigs,
                     &sp,
                     PrefixMode::AutoReuse,
                     true,
+                    || {
+                        if prefill_aborted {
+                            return false;
+                        }
+                        if tx_ka.send(b": prefill\n\n".to_vec()).is_err() {
+                            prefill_aborted = true;
+                            false
+                        } else {
+                            true
+                        }
+                    },
                     |tid, piece| state.on_token(tid, piece),
                 );
+                if prefill_aborted {
+                    state.client_disconnected = true;
+                }
 
                 match gen_res {
                     Ok(stats) => {
