@@ -12,7 +12,8 @@ param(
     [int]$MaxSeqLen = 1048576,
     [int]$MaxOutput = 8192,
     [string]$ProviderId = "nemochonk",
-    [string]$ModelId = "nemochonk-nano-95b"
+    [string]$ModelId = "nemochonk-nano-95b",
+    [string]$CompactionBuffer = "50%"
 )
 
 $ErrorActionPreference = "Stop"
@@ -51,7 +52,7 @@ import shutil
 import sys
 from datetime import datetime
 
-config_path, global_dat, port, max_seq, max_out, prov_id, model_id, desktop_running = sys.argv[1:9]
+config_path, global_dat, port, max_seq, max_out, prov_id, model_id, desktop_running, compaction_buf = sys.argv[1:10]
 port = int(port)
 max_seq = int(max_seq)
 max_out = int(max_out)
@@ -133,11 +134,15 @@ providers[prov_id] = {
     },
 }
 
+if compaction_buf:
+    compaction = cfg.setdefault("compaction", {})
+    compaction.setdefault("buffer", compaction_buf)
+
 with open(config_path, "w", encoding="utf-8", newline="\n") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
     f.write("\n")
 print(f"[Patched] {config_path}")
-print(f"          provider={prov_id} | model={model_id} | baseURL=http://127.0.0.1:{port}/v1 | context={max_seq}")
+print(f"          provider={prov_id} | model={model_id} | baseURL=http://127.0.0.1:{port}/v1 | context={max_seq} | compaction.buffer={cfg.get('compaction', {}).get('buffer')}")
 
 # --- 2. Patch OpenCode Desktop visibility in opencode.global.dat ---
 if os.path.exists(global_dat):
@@ -175,7 +180,7 @@ $tmpPy = Join-Path $env:TEMP "patch_opencode_nemochonk.py"
 [System.IO.File]::WriteAllText($tmpPy, $pyCode, (New-Object System.Text.UTF8Encoding($false)))
 try {
     $isRun = if ($running) { "1" } else { "0" }
-    & $py $tmpPy $configPath $globalDat $Port $MaxSeqLen $MaxOutput $ProviderId $ModelId $isRun
+    & $py $tmpPy $configPath $globalDat $Port $MaxSeqLen $MaxOutput $ProviderId $ModelId $isRun $CompactionBuffer
     if ($LASTEXITCODE -ne 0) {
         throw "Patch script failed with exit code $LASTEXITCODE"
     }
