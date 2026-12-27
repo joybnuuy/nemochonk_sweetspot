@@ -1346,27 +1346,29 @@ pub fn run_server(
                     Some(&tx),
                 );
                 let mut prefill_aborted = false;
-                let tx_ka = tx.clone();
-                let gen_res = engine.generate_stream_tokens_multimodal_with_keepalive(
-                    &prompt_ids,
-                    img_embeds_map.as_ref(),
-                    &img_sigs,
-                    &sp,
-                    PrefixMode::AutoReuse,
-                    true,
-                    || {
-                        if prefill_aborted {
-                            return false;
-                        }
-                        if tx_ka.send(b": prefill\n\n".to_vec()).is_err() {
-                            prefill_aborted = true;
-                            false
-                        } else {
-                            true
-                        }
-                    },
-                    |tid, piece| state.on_token(tid, piece),
-                );
+                let gen_res = {
+                    let tx_ka = tx.clone();
+                    engine.generate_stream_tokens_multimodal_with_keepalive(
+                        &prompt_ids,
+                        img_embeds_map.as_ref(),
+                        &img_sigs,
+                        &sp,
+                        PrefixMode::AutoReuse,
+                        true,
+                        || {
+                            if prefill_aborted {
+                                return false;
+                            }
+                            if tx_ka.send(b": prefill\n\n".to_vec()).is_err() {
+                                prefill_aborted = true;
+                                false
+                            } else {
+                                true
+                            }
+                        },
+                        |tid, piece| state.on_token(tid, piece),
+                    )
+                }; // tx_ka dropped here so drop(tx) below closes the SSE channel cleanly!
                 if prefill_aborted {
                     state.client_disconnected = true;
                 }
