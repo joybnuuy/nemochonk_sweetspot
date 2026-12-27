@@ -37,7 +37,7 @@ struct CommonArgs {
     model_dir: PathBuf,
     #[arg(long, default_value_t = 0)]
     vram_slots: usize,
-    #[arg(long, default_value_t = 0.65)]
+    #[arg(long, default_value_t = 0.80)]
     vram_headroom_gb: f64,
     #[arg(long, default_value_t = 1400)]
     ram_slots: usize,
@@ -58,7 +58,7 @@ struct CommonArgs {
     /// Active MoE experts per token (6..=10; default 10 lossless; 8-9 for Max Speed tail-expert pruning)
     #[arg(long, default_value_t = 10)]
     moe_active_k: usize,
-    /// Host RAM budget (MB) for cold SplitZip-BF16 K + FP8 V archived KV pages before spilling to NVMe swap (~1800 MB = ~335K tok in RAM!)
+    /// Host RAM budget (MB) for cold SplitZip-BF16 K + FP8/INT4 V archived KV pages before spilling to NVMe swap (~1800 MB = ~520K tok in RAM with 0 MB swap!)
     #[arg(long, default_value_t = 1800)]
     kv_ram_mb: usize,
     #[arg(long, default_value_t = 0)]

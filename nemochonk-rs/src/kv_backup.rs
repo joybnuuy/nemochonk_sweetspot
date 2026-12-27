@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 4] = b"NCKV";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionHeader {
@@ -306,7 +306,8 @@ impl KvBackupStore {
                 write_u32(w, m.ram_pages.len() as u32)?;
                 for rp in &m.ram_pages {
                     write_u32(w, rp.pid)?;
-                    write_u8(w, if rp.is_fp8 { 1 } else { 0 })?;
+                    let flags = (if rp.is_fp8 { 1u8 } else { 0u8 }) | (if rp.v_is_i4 { 2u8 } else { 0u8 });
+                    write_u8(w, flags)?;
                     write_bytes(w, &rp.k_bytes)?;
                     write_bytes(w, &rp.v_fp8)?;
                     write_bytes(w, &rp.v_sc)?;
@@ -536,13 +537,16 @@ fn read_snapshot_file(path: &Path) -> Result<FullSessionSnapshot> {
         let mut ram_pages = Vec::with_capacity(n_ram);
         for _ in 0..n_ram {
             let pid = get_u32(&mut cur)?;
-            let is_fp8 = get_u8(&mut cur)? != 0;
+            let flags = get_u8(&mut cur)?;
+            let is_fp8 = (flags & 1) != 0;
+            let v_is_i4 = (flags & 2) != 0;
             let k_bytes = get_bytes(&mut cur)?;
             let v_fp8 = get_bytes(&mut cur)?;
             let v_sc = get_bytes(&mut cur)?;
             ram_pages.push(RamPageSnap {
                 pid,
                 is_fp8,
+                v_is_i4,
                 k_bytes,
                 v_fp8,
                 v_sc,
