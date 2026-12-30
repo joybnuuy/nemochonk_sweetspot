@@ -1,6 +1,7 @@
 //! Native Rust + Blackwell SM120 CUDA CLI for NemoChonk-Nano-95B-A7B-Preview.
 
 mod control_vector;
+mod cpu_warm;
 mod cuda;
 mod expert_cache;
 mod kv_backup;
@@ -39,10 +40,10 @@ struct CommonArgs {
     vram_slots: usize,
     #[arg(long, default_value_t = 0.80)]
     vram_headroom_gb: f64,
-    #[arg(long, default_value_t = 1400)]
+    #[arg(long, default_value_t = 0)]
     ram_slots: usize,
-    /// Minimum guaranteed expert RAM cache floor (GB): never shrinks below this even when OS free RAM is low (default 6.0 GB)
-    #[arg(long, default_value_t = 6.0)]
+    /// Minimum guaranteed expert RAM cache floor (GB): never shrinks below this even when OS free RAM is low (default 2.0 GB)
+    #[arg(long, default_value_t = 2.0)]
     ram_min_gb: f64,
     /// Dynamic target free OS RAM (GB): auto-expands exclusive warm victim RAM cache above --ram-min-gb when spare RAM exists and trims extra RAM when free RAM drops below this target (default 2.0 GB; 0.0 = static)
     #[arg(long, default_value_t = 2.0)]
@@ -131,6 +132,9 @@ struct CommonArgs {
     profile: bool,
     #[arg(long)]
     no_cuda_graphs: bool,
+    /// Disable direct CPU AVX2 execution of RAM-resident warm experts (default ON: bypasses OCuLink H2D & avoids VRAM eviction)
+    #[arg(long)]
+    no_cpu_ram_experts: bool,
     /// Enable lossless Huff-MXFP8 resident trunk compression (opt-in; saves 437 MB VRAM)
     #[arg(long)]
     compress_trunk: bool,
@@ -213,6 +217,7 @@ impl CommonArgs {
             mtp_vocab_limit: self.mtp_vocab_limit,
             profile: self.profile,
             cuda_graphs: !self.no_cuda_graphs,
+            cpu_ram_experts: !self.no_cpu_ram_experts,
             compress_trunk: self.compress_trunk,
             e8p_vram_ratio: self.e8p_vram_ratio,
             e8p_rank_thresh: self.e8p_rank_thresh,

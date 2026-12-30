@@ -7537,3 +7537,154 @@ extern "C" __global__ __launch_bounds__(128, 4) void q3d28_prefill_w2_sparse16_s
     const int* __restrict__ exp_slots, const int* __restrict__ exp_tok_cnt, const int* __restrict__ exp_tok_ids,
     const float* __restrict__ exp_tok_ws, float* __restrict__ acc_all
 ) { q3_prefill_w2_sparse16_body<2>(mid_f16, w2_slab, s2_slab, exp_slots, exp_tok_cnt, exp_tok_ids, exp_tok_ws, acc_all); }
+
+// ============================================================================
+// 2-Phase Split GDP Prefill:
+//   Phase A (`gdp_prefill_prep_sm120`): Grid (T, 24, 1), Block (128, 1, 1) —
+//     normalizes q, k0, k1, k2 IN-PLACE inside qkv_all and precomputes (b0, b1, b2, alpha)
+//     ONCE per (t, h) with double-precision Taylor exp near 0 (eliminating 4x redundant
+//     norms & 32 barriers per 8 tokens from the sequential recurrence loop!).
+//   Phase B (`gdp_prefill_scan8_sm120`): Grid (24, 8, 1) = 192 blocks!, Block (128, 1, 1) —
+//     2 rows/warp in registers (half reg pressure, 2x SM occupancy), 1 barrier per 8 tokens!
+// ============================================================================
+extern "C" __global__ void gdp_prefill_prep_sm120(
+    float*     __restrict__ qkv_all,   // [T, 16896] f32 (normalized q,k0,k1,k2 written in-place!)
+    const u16* __restrict__ proj_all,  // [T, 18528] bf16
+    const u16* __restrict__ a_log,     // [24] bf16
+    const u16* __restrict__ dt_bias,   // [24] bf16
+    float*     __restrict__ ba_out     // [T, 24, 4] f32 = {b0, b1, b2, alpha}
+) {
+    int ti   = blockIdx.x;
+    int h    = blockIdx.y;
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float s_red[4];
+    __shared__ float s_inv;
+    auto norm_inv = [&](float val) -> float {
+        float sq = warp_sum(val * val);
+        if (lane == 0) s_red[wid] = sq;
+        __syncthreads();
+        float tot = (tid < 4) ? s_red[tid] : 0.0f;
+        tot = warp_sum(tot);
+        if (tid == 0) s_inv = rsqrtf(tot + 1e-6f);
+        __syncthreads();
+        float res = s_inv;
+        __syncthreads();
+        return res;
+    };
+
+    float* qkv = qkv_all + (u64)ti * 16896ULL;
+    float qv = qkv[h * 128 + tid];
+    float k0 = qkv[3072 + (h * 3 + 0) * 128 + tid];
+    float k1 = qkv[3072 + (h * 3 + 1) * 128 + tid];
+    float k2 = qkv[3072 + (h * 3 + 2) * 128 + tid];
+
+    qkv[h * 128 + tid]                  = qv * norm_inv(qv) * 0.08838834764831845f;
+    qkv[3072 + (h * 3 + 0) * 128 + tid] = k0 * norm_inv(k0);
+    qkv[3072 + (h * 3 + 1) * 128 + tid] = k1 * norm_inv(k1);
+    qkv[3072 + (h * 3 + 2) * 128 + tid] = k2 * norm_inv(k2);
+
+    const u16* rest = proj_all + (u64)ti * 18528ULL + 16896ULL;
+    float* ba = ba_out + ((u64)ti * 24ULL + (u64)h) * 4ULL;
+    if (tid < 3) {
+        ba[tid] = fast_sigmoid(bf16_to_f32(rest[1536 + h * 3 + tid]));
+    } else if (tid == 3) {
+        float al = bf16_to_f32(a_log[h]);
+        float dt = bf16_to_f32(dt_bias[h]);
+        float a  = bf16_to_f32(rest[1536 + 72 + h]);
+        float ad = a + dt;
+        float sp = (ad > 20.0f) ? ad : log1pf(__expf(fmaxf(ad, -60.0f)));
+        double g = -(double)expf(al) * (double)sp;
+        // Double-precision Taylor near 0 avoids single-precision expf bias compounding over long contexts
+        float alpha = (fabs(g) < 0.03125)
+            ? (float)(1.0 + g * (1.0 + g * (0.5 + g * (1.0 / 6.0 + g * (1.0 / 24.0 + g * (1.0 / 120.0))))))
+            : __expf((float)g);
+        ba[3] = alpha;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void gdp_prefill_scan8_sm120(
+    float*       __restrict__ S,        // [24, 64, 128] f32
+    const float* __restrict__ qkv_all,  // [T, 16896] f32 (pre-normalized q, k0, k1, k2 + raw v)
+    const u16*   __restrict__ proj_all, // [T, 18528] bf16 (only gate cols 16896..18432 read!)
+    const float* __restrict__ ba_all,   // [T, 24, 4] f32
+    float*       __restrict__ go_f32,   // [T, 1536] f32
+    int T
+) {
+    int h      = blockIdx.x; // 0..23
+    int v_blk  = blockIdx.y; // 0..7
+    int tid    = threadIdx.x;
+    int wid    = tid >> 5;   // 0..3
+    int lane   = tid & 31;
+    int v_base = v_blk * 8;
+
+    __shared__ float s_q[8][128];
+    __shared__ float s_k[8][3][128];
+    __shared__ float s_v[8][3][8];
+    __shared__ float s_ba[8][4];
+    __shared__ float s_gate[8][8];
+
+    float* S_h = S + (u64)h * (64ULL * 128ULL);
+    float4 s0 = *(reinterpret_cast<float4*>(S_h + (v_base + wid + 0) * 128) + lane);
+    float4 s1 = *(reinterpret_cast<float4*>(S_h + (v_base + wid + 4) * 128) + lane);
+
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        int tc = min(8, T - t0);
+        // Load all tc tokens into shared memory with ONE single __syncthreads()!
+        for (int ci = 0; ci < tc; ++ci) {
+            int ti = t0 + ci;
+            const float* qkv = qkv_all + (u64)ti * 16896ULL;
+            s_q[ci][tid]    = qkv[h * 128 + tid];
+            s_k[ci][0][tid] = qkv[3072 + (h * 3 + 0) * 128 + tid];
+            s_k[ci][1][tid] = qkv[3072 + (h * 3 + 1) * 128 + tid];
+            s_k[ci][2][tid] = qkv[3072 + (h * 3 + 2) * 128 + tid];
+            if (tid < 8) {
+                s_v[ci][0][tid] = qkv[3072 + 9216 + (h * 3 + 0) * 64 + v_base + tid];
+                s_v[ci][1][tid] = qkv[3072 + 9216 + (h * 3 + 1) * 64 + v_base + tid];
+                s_v[ci][2][tid] = qkv[3072 + 9216 + (h * 3 + 2) * 64 + v_base + tid];
+                float gv = bf16_to_f32(proj_all[(u64)ti * 18528ULL + 16896ULL + (u64)(h * 64 + v_base + tid)]);
+                s_gate[ci][tid] = fast_silu(gv);
+            } else if (tid < 12) {
+                s_ba[ci][tid - 8] = ba_all[((u64)ti * 24ULL + (u64)h) * 4ULL + (u64)(tid - 8)];
+            }
+        }
+        __syncthreads();
+
+        for (int ci = 0; ci < tc; ++ci) {
+            int ti = t0 + ci;
+            float b0    = s_ba[ci][0];
+            float b1    = s_ba[ci][1];
+            float b2    = s_ba[ci][2];
+            float alpha = s_ba[ci][3];
+            float4 k0_r = *reinterpret_cast<const float4*>(s_k[ci][0] + lane * 4);
+            float4 k1_r = *reinterpret_cast<const float4*>(s_k[ci][1] + lane * 4);
+            float4 k2_r = *reinterpret_cast<const float4*>(s_k[ci][2] + lane * 4);
+            float4 q_r  = *reinterpret_cast<const float4*>(s_q[ci] + lane * 4);
+
+            auto step_row = [&](float4 &s, int lv) {
+                s.x *= alpha; s.y *= alpha; s.z *= alpha; s.w *= alpha;
+                float d0 = warp_sum_all(s.x * k0_r.x + s.y * k0_r.y + s.z * k0_r.z + s.w * k0_r.w);
+                float c0 = (s_v[ci][0][lv] - d0) * b0;
+                s.x = fmaf(c0, k0_r.x, s.x); s.y = fmaf(c0, k0_r.y, s.y); s.z = fmaf(c0, k0_r.z, s.z); s.w = fmaf(c0, k0_r.w, s.w);
+                float d1 = warp_sum_all(s.x * k1_r.x + s.y * k1_r.y + s.z * k1_r.z + s.w * k1_r.w);
+                float c1 = (s_v[ci][1][lv] - d1) * b1;
+                s.x = fmaf(c1, k1_r.x, s.x); s.y = fmaf(c1, k1_r.y, s.y); s.z = fmaf(c1, k1_r.z, s.z); s.w = fmaf(c1, k1_r.w, s.w);
+                float d2 = warp_sum_all(s.x * k2_r.x + s.y * k2_r.y + s.z * k2_r.z + s.w * k2_r.w);
+                float c2 = (s_v[ci][2][lv] - d2) * b2;
+                s.x = fmaf(c2, k2_r.x, s.x); s.y = fmaf(c2, k2_r.y, s.y); s.z = fmaf(c2, k2_r.z, s.z); s.w = fmaf(c2, k2_r.w, s.w);
+                float ov = warp_sum(s.x * q_r.x + s.y * q_r.y + s.z * q_r.z + s.w * q_r.w);
+                if (lane == 0) {
+                    go_f32[(u64)ti * 1536ULL + (u64)(h * 64 + v_base + lv)] = ov * s_gate[ci][lv];
+                }
+            };
+            step_row(s0, wid + 0);
+            step_row(s1, wid + 4);
+        }
+        __syncthreads();
+    }
+
+    *(reinterpret_cast<float4*>(S_h + (v_base + wid + 0) * 128) + lane) = s0;
+    *(reinterpret_cast<float4*>(S_h + (v_base + wid + 4) * 128) + lane) = s1;
+}

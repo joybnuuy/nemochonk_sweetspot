@@ -49,7 +49,7 @@ pub struct EngineConfig {
     pub vram_slots: usize,       // 0 = auto-fit with vram_headroom_gb
     pub vram_headroom_gb: f64,
     pub ram_slots: usize,
-    pub ram_min_gb: f64,      // Minimum guaranteed expert RAM cache floor (GB, default 6.0)
+    pub ram_min_gb: f64,      // Minimum guaranteed expert RAM cache floor (GB, default 2.0)
     pub ram_headroom_gb: f64, // Dynamic target free system RAM (GB, default 2.0); 0.0 = static floor/ram_slots
     pub max_seq_len: usize,
     pub dsa_thresh: usize,
@@ -83,6 +83,7 @@ pub struct EngineConfig {
     pub mtp_vocab_limit: usize, // lossless MTP draft shortlist rows (e.g. 65536 -> 4x faster draft LM head, 0 extra VRAM!)
     pub profile: bool,
     pub cuda_graphs: bool,
+    pub cpu_ram_experts: bool,// Execute warm RAM-resident experts directly on CPU AVX2 (0 OCuLink H2D, 0 VRAM eviction!)
     pub compress_trunk: bool, // lossless Huff-MXFP8 resident trunk compression (+175 hot VRAM expert slots!)
     pub e8p_vram_ratio: f64,  // 0.0 = pure 4-bit MXFP4; 0.60 = 60% of VRAM slab for 2-bit E8P-512!
     pub e8p_rank_thresh: usize,
@@ -104,8 +105,8 @@ impl Default for EngineConfig {
             model_dir: PathBuf::from("model"),
             vram_slots: 0,
             vram_headroom_gb: 0.80,
-            ram_slots: 1400, // Fallback static cap when ram_min_gb == 0.0 && ram_headroom_gb == 0.0
-            ram_min_gb: 6.0, // Always keep at least 6.0 GB exclusive warm victim RAM cache even under pressure!
+            ram_slots: 0,    // Optional explicit static slot cap (0 = sized from ram_min_gb / ram_headroom_gb)
+            ram_min_gb: 2.0, // Always keep at least 2.0 GB exclusive warm victim RAM cache even under pressure!
             ram_headroom_gb: 2.0, // Dynamically grow above ram_min_gb while keeping >=2.0 GB OS RAM free!
             max_seq_len: 1_048_576,
             dsa_thresh: 16_384,
@@ -139,6 +140,7 @@ impl Default for EngineConfig {
             mtp_vocab_limit: 65536,
             profile: false,
             cuda_graphs: true,
+            cpu_ram_experts: true,
             compress_trunk: false,
             e8p_vram_ratio: 0.0,
             e8p_rank_thresh: 3,
@@ -1052,6 +1054,8 @@ struct Workspace {
     verify_mid: DeviceBuf,     // MAX_VERIFY_EXPERTS * 5 * 4096 * 2B (~2.0 MB)
     d_ver_r_pkt: DeviceBuf,    // 3200 B
     h_ver_r_pin: PinnedBuf,    // 3200 B pinned
+    h_ver_z_pin: PinnedBuf,    // MAX_SPEC_VERIFY * 1280 * 2B (12.8 KB pinned D2H of z for CPU RAM experts!)
+    h_cpu_acc_pin: PinnedBuf,  // MAX_SPEC_VERIFY * 768 * 4B (15.4 KB pinned H2D of CPU RAM expert delta!)
     d_ver_la_logits: DeviceBuf,// MAX_SPEC_VERIFY * 512 * 2B (5 KB)
     // 28-layer ring of per-layer verify metadata (4 disjoint quarters x 2400B for Mixed 4b+2b Split-Wave MoE!)
     d_ver_meta: DeviceBuf,     // 28 * 9600 B
@@ -1144,6 +1148,8 @@ impl Workspace {
             verify_mid: ctx.alloc((MAX_VERIFY_EXPERTS * MAX_SPEC_VERIFY).max(256) * 4096 * 2)?,
             d_ver_r_pkt: ctx.alloc(3200)?,
             h_ver_r_pin: ctx.alloc_pinned(3200)?,
+            h_ver_z_pin: ctx.alloc_pinned(MAX_SPEC_VERIFY * 1280 * 2)?,
+            h_cpu_acc_pin: ctx.alloc_pinned(MAX_SPEC_VERIFY * 768 * 4)?,
             d_ver_la_logits: ctx.alloc(MAX_SPEC_VERIFY * 512 * 2)?,
             d_ver_meta: ctx.alloc(28 * VER_META_LAYER_BYTES)?,
             h_ver_meta_pin: ctx.alloc_pinned(28 * VER_META_LAYER_BYTES)?,
@@ -1411,6 +1417,7 @@ pub struct NemoChonkEngine {
     host_emb_bf16_tmp: Vec<u16>,
     host_logits_bf16: Vec<u16>,
     ver_hits: Vec<(usize, i32, bool)>,
+    ver_cpu_ram: Vec<(usize, Arc<Vec<u8>>)>,
     ver_misses: Vec<(usize, u16, u8)>,
     ver_miss_slots: Vec<(usize, i32, bool)>,
     la_active_countdown: u32,
@@ -1945,6 +1952,7 @@ impl NemoChonkEngine {
             host_emb_bf16_tmp: Vec::new(),
             host_logits_bf16: vec![0u16; MAX_SPEC_VERIFY * VOCAB_SIZE],
             ver_hits: Vec::with_capacity(MAX_VERIFY_EXPERTS),
+            ver_cpu_ram: Vec::with_capacity(MAX_VERIFY_EXPERTS),
             ver_misses: Vec::with_capacity(MAX_VERIFY_EXPERTS),
             ver_miss_slots: Vec::with_capacity(MAX_VERIFY_EXPERTS),
             la_active_countdown: 8,
@@ -3184,6 +3192,9 @@ impl NemoChonkEngine {
             }
         }
         self.ws.d_ver_r_pkt.copy_to_host_async_at(0, self.ws.h_ver_r_pin.ptr, copy_bytes, st)?;
+        if self.cfg.cpu_ram_experts {
+            self.ws.moe_gd.copy_to_host_async_at(0, self.ws.h_ver_z_pin.ptr, t * 1280 * 2, st)?;
+        }
         Ok(())
     }
 
@@ -4304,22 +4315,31 @@ impl NemoChonkEngine {
                         ];
                         unsafe { self.ctx.launch(f_conv, (66, 1, 1), (256, 1, 1), 0, st, &mut args)?; }
 
-                        let mut s_p = g.state_s.ptr;
                         let mut q_p = self.ws.gdp_qkv.ptr;
                         let mut pr_p = self.ws.gdp_proj.ptr;
                         let mut al_p = g.a_log.ptr;
                         let mut dt_p = g.dt_bias.ptr;
-                        let mut go_f32_p = self.ws.dense_h.ptr; // unused during mixer, 3.1 MB >> 0.79 MB needed
-                        let mut a_rec: [*mut c_void; 7] = [
-                            &mut s_p as *mut _ as *mut c_void,
+                        let mut ba_p = self.ws.moe_mid.ptr; // 96 KB << 4 MB, unused during GDP mixer!
+                        let mut a_prep: [*mut c_void; 5] = [
                             &mut q_p as *mut _ as *mut c_void,
                             &mut pr_p as *mut _ as *mut c_void,
                             &mut al_p as *mut _ as *mut c_void,
                             &mut dt_p as *mut _ as *mut c_void,
+                            &mut ba_p as *mut _ as *mut c_void,
+                        ];
+                        unsafe { self.ctx.launch(self.ctx.k.gdp_prefill_prep, (t as u32, 24, 1), (128, 1, 1), 0, st, &mut a_prep)?; }
+
+                        let mut s_p = g.state_s.ptr;
+                        let mut go_f32_p = self.ws.dense_h.ptr; // unused during mixer, 3.1 MB >> 0.79 MB needed
+                        let mut a_scan: [*mut c_void; 6] = [
+                            &mut s_p as *mut _ as *mut c_void,
+                            &mut q_p as *mut _ as *mut c_void,
+                            &mut pr_p as *mut _ as *mut c_void,
+                            &mut ba_p as *mut _ as *mut c_void,
                             &mut go_f32_p as *mut _ as *mut c_void,
                             &mut t_i as *mut _ as *mut c_void,
                         ];
-                        unsafe { self.ctx.launch(self.ctx.k.gdp_prefill_recur_split4, (24, 4, 1), (128, 1, 1), 0, st, &mut a_rec)?; }
+                        unsafe { self.ctx.launch(self.ctx.k.gdp_prefill_scan8, (24, 8, 1), (128, 1, 1), 0, st, &mut a_scan)?; }
 
                         let mut on_p = g.o_norm.ptr;
                         let mut o_p = self.ws.gdp_out.ptr;
@@ -4678,22 +4698,31 @@ impl NemoChonkEngine {
                     ];
                     unsafe { self.ctx.launch(f_conv, (66, 1, 1), (256, 1, 1), 0, st, &mut args)?; }
 
-                    let mut s_p = g.state_s.ptr;
                     let mut q_p = self.ws.gdp_qkv.ptr;
                     let mut pr_p = self.ws.gdp_proj.ptr;
                     let mut al_p = g.a_log.ptr;
                     let mut dt_p = g.dt_bias.ptr;
-                    let mut go_f32_p = self.ws.dense_h.ptr;
-                    let mut a_rec: [*mut c_void; 7] = [
-                        &mut s_p as *mut _ as *mut c_void,
+                    let mut ba_p = self.ws.moe_mid.ptr;
+                    let mut a_prep: [*mut c_void; 5] = [
                         &mut q_p as *mut _ as *mut c_void,
                         &mut pr_p as *mut _ as *mut c_void,
                         &mut al_p as *mut _ as *mut c_void,
                         &mut dt_p as *mut _ as *mut c_void,
+                        &mut ba_p as *mut _ as *mut c_void,
+                    ];
+                    unsafe { self.ctx.launch(self.ctx.k.gdp_prefill_prep, (t as u32, 24, 1), (128, 1, 1), 0, st, &mut a_prep)?; }
+
+                    let mut s_p = g.state_s.ptr;
+                    let mut go_f32_p = self.ws.dense_h.ptr;
+                    let mut a_scan: [*mut c_void; 6] = [
+                        &mut s_p as *mut _ as *mut c_void,
+                        &mut q_p as *mut _ as *mut c_void,
+                        &mut pr_p as *mut _ as *mut c_void,
+                        &mut ba_p as *mut _ as *mut c_void,
                         &mut go_f32_p as *mut _ as *mut c_void,
                         &mut t_i as *mut _ as *mut c_void,
                     ];
-                    unsafe { self.ctx.launch(self.ctx.k.gdp_prefill_recur_split4, (24, 4, 1), (128, 1, 1), 0, st, &mut a_rec)?; }
+                    unsafe { self.ctx.launch(self.ctx.k.gdp_prefill_scan8, (24, 8, 1), (128, 1, 1), 0, st, &mut a_scan)?; }
 
                     let mut on_p = g.o_norm.ptr;
                     let mut o_p = self.ws.gdp_out.ptr;
@@ -5970,8 +5999,20 @@ impl NemoChonkEngine {
             let next_moe = moe_blocks.get(mi + 1).copied();
 
             // Pass 2: ONE SINGLE SWEEP over <=512 unique experts across ALL N tokens!
+            // `skip_tail`: on the final MoE block (when no trailing blocks follow), skip routed experts
+            // for prefix tokens whose final hidden state is never read by LM Head or MTP KV (bit-exact!).
+            let gap_end_check = next_moe.unwrap_or(self.blocks.len());
+            let pass2_start_ti = if next_moe.is_none() && gap_end_check == bi + 1 {
+                if sync_mtp && self.mtp.is_some() {
+                    n.saturating_sub(crate::kv_cache::MTP_KV_WINDOW + MAX_PREFILL_CHUNK)
+                } else {
+                    n.saturating_sub(1)
+                }
+            } else {
+                0
+            };
             let mut exp_map: HashMap<u16, (Vec<i32>, Vec<f32>)> = HashMap::with_capacity(512);
-            for ti in 0..n {
+            for ti in pass2_start_ti..n {
                 if let Some(tw) = self.trace_writer.as_mut() {
                     let mut top16_ids = [0u16; 16];
                     let mut top16_sel = [0.0f32; 16];
@@ -6026,6 +6067,9 @@ impl NemoChonkEngine {
                 let slots = self.expert_cache.fetch_experts_mixed(moe_layer_idx, chunk, false)?;
                 if ci + 1 < chunks.len() {
                     self.expert_cache.prefetch_prefill_batch(moe_layer_idx, chunks[ci + 1], chunk)?;
+                }
+                if ci + 2 < chunks.len() {
+                    self.expert_cache.prefetch_prefill_batch(moe_layer_idx, chunks[ci + 2], chunk)?;
                 }
                 batch_wave.clear();
                 batch_cnt.clear();
@@ -6452,11 +6496,13 @@ impl NemoChonkEngine {
                         }
                     }
                 }
-                // 1. Fire rank-aware parallel 2-priority async NVMe/RAM fetches for ALL unique experts BEFORE mixer!
+                // 1. Fire rank-aware parallel 2-priority async NVMe fetches for ALL unique experts BEFORE mixer!
+                //    When cpu_ram_experts=true, RAM-resident Q3/2D8/Q2 experts stay in RAM and run directly on CPU AVX2!
                 self.expert_cache.start_fetch_async_ranked(
                     moe_layer_idx,
                     &unique_eids[..n_unique],
                     &min_ranks[..n_unique],
+                    self.cfg.cpu_ram_experts,
                 )?;
 
                 // 2. Confidence-gated L+1 & L+2 Lookahead across verify tokens while layer `L` runs!
@@ -6482,7 +6528,7 @@ impl NemoChonkEngine {
                                     *(hptr.add(la_off + ti * 128 + 64) as *const [f32; 16]),
                                 )
                             };
-                            self.expert_cache.prefetch_lookahead(l1, &la_ids, &la_sel, protect, p_th, max_enq, r_cap, true, true)?;
+                            self.expert_cache.prefetch_lookahead(l1, &la_ids, &la_sel, protect, p_th, max_enq, r_cap, true, !self.cfg.cpu_ram_experts)?;
                         }
                     }
                     if let Some(l2) = la2_layer {
@@ -6546,24 +6592,73 @@ impl NemoChonkEngine {
                     + self.expert_cache.stats.ram_hits
                     + self.expert_cache.stats.ram2_hits;
 
-                // Zero acc_all ONCE before Wave 1 + Wave 2 atomicAdd accumulation!
-                unsafe {
-                    let _ = (self.ctx.api.cu_memset_d8_async)(self.ws.moe_acc.ptr, 0, t * 768 * 4, st);
-                }
-
-                // Split into Wave 1 (already resident in 4b or 2b VRAM, pinned!) and Wave 2 (NVMe/RAM/H2D)
-                self.expert_cache.split_pin_vram_hits(
+                // 3-Way Split right after `ver_body` (GDP/MQA + Shared) is queued asynchronously on GPU:
+                //   CPU-RAM: RAM-resident warm Q3/2D8/Q2 runs on CPU AVX2 RIGHT NOW hidden inside the GPU's
+                //            `ver_body` (~300-500 us) + NVMe fetch window, then copies directly into `ws.moe_acc`
+                //            (replacing cuMemsetD8Async zeroing — 0 extra kernel, 0 OCuLink H2D, 0 VRAM eviction!)
+                //   Wave 1:  VRAM-resident 4b + warm Q3/2D8/Q2 (GPU immediate!)
+                //   Wave 2:  NVMe-only misses (already kicked off before `ver_body` -> GPU Wave-2!)
+                self.expert_cache.split_pin_vram_and_cpu_ram(
                     moe_layer_idx,
                     &unique_eids[..n_unique],
                     &min_ranks[..n_unique],
                     true,
+                    self.cfg.cpu_ram_experts,
                     &mut self.ver_hits,
+                    &mut self.ver_cpu_ram,
                     &mut self.ver_misses,
                 )?;
                 let ring_idx = bi % 28;
                 let base_off = ring_idx * VER_META_LAYER_BYTES;
 
-                // WAVE 1: Launch ALL already-resident VRAM experts IMMEDIATELY (4b MXFP4 + 2b E8P-512, ZERO wait!)
+                // WAVE 2A (Non-blocking): ensure any remaining NVMe misses are queued BEFORE CPU AVX2 starts!
+                let pending_nvme = if !self.ver_misses.is_empty() {
+                    Some(self.expert_cache.enqueue_verify_misses(
+                        moe_layer_idx,
+                        &self.ver_misses,
+                        true,
+                        &mut self.ver_miss_slots,
+                    )?)
+                } else {
+                    None
+                };
+
+                // CPU-RAM WAVE (overlapped with GPU `ver_body` + NVMe I/O!):
+                // Writes initial `[t, 768]` f32 sum directly to `ws.moe_acc` (or zeros `ws.moe_acc` if none)!
+                if !self.ver_cpu_ram.is_empty() {
+                    let jobs: Vec<crate::cpu_warm::CpuRamExpertJob<'_>> = self
+                        .ver_cpu_ram
+                        .iter()
+                        .map(|(u, buf)| crate::cpu_warm::CpuRamExpertJob {
+                            orig_u: *u,
+                            payload: buf.as_slice(),
+                        })
+                        .collect();
+                    let z_gd_bf16 = unsafe {
+                        std::slice::from_raw_parts(self.ws.h_ver_z_pin.ptr as *const u16, t * 1280)
+                    };
+                    let acc_slice = unsafe {
+                        std::slice::from_raw_parts_mut(self.ws.h_cpu_acc_pin.ptr as *mut f32, t * 768)
+                    };
+                    crate::cpu_warm::eval_ram_experts_batch(
+                        &jobs,
+                        z_gd_bf16,
+                        t,
+                        self.expert_cache.q3_w2_mode,
+                        &tok_cnt[..n_unique],
+                        &tok_ids[..n_unique * MAX_SPEC_VERIFY],
+                        &tok_ws[..n_unique * MAX_SPEC_VERIFY],
+                        acc_slice,
+                    );
+                    self.ver_cpu_ram.clear();
+                    self.ws.moe_acc.copy_from_host_async_at(0, self.ws.h_cpu_acc_pin.ptr, t * 768 * 4, st)?;
+                } else {
+                    unsafe {
+                        let _ = (self.ctx.api.cu_memset_d8_async)(self.ws.moe_acc.ptr, 0, t * 768 * 4, st);
+                    }
+                }
+
+                // WAVE 1: Launch ALL already-resident VRAM experts IMMEDIATELY (4b MXFP4 + warm Q3/2D8/Q2, ZERO wait!)
                 self.launch_verify_wave_mixed(
                     &self.ver_hits,
                     &tok_cnt[..n_unique],
@@ -6573,12 +6668,13 @@ impl NemoChonkEngine {
                     base_off + VER_META_WAVE_BYTES,
                 )?;
 
-                // WAVE 2: Wait for missed experts while Wave 1 computes on RTX 5060 Ti, then accumulate Wave 2!
-                if !self.ver_misses.is_empty() {
+                // WAVE 2B: Wait for missed NVMe experts and accumulate Wave 2!
+                if let Some((pending_arr, n_pend)) = pending_nvme {
                     let t_fw = if do_prof { Some(Instant::now()) } else { None };
-                    self.expert_cache.fetch_misses_and_unpin(
+                    self.expert_cache.wait_verify_misses_and_unpin(
                         moe_layer_idx,
                         &self.ver_misses,
+                        &pending_arr[..n_pend],
                         &self.ver_hits,
                         true,
                         &mut self.ver_miss_slots,
@@ -10490,5 +10586,179 @@ mod sparse_w2_tests {
         dry.push_generated(5191); // 192nd verbatim duplicate tool-call token (3rd copy!)
         assert!(dry.compute_penalties().is_empty(), "Still ZERO logit mutation inside ToolArgs!");
         assert!(dry.is_duplicate_tool_loop(), "3rd verbatim >=192-tok duplicate tool call must trip clean circuit breaker!");
+    }
+
+    #[test]
+    fn two_phase_gdp_and_cpu_warm_parity() {
+        let cache_dir = PathBuf::from(".cuda_cache");
+        let Ok(ctx) = CudaContext::new(0, KERNEL_CU_SRC, &cache_dir) else { return };
+        let st = ctx.compute_stream;
+        let mut rng = 0xCAFE_BEEF_1357_2468u64;
+
+        // 1) 2-Phase GDP Prefill (`gdp_prefill_prep` + `gdp_prefill_scan8`) vs `gdp_prefill_recur_split4`!
+        const T_GDP: usize = 32;
+        let mut h_qkv = vec![0.0f32; T_GDP * 16896];
+        for v in &mut h_qkv {
+            *v = ((xorshift64(&mut rng) % 2001) as f32 - 1000.0) * 0.002;
+        }
+        let mut h_proj = vec![0u16; T_GDP * 18528];
+        for v in &mut h_proj {
+            let f = ((xorshift64(&mut rng) % 2001) as f32 - 1000.0) * 0.001;
+            *v = (f.to_bits() >> 16) as u16;
+        }
+        let h_al = vec![0xBF80u16; 24]; // -1.0 bf16
+        let h_dt = vec![0xBF00u16; 24]; // -0.5 bf16
+        let d_s_ref = ctx.alloc_zeroed(24 * 64 * 128 * 4).unwrap();
+        let d_s_new = ctx.alloc_zeroed(24 * 64 * 128 * 4).unwrap();
+        let d_qkv_ref = ctx.alloc(h_qkv.len() * 4).unwrap();
+        let d_qkv_new = ctx.alloc(h_qkv.len() * 4).unwrap();
+        let d_proj = ctx.alloc(h_proj.len() * 2).unwrap();
+        let d_al = ctx.alloc(48).unwrap();
+        let d_dt = ctx.alloc(48).unwrap();
+        let d_ba = ctx.alloc(T_GDP * 24 * 4 * 4).unwrap();
+        let d_go_ref = ctx.alloc_zeroed(T_GDP * 1536 * 4).unwrap();
+        let d_go_new = ctx.alloc_zeroed(T_GDP * 1536 * 4).unwrap();
+        d_qkv_ref.copy_from_host_async_at(0, h_qkv.as_ptr() as *const u8, h_qkv.len() * 4, st).unwrap();
+        d_qkv_new.copy_from_host_async_at(0, h_qkv.as_ptr() as *const u8, h_qkv.len() * 4, st).unwrap();
+        d_proj.copy_from_host_async_at(0, h_proj.as_ptr() as *const u8, h_proj.len() * 2, st).unwrap();
+        d_al.copy_from_host_async_at(0, h_al.as_ptr() as *const u8, 48, st).unwrap();
+        d_dt.copy_from_host_async_at(0, h_dt.as_ptr() as *const u8, 48, st).unwrap();
+        {
+            let mut sp = d_s_ref.ptr; let mut qp = d_qkv_ref.ptr; let mut pp = d_proj.ptr;
+            let mut al = d_al.ptr; let mut dt = d_dt.ptr; let mut go = d_go_ref.ptr; let mut ti = T_GDP as i32;
+            let mut a: [*mut c_void; 7] = [
+                &mut sp as *mut _ as *mut c_void, &mut qp as *mut _ as *mut c_void, &mut pp as *mut _ as *mut c_void,
+                &mut al as *mut _ as *mut c_void, &mut dt as *mut _ as *mut c_void, &mut go as *mut _ as *mut c_void,
+                &mut ti as *mut _ as *mut c_void,
+            ];
+            unsafe { ctx.launch(ctx.k.gdp_prefill_recur_split4, (24, 4, 1), (128, 1, 1), 0, st, &mut a).unwrap(); }
+        }
+        {
+            let mut qp = d_qkv_new.ptr; let mut pp = d_proj.ptr; let mut al = d_al.ptr; let mut dt = d_dt.ptr; let mut ba = d_ba.ptr;
+            let mut ap: [*mut c_void; 5] = [
+                &mut qp as *mut _ as *mut c_void, &mut pp as *mut _ as *mut c_void, &mut al as *mut _ as *mut c_void,
+                &mut dt as *mut _ as *mut c_void, &mut ba as *mut _ as *mut c_void,
+            ];
+            unsafe { ctx.launch(ctx.k.gdp_prefill_prep, (T_GDP as u32, 24, 1), (128, 1, 1), 0, st, &mut ap).unwrap(); }
+            let mut sp = d_s_new.ptr; let mut go = d_go_new.ptr; let mut ti = T_GDP as i32;
+            let mut ascan: [*mut c_void; 6] = [
+                &mut sp as *mut _ as *mut c_void, &mut qp as *mut _ as *mut c_void, &mut pp as *mut _ as *mut c_void,
+                &mut ba as *mut _ as *mut c_void, &mut go as *mut _ as *mut c_void, &mut ti as *mut _ as *mut c_void,
+            ];
+            unsafe { ctx.launch(ctx.k.gdp_prefill_scan8, (24, 8, 1), (128, 1, 1), 0, st, &mut ascan).unwrap(); }
+        }
+        ctx.sync_compute().unwrap();
+        let mut go_r = vec![0.0f32; T_GDP * 1536];
+        let mut go_n = vec![0.0f32; T_GDP * 1536];
+        d_go_ref.copy_to_host(unsafe { std::slice::from_raw_parts_mut(go_r.as_mut_ptr() as *mut u8, go_r.len() * 4) }).unwrap();
+        d_go_new.copy_to_host(unsafe { std::slice::from_raw_parts_mut(go_n.as_mut_ptr() as *mut u8, go_n.len() * 4) }).unwrap();
+        let max_gdp_err = go_r.iter().zip(go_n.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("[GDP 2-Phase Parity] max_abs_err={:.3e}", max_gdp_err);
+        assert!(max_gdp_err < 1e-4, "GDP 2-phase parity error too high: {}", max_gdp_err);
+
+        // 3) CPU AVX2 Warm Expert Execution vs GPU `q3_verify_w1` + `q3d28/q3q2/q3_verify_w2`!
+        let mut h_z = vec![0u16; 4 * 1280];
+        for v in &mut h_z {
+            let f = ((xorshift64(&mut rng) % 2001) as f32 - 1000.0) * 0.005;
+            *v = (f.to_bits() >> 16) as u16;
+        }
+        let d_z = ctx.alloc(h_z.len() * 2).unwrap();
+        d_z.copy_from_host_async_at(0, h_z.as_ptr() as *const u8, h_z.len() * 2, st).unwrap();
+        let d_w1_4 = ctx.alloc(1_572_864).unwrap();
+        let d_s1_4 = ctx.alloc(98_304).unwrap();
+        let d_w2_4 = ctx.alloc(1_572_864).unwrap();
+        let d_s2_4 = ctx.alloc(98_304).unwrap();
+        let mut rand_w = vec![0u8; 1_572_864];
+        for b in &mut rand_w { *b = (xorshift64(&mut rng) & 0xFF) as u8; }
+        let rand_s = vec![122u8; 98_304];
+        d_w1_4.copy_from_host_async_at(0, rand_w.as_ptr(), rand_w.len(), st).unwrap();
+        d_w2_4.copy_from_host_async_at(0, rand_w.as_ptr(), rand_w.len(), st).unwrap();
+        d_s1_4.copy_from_host_async_at(0, rand_s.as_ptr(), rand_s.len(), st).unwrap();
+        d_s2_4.copy_from_host_async_at(0, rand_s.as_ptr(), rand_s.len(), st).unwrap();
+
+        let d_qw1 = ctx.alloc(crate::expert_cache::Q3_W1_BYTES).unwrap();
+        let d_qs1 = ctx.alloc(crate::expert_cache::Q3_S1_BYTES).unwrap();
+        let d_qs2 = ctx.alloc(crate::expert_cache::Q3_S2_BYTES).unwrap();
+        let d_mid = ctx.alloc(5 * 4096 * 2).unwrap();
+        let d_acc = ctx.alloc(4 * 768 * 4).unwrap();
+        let d_sl = ctx.alloc(4).unwrap();
+        let d_cn = ctx.alloc(4).unwrap();
+        let d_ti = ctx.alloc(20).unwrap();
+        let d_tw = ctx.alloc(20).unwrap();
+        let h_sl = [0i32];
+        let h_cn = [4i32];
+        let h_ti = [0i32, 1, 2, 3, 0];
+        let h_tw = [0.25f32, 0.40, 0.15, 0.20, 0.0];
+        d_sl.copy_from_host_async_at(0, h_sl.as_ptr() as *const u8, 4, st).unwrap();
+        d_cn.copy_from_host_async_at(0, h_cn.as_ptr() as *const u8, 4, st).unwrap();
+        d_ti.copy_from_host_async_at(0, h_ti.as_ptr() as *const u8, 20, st).unwrap();
+        d_tw.copy_from_host_async_at(0, h_tw.as_ptr() as *const u8, 20, st).unwrap();
+
+        for &mode in &[0u8, 1u8, 2u8] {
+            let w2_b = match mode {
+                1 => crate::expert_cache::Q3Q2_W2_BYTES,
+                2 => crate::expert_cache::Q3D28_W2_BYTES,
+                _ => crate::expert_cache::Q3_W2_BYTES,
+            };
+            let d_qw2 = ctx.alloc(w2_b).unwrap();
+            let ev_k = match mode {
+                1 => ctx.k.evict_mxfp4_to_q3q2,
+                2 => ctx.k.evict_mxfp4_to_q3d28,
+                _ => ctx.k.evict_mxfp4_to_q3,
+            };
+            let mut w1p = d_w1_4.ptr; let mut s1p = d_s1_4.ptr; let mut w2p = d_w2_4.ptr; let mut s2p = d_s2_4.ptr;
+            let mut qw1 = d_qw1.ptr; let mut qs1 = d_qs1.ptr; let mut qw2 = d_qw2.ptr; let mut qs2 = d_qs2.ptr;
+            let mut z0 = 0i32; let mut z1 = 0i32;
+            let mut aev: [*mut c_void; 10] = [
+                &mut w1p as *mut _ as *mut c_void, &mut s1p as *mut _ as *mut c_void,
+                &mut w2p as *mut _ as *mut c_void, &mut s2p as *mut _ as *mut c_void,
+                &mut qw1 as *mut _ as *mut c_void, &mut qs1 as *mut _ as *mut c_void,
+                &mut qw2 as *mut _ as *mut c_void, &mut qs2 as *mut _ as *mut c_void,
+                &mut z0 as *mut _ as *mut c_void, &mut z1 as *mut _ as *mut c_void,
+            ];
+            unsafe { ctx.launch(ev_k, (1792, 1, 1), (128, 1, 1), 0, st, &mut aev).unwrap(); }
+            d_acc.zero_async(st).unwrap();
+            let mut zp = d_z.ptr; let mut slp = d_sl.ptr; let mut cnp = d_cn.ptr; let mut tip = d_ti.ptr; let mut mp = d_mid.ptr;
+            let mut a1: [*mut c_void; 7] = [
+                &mut zp as *mut _ as *mut c_void, &mut qw1 as *mut _ as *mut c_void, &mut qs1 as *mut _ as *mut c_void,
+                &mut slp as *mut _ as *mut c_void, &mut cnp as *mut _ as *mut c_void, &mut tip as *mut _ as *mut c_void,
+                &mut mp as *mut _ as *mut c_void,
+            ];
+            unsafe { ctx.launch(ctx.k.q3_verify_w1, (64, 1, 1), (256, 1, 1), 0, st, &mut a1).unwrap(); }
+            let mut twp = d_tw.ptr; let mut accp = d_acc.ptr;
+            let mut a2: [*mut c_void; 8] = [
+                &mut mp as *mut _ as *mut c_void, &mut qw2 as *mut _ as *mut c_void, &mut qs2 as *mut _ as *mut c_void,
+                &mut slp as *mut _ as *mut c_void, &mut cnp as *mut _ as *mut c_void, &mut tip as *mut _ as *mut c_void,
+                &mut twp as *mut _ as *mut c_void, &mut accp as *mut _ as *mut c_void,
+            ];
+            let w2_k = match mode { 1 => ctx.k.q3q2_verify_w2, 2 => ctx.k.q3d28_verify_w2, _ => ctx.k.q3_verify_w2 };
+            unsafe { ctx.launch(w2_k, (24, 1, 1), (128, 1, 1), 0, st, &mut a2).unwrap(); }
+            ctx.sync_compute().unwrap();
+
+            let mut gpu_acc = vec![0.0f32; 4 * 768];
+            d_acc.copy_to_host(unsafe { std::slice::from_raw_parts_mut(gpu_acc.as_mut_ptr() as *mut u8, gpu_acc.len() * 4) }).unwrap();
+
+            let mut payload = vec![0u8; crate::expert_cache::Q3_W1_BYTES + w2_b + crate::expert_cache::Q3_S1_BYTES + crate::expert_cache::Q3_S2_BYTES];
+            let o1 = crate::expert_cache::Q3_W1_BYTES;
+            let o2 = o1 + w2_b;
+            let o3 = o2 + crate::expert_cache::Q3_S1_BYTES;
+            d_qw1.copy_to_host(&mut payload[..o1]).unwrap();
+            d_qw2.copy_to_host(&mut payload[o1..o2]).unwrap();
+            d_qs1.copy_to_host(&mut payload[o2..o3]).unwrap();
+            d_qs2.copy_to_host(&mut payload[o3..]).unwrap();
+
+            let mut cpu_acc = vec![0.0f32; 4 * 768];
+            let job = [crate::cpu_warm::CpuRamExpertJob { orig_u: 0, payload: &payload }];
+            crate::cpu_warm::eval_ram_experts_batch(&job, &h_z, 4, mode, &h_cn, &h_ti, &h_tw, &mut cpu_acc);
+
+            let (mut sig, mut err) = (0.0f64, 0.0f64);
+            for (&a, &b) in gpu_acc.iter().zip(cpu_acc.iter()) {
+                sig += (a as f64) * (a as f64);
+                err += ((a - b) as f64).powi(2);
+            }
+            let db = if err <= 1e-18 { 99.0 } else { 10.0 * (sig / err).log10() };
+            eprintln!("[CPU AVX2 Warm vs GPU Parity] mode={} SQNR={:.2} dB", mode, db);
+            assert!(db > 45.0, "CPU AVX2 warm mode {} mismatch vs GPU: {:.2} dB", mode, db);
+        }
     }
 }

@@ -166,6 +166,7 @@ pub struct CacheStats {
     pub vram2_hits: u64,
     pub ram_hits: u64,
     pub ram2_hits: u64,
+    pub cpu_ram_hits: u64,
     pub nvme_misses: u64,
     pub nvme2_misses: u64,
     pub transient_loads: u64,
@@ -229,12 +230,13 @@ impl CacheStats {
         };
         if self.q3_mode {
             format!(
-                "VRAM={:.1}% (4b={:.1}%+Q3={:.1}%) | RAM={:.1}% ({}sl, d2h={}) | NVMe={:.1}% (tr={}, q3ev={}, LA-hid={}) | PSR-Sub={:.1}%{} | LA={}/{} ({:.0}%) | Stall={:.2} ms/tok",
+                "VRAM={:.1}% (4b={:.1}%+Q3={:.1}%) | RAM={:.1}% ({}sl, cpu={}, d2h={}) | NVMe={:.1}% (tr={}, q3ev={}, LA-hid={}) | PSR-Sub={:.1}%{} | LA={}/{} ({:.0}%) | Stall={:.2} ms/tok",
                 vram_tot as f64 / c * 100.0,
                 self.vram_hits as f64 / c * 100.0,
                 self.vram2_hits as f64 / c * 100.0,
                 ram_tot as f64 / c * 100.0,
                 self.ram_used,
+                self.cpu_ram_hits,
                 self.d2h_saves,
                 nvme_tot as f64 / c * 100.0,
                 self.transient_loads,
@@ -1558,7 +1560,7 @@ impl TieredExpertCache {
         let max_model = 14_336 * slot_b;
         let floor = ((self.ram_min_gb * 1e9) as usize).min(max_model);
         if self.ram_headroom_gb <= 0.0 {
-            self.ram_budget_bytes = self.ram_budget_bytes.max(floor).min(max_model);
+            self.ram_budget_bytes = floor;
             self.ram_cap = self.ram_budget_bytes / slot_b;
             if self.ram_used_bytes > self.ram_budget_bytes {
                 self.trim_ram_to_budget();
@@ -3224,7 +3226,13 @@ impl TieredExpertCache {
 
     /// Launch rank-aware async NVMe/RAM fetches for verify batch (4-bit MXFP4 vs 2-bit E8P-512)
     /// AND trigger zero-stall background 2-bit -> 4-bit upgrades when a 2-bit expert proves important!
-    pub fn start_fetch_async_ranked(&mut self, layer_idx: u16, eids: &[u16], min_ranks: &[u8]) -> Result<()> {
+    pub fn start_fetch_async_ranked(
+        &mut self,
+        layer_idx: u16,
+        eids: &[u16],
+        min_ranks: &[u8],
+        skip_cpu_ram: bool,
+    ) -> Result<()> {
         self.poll_io_completions()?;
         let mut protect_buf = [(0u16, 0u16); 64];
         let n_prot = eids.len().min(64);
@@ -3232,6 +3240,7 @@ impl TieredExpertCache {
             protect_buf[i] = (layer_idx, eids[i]);
         }
         let protect = &protect_buf[..n_prot];
+        let bypass_ram_q3 = skip_cpu_ram && self.q3_enabled;
 
         // Pass 1 (HIGH PRIO): fire all actual demand misses first so upgrades never delay misses!
         let mut n_demand_enq = 0usize;
@@ -3242,6 +3251,15 @@ impl TieredExpertCache {
                 *e = e.saturating_add(1);
             }
             if self.is_resident_vram(&key) || self.inflight.contains_key(&key) {
+                continue;
+            }
+            if bypass_ram_q3
+                && self
+                    .ram_lru
+                    .as_ref()
+                    .and_then(|r| r.peek(&key))
+                    .map_or(false, |e| e.is_q3)
+            {
                 continue;
             }
             if self.free_staging.len() < 4 {
@@ -3662,7 +3680,7 @@ impl TieredExpertCache {
             protect.push((layer_idx, e));
         }
         let force_4b = !self.q3_enabled;
-        for &eid in next_chunk.iter().take(12) {
+        for &eid in next_chunk.iter().take(16) {
             let key = (layer_idx, eid);
             if self.vram_lru.contains(&key)
                 || (!force_4b && self.vram2_lru.as_ref().map_or(false, |v2| v2.contains(&key)))
@@ -3670,10 +3688,308 @@ impl TieredExpertCache {
             {
                 continue;
             }
-            if self.free_staging.len() < 8 {
+            if self.free_staging.len() < 4 {
                 break;
             }
             self.enqueue_load(key, &protect, false, false, 0, force_4b, false)?;
+        }
+        Ok(())
+    }
+
+    /// 3-way Split-Wave Phase 1 (ZERO wait, ZERO stream_wait!):
+    /// Splits routed experts into:
+    /// - `hits`: VRAM-resident 4b + warm Q3/2D8/Q2 (pinned for immediate GPU Wave-1)
+    /// - `cpu_ram`: RAM-resident warm Q3/2D8/Q2 (zero-copy Arc buffers for direct CPU AVX2 execution —
+    ///   bypasses OCuLink H2D & avoids warm VRAM eviction when `allow_cpu_ram` is true!)
+    /// - `misses`: remaining NVMe-only misses (fetched asynchronously for GPU Wave-2)
+    pub fn split_pin_vram_and_cpu_ram(
+        &mut self,
+        layer_idx: u16,
+        eids: &[u16],
+        min_ranks: &[u8],
+        record_stats: bool,
+        allow_cpu_ram: bool,
+        hits: &mut Vec<(usize, i32, bool)>,
+        cpu_ram: &mut Vec<(usize, Arc<Vec<u8>>)>,
+        misses: &mut Vec<(usize, u16, u8)>,
+    ) -> Result<()> {
+        self.poll_io_completions()?;
+        hits.clear();
+        cpu_ram.clear();
+        misses.clear();
+
+        let use_cpu_ram = allow_cpu_ram && self.q3_enabled;
+
+        for (pos, (&eid, &mr)) in eids.iter().zip(min_ranks.iter()).enumerate() {
+            let key = (layer_idx, eid);
+            if record_stats {
+                self.stats.total_calls += 1;
+            }
+            if let Some(&vsl) = self.vram_lru.get(&key) {
+                self.pin_vram4(vsl);
+                hits.push((pos, vsl as i32, false));
+                if self.use_rs_lrfu && record_stats {
+                    self.lrfu_touch(key, 1.0, true);
+                }
+                if record_stats {
+                    let cnt = self.access_counts.entry(key).or_insert(0);
+                    *cnt = cnt.saturating_add(1);
+                    if let Some((from_ram, _)) = self.la_ready_keys.remove(&key) {
+                        self.stats.la_hits += 1;
+                        if from_ram {
+                            self.stats.ram_hits += 1;
+                            self.stats.la_ram_hits += 1;
+                        } else {
+                            self.stats.nvme_misses += 1;
+                            self.stats.la_nvme_hid += 1;
+                        }
+                    } else {
+                        self.stats.vram_hits += 1;
+                    }
+                }
+            } else if let Some(&vsl2) = self.vram2_lru.as_mut().and_then(|v2| v2.get(&key)) {
+                self.pin_vram2(vsl2);
+                hits.push((pos, vsl2 as i32, true));
+                if self.use_rs_lrfu && record_stats {
+                    self.lrfu_touch(key, 1.0, true);
+                }
+                if record_stats {
+                    let cnt = self.access_counts.entry(key).or_insert(0);
+                    *cnt = cnt.saturating_add(1);
+                    if let Some((from_ram, _)) = self.la_ready_keys.remove(&key) {
+                        self.stats.la_hits += 1;
+                        if from_ram {
+                            self.stats.ram2_hits += 1;
+                            self.stats.la_ram_hits += 1;
+                        } else {
+                            self.stats.nvme2_misses += 1;
+                            self.stats.la_nvme_hid += 1;
+                        }
+                    } else {
+                        self.stats.vram2_hits += 1;
+                    }
+                }
+            } else if use_cpu_ram
+                && !self.inflight.contains_key(&key)
+                && self
+                    .ram_lru
+                    .as_ref()
+                    .and_then(|r| r.peek(&key))
+                    .map_or(false, |e| e.is_q3)
+            {
+                let buf = Arc::clone(&self.ram_lru.as_mut().unwrap().get(&key).unwrap().buf);
+                cpu_ram.push((pos, buf));
+                if self.use_rs_lrfu && record_stats {
+                    self.lrfu_touch(key, 1.0, true);
+                }
+                if record_stats {
+                    let cnt = self.access_counts.entry(key).or_insert(0);
+                    *cnt = cnt.saturating_add(1);
+                    self.stats.ram2_hits += 1;
+                    self.stats.cpu_ram_hits += 1;
+                }
+            } else {
+                misses.push((pos, eid, mr));
+            }
+        }
+        Ok(())
+    }
+
+    /// Split-Wave Phase 2A (non-blocking): enqueue NVMe/RAM loads for `misses` immediately so I/O
+    /// overlaps with BOTH GPU Wave-1 AND CPU AVX2 execution of RAM-resident warm experts!
+    pub fn enqueue_verify_misses(
+        &mut self,
+        layer_idx: u16,
+        misses: &[(usize, u16, u8)],
+        record_stats: bool,
+        out: &mut Vec<(usize, i32, bool)>,
+    ) -> Result<([(usize, (u16, u16)); 64], usize)> {
+        self.poll_io_completions()?;
+        out.clear();
+
+        let mut protect_buf = [(0u16, 0u16); 64];
+        let n_prot = misses.len().min(64);
+        for i in 0..n_prot {
+            protect_buf[i] = (layer_idx, misses[i].1);
+        }
+        let protect = &protect_buf[..n_prot];
+
+        let mut pending = [(0usize, (0u16, 0u16)); 64];
+        let mut n_pend = 0usize;
+
+        for &(orig_idx, eid, mr) in misses {
+            let key = (layer_idx, eid);
+            if let Some(&vsl) = self.vram_lru.get(&key) {
+                self.pin_vram4(vsl);
+                out.push((orig_idx, vsl as i32, false));
+                if record_stats {
+                    let cnt = self.access_counts.entry(key).or_insert(0);
+                    *cnt = cnt.saturating_add(1);
+                    if let Some((from_ram, _)) = self.la_ready_keys.remove(&key) {
+                        self.stats.la_hits += 1;
+                        if from_ram {
+                            self.stats.ram_hits += 1;
+                            self.stats.la_ram_hits += 1;
+                        } else {
+                            self.stats.nvme_misses += 1;
+                            self.stats.la_nvme_hid += 1;
+                        }
+                    } else {
+                        self.stats.vram_hits += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some(&vsl2) = self.vram2_lru.as_mut().and_then(|v2| v2.get(&key)) {
+                self.pin_vram2(vsl2);
+                out.push((orig_idx, vsl2 as i32, true));
+                if record_stats {
+                    let cnt = self.access_counts.entry(key).or_insert(0);
+                    *cnt = cnt.saturating_add(1);
+                    if let Some((from_ram, _)) = self.la_ready_keys.remove(&key) {
+                        self.stats.la_hits += 1;
+                        if from_ram {
+                            self.stats.ram2_hits += 1;
+                            self.stats.la_ram_hits += 1;
+                        } else {
+                            self.stats.nvme2_misses += 1;
+                            self.stats.la_nvme_hid += 1;
+                        }
+                    } else {
+                        self.stats.vram2_hits += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some(entry) = self.inflight.get_mut(&key) {
+                if record_stats && entry.from_lookahead && !entry.is_upgrade {
+                    self.stats.la_hits += 1;
+                    entry.from_lookahead = false;
+                }
+            } else {
+                self.enqueue_load(key, protect, false, record_stats, mr as usize, false, false)?;
+            }
+            pending[n_pend] = (orig_idx, key);
+            n_pend += 1;
+        }
+        Ok((pending, n_pend))
+    }
+
+    /// Split-Wave Phase 2B: wait for previously enqueued `pending[..n_pend]`, insert non-blocking
+    /// `stream_wait` for GPU Wave-2, and unpin all Wave-1 + Wave-2 slots.
+    pub fn wait_verify_misses_and_unpin(
+        &mut self,
+        layer_idx: u16,
+        misses: &[(usize, u16, u8)],
+        pending: &[(usize, (u16, u16))],
+        pinned_hits: &[(usize, i32, bool)],
+        record_stats: bool,
+        out: &mut Vec<(usize, i32, bool)>,
+    ) -> Result<()> {
+        let t0 = Instant::now();
+        let mut protect_buf = [(0u16, 0u16); 64];
+        let n_prot = misses.len().min(64);
+        for i in 0..n_prot {
+            protect_buf[i] = (layer_idx, misses[i].1);
+        }
+        let protect = &protect_buf[..n_prot];
+
+        while pending
+            .iter()
+            .any(|(_, k)| self.inflight.get(k).map_or(false, |e| !e.gpu_kicked))
+        {
+            self.reap_async_queues();
+            let kicked = self.h2d_kicked_rx.recv().map_err(|_| anyhow!("H2D dispatcher closed"))?;
+            if !kicked.ok {
+                return Err(anyhow!("NVMe/H2D/nvCOMP failed for {:?}", kicked.key));
+            }
+            if let Some(entry) = self.inflight.get_mut(&kicked.key) {
+                entry.gpu_kicked = true;
+                entry.event = kicked.event;
+            }
+        }
+
+        if !pending.is_empty() {
+            let mut waited_ptrs = [0usize; 64];
+            let mut n_waited = 0usize;
+            for &(orig_idx, key) in pending {
+                if let Some(entry) = self.inflight.remove(&key) {
+                    if record_stats {
+                        if entry.is_transient {
+                            self.stats.transient_loads += 1;
+                        }
+                        if entry.from_ram {
+                            if entry.is_e8p {
+                                self.stats.ram2_hits += 1;
+                            } else {
+                                self.stats.ram_hits += 1;
+                            }
+                        } else if entry.is_e8p {
+                            self.stats.nvme2_misses += 1;
+                        } else {
+                            self.stats.nvme_misses += 1;
+                        }
+                    }
+                    if let Some(ev) = entry.event {
+                        let ptr_id = Arc::as_ptr(&ev) as usize;
+                        if !waited_ptrs[..n_waited].contains(&ptr_id) {
+                            ev.stream_wait(self.ctx.compute_stream)?;
+                            waited_ptrs[n_waited] = ptr_id;
+                            n_waited += 1;
+                        }
+                        self.retiring_staging.push(RetiringStaging {
+                            key: entry.key,
+                            staging_idx: entry.staging_idx,
+                            comp_len: entry.comp_len,
+                            save_to_ram: entry.save_to_ram,
+                            is_e8p: entry.is_e8p,
+                            event: ev,
+                        });
+                    } else {
+                        self.free_staging.push(entry.staging_idx);
+                    }
+                    self.commit_q3_demote(entry.q3_demote_commit);
+                    if entry.is_e8p {
+                        if !entry.is_transient {
+                            self.put_vram2(key, entry.vram_slot);
+                        }
+                    } else {
+                        if !entry.is_transient {
+                            self.put_vram4(key, entry.vram_slot);
+                            self.drop_vram2_if_present(&key);
+                        } else if self.q3_enabled {
+                            let ksc = self.lrfu_score(key);
+                            let _ = self.try_demote_4b_to_q3(key, entry.vram_slot, ksc, protect);
+                        }
+                        if entry.is_upgrade {
+                            self.stats.upgrades_2to4 += 1;
+                        }
+                    }
+                    out.push((orig_idx, entry.vram_slot as i32, entry.is_e8p));
+                } else if let Some(&vsl) = self.vram_lru.get(&key) {
+                    out.push((orig_idx, vsl as i32, false));
+                } else if let Some(&vsl2) = self.vram2_lru.as_mut().and_then(|v2| v2.get(&key)) {
+                    out.push((orig_idx, vsl2 as i32, true));
+                }
+            }
+            if record_stats {
+                self.stats.wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+
+        for &(_, sl, is_e8p) in pinned_hits {
+            if is_e8p {
+                self.unpin_vram2_slot(sl as usize);
+            } else {
+                self.unpin_vram4(sl as usize);
+            }
+        }
+        for &(_, sl, is_e8p) in out.iter() {
+            if is_e8p {
+                self.unpin_vram2_slot(sl as usize);
+            } else {
+                self.unpin_vram4(sl as usize);
+            }
         }
         Ok(())
     }

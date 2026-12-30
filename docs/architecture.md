@@ -24,7 +24,7 @@ On a 16 GB GPU (`~15.25 GB` active, `~10.86 GB` expert budget), static 2-bit dua
 
 ```mermaid
 flowchart TD
-    Miss["VRAM Miss (layer, eid)"] --> Lookup{"In Exclusive Warm RAM<br/>(2,653-2,906+ slots,<br/>6GB floor / 2GB headroom)?"}
+    Miss["VRAM Miss (layer, eid)"] --> Lookup{"In Exclusive Warm RAM<br/>(884-968+ slots,<br/>2GB floor / 2GB headroom)?"}
     Lookup -- Yes --> WarmH2D["Direct H2D Warm Restore<br/>(No NVMe read, no re-quant!)"] --> VQ
     Lookup -- No --> NVMe["Win32 Unbuffered Direct NVMe<br/>4KB-aligned 2.67 MB MX4A read"] --> H2D["Async H2D -> nvCOMP GPU-rANS<br/>(~0.03 ms decompress on GPU)"]
     H2D --> Gate{"RS-LRFU Score ><br/>1.08x Min(Hot 4-bit Slab)?"}
@@ -44,8 +44,10 @@ flowchart TD
      - **`Q3` (Fidelity, `2.34 MiB/slot`, `14.68 dB`):** Full 3-bit Lloyd-Max W1+W2 (`2.92 µs/exp` W2 at `M=4`).
    - **Zero-SMEM `PRMT` Q3 W1 (`q3_verify_w1_sm120`, `q3_prefill_w1_tc16_sm120`):** Replaces shared-memory LUTs with SM 12.0 hardware `__byte_perm` (`0x4E600CD8`, `0x403D3A33`) + coalesced SOA loads (`5.78 µs/exp`, `212.5 GB/s`).
    - **Warp-Split `(24, U, 1)` Sparse W2:** Splits active post-`clamped_relu2` neurons across 24 warps per expert, cutting `M=4` W2 execution by up to `1.63×`.
-3. **Full-Duplex Exclusive Warm-Victim Dynamic RAM Cache:**
-   - Warm VRAM victims stream out over asynchronous D2H (`max 1 in-flight`, zero `compute_stream` stall) into an exclusive host RAM pool sized with a guaranteed floor (`--ram-min-gb 6.0`, `2,653` `2D-Abs8` / `2,906` `Q2` slots) plus dynamic expansion up to free OS RAM minus `--ram-headroom-gb 2.0`. Whenever system free RAM dips below headroom, surplus slots are trimmed and released back to Windows via `VirtualFree`.
+3. **Full-Duplex Exclusive Warm-Victim Dynamic RAM Cache + Direct CPU AVX2 Execution (`cpu_warm.rs`):**
+   - Warm VRAM victims stream out over asynchronous D2H (`max 1 in-flight`, zero `compute_stream` stall) into an exclusive host RAM pool sized with a guaranteed floor (`--ram-min-gb 2.0`, `884` `2D-Abs8` / `968` `Q2` slots) plus dynamic expansion up to free OS RAM minus `--ram-headroom-gb 2.0`. Whenever system free RAM dips below headroom, surplus slots are trimmed and released back to Windows via `VirtualFree`.
+   - **Direct CPU AVX2+FMA Execution (`--no-cpu-ram-experts` to disable, default ON):** Instead of shipping RAM-resident warm experts (`2.16 MiB`) back over OCuLink PCIe 4.0 x4 (`~370 µs`) and evicting another warm VRAM slot, `forward_verify` uses a 3-way split (`VRAM Wave-1` / `CPU-RAM` / `NVMe Wave-2`). RAM hits execute directly on host CPU cores (`_mm256_permutevar8x32_ps` Q3 W1 + sparse active-neuron `2D-Abs8`/`Q2`/`Q3` W2, `66.7–67.0 dB` GPU parity) overlapped inside the GPU's `ver_body` mixer window and copy only the `<=15.4 KB` `[t, 768]` FP32 delta directly into `ws.moe_acc` (**`+10.1%`** live decode, **`-52.6%`** Turn-2 stall, **`-34%`** NVMe misses, lower KLD `0.0110 → 0.0100`).
+   - **2-Phase Split GDP Prefill Scan + Final-MoE `skip_tail`:** `gdp_prefill_prep_sm120` normalizes `q/k` in-place once per `(t, h)` with double-precision Taylor `exp` near 0, feeding `gdp_prefill_scan8_sm120` (`24×8 = 192` blocks, 2 rows/warp, 1 barrier/8 tok — bit-exact `0.000e0` parity); `skip_tail` skips routed Pass-2 experts on prefix tokens never read by LM Head or MTP KV.
 4. **Split-Wave Verify + Zero-Cost 1-Fork 2nd-Rank Tree Speculation + Lossless `V=65,536` MTP Shortlist:**
    - During MTP `K=3` verification (`t <= 4`; `K=4` / `M=5` supported opt-in), Wave-1 executes all VRAM-resident 4-bit & warm experts immediately while Wave-2 fetches missing experts in the background.
    - **Zero-Cost 1-Fork 2nd-Rank Tree Speculation (`0.0000` KLD):** `vocab_top2_stage1/2` emits `(id1, v1, id2, v2)` at `0.00 ms` extra cost. When `d_step == 0` is split-confidence (`margin < 1.5` greedy, or `p1 < 0.70 && p2 ≥ 0.20` sampling), `id2` is appended as a sibling branch `[last, d1_a, (d2_a), d1_b]` (`0` extra MTP calls!). All 32 GDP layers fork `state_s`/`conv_buf` from `t=0` purely in registers (`0` extra VRAM traffic), dense MQA and Tensor-Core DSA mask sibling keys cleanly, and a winning 2nd-rank branch commits in `<5 µs` via `mqa_kv_move_tok_sm120` (**`+13.7%`** live decode speedup, `25–40%` rescue rate, 100% bit-exact).

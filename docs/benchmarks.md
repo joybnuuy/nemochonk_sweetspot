@@ -210,6 +210,19 @@ Comparing **Legacy PSR**, **Clamped PSR + Jaccard PI Dampener**, **Grand Canonic
   2. **28-Layer Empirical KL Probe (`--probe-layer-kl`) reveals Inverted Sensitivity:** On NemoChonk-95B, dropping 2 tail experts hurts **`moe[18]` (`L45` phase jump, `1.32×`)** and **`moe[27]` (`L66`, `1.44×`)** nearly `2×` more than the Regime I valley (`moe[5]` `L16 = 0.75×`). IPR automatically allocates `9.4–10.0` experts to early (`L5–L14`) & loud deep (`L45–L66`) layers while dropping localized middle layers (`L16, L21, L25, L36`) to `4.5–7.2` experts!
   3. **Unweighted `RS-LRFU` + `2D-Abs8` beats HYPREX Early-Layer Pinning:** pinning early high-entropy layers `L0–L2` in `2D-Abs8` degraded Top-1 (`96.62% → 95.58%`) and speed (`40.0 → 37.0 tok/s`), while omitting eviction requantization (0-ULP Pure-4b) cost **`-9.8 tok/s` (`-24.5%`)**.
 
+### 5.4 Direct CPU AVX2 Warm-RAM Execution & 2-Phase GDP Prefill A/B (`--ram-min-gb 2.0`)
+
+Verified on RTX 5060 Ti 16 GB (OCuLink PCIe 4.0 x4) + Ryzen 5 PRO 6650H (6C/12T AVX2) + 16 GB DDR5 across both the 4-domain KL suite (`Code / Math / Multilingual / CJK`, 96 exact steps each) and live 2-turn `code_4k.txt` decode (`318` generated tokens):
+
+| Configuration | Hot VRAM | 4-Dom Avg `KL` | 4-Dom `Top-1` *(Top-5)* | 4-Dom `EvalTPS` | **Live 2-Turn Decode (`code_4k`)** | Turn-2 NVMe % | Turn-2 Stall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Baseline** (`MXFP8 GDP + GPU-H2D RAM`) | `3,888` sl | `0.0110` | `94.80%` *(100%)* | `40.1 tok/s` | `28.28 tok/s` (`35.36 ms/tok`) | `12.4%` | `15.58 ms/tok` |
+| **🏆 New Default (`MXFP8 GDP + CPU AVX2 RAM Experts`)** | `3,888` sl | **`0.0100`** (**`-9.1%`**) | **`95.85%`** *(100%)* | **`40.9 tok/s`** | **`31.14 tok/s`** (**`+10.1%`**) | **`8.2%`** (**`-34%`**) | **`7.38 ms/tok`** (**`-52.6%`**) |
+| *(Evaluated & Dropped)* `RHT-128 NVFP4 GDP + CPU AVX2 RAM` | `4,198` sl | `0.0146` *(65K: `0.0225`)* | `95.83%` *(100%)* | `43.0 tok/s` | `32.84 tok/s` | `7.1%` | `6.89 ms/tok` |
+
+- **Why CPU AVX2 RAM Experts won strictly:** Running `3,264` Turn-2 warm RAM hits directly on Ryzen 6650H (`cpu_warm.rs`, `66.7–67.0 dB` GPU parity across `Q3`/`Q2`/`2D-Abs8`) inside the GPU `ver_body` mixer window eliminated OCuLink H2D transfers and warm VRAM evictions — improving speed, NVMe wear, KLD, and Top-1 simultaneously.
+- **Why RHT-128 NVFP4 GDP was dropped:** While it freed `847 MB` VRAM (`+310` slots, `+5.5%` decode), double-quantizing `MXFP8 → NVFP4` compounded error in GDP recurrent state `S` (`+0.0046` 4K KLD, `+0.0079` 65K KLD) and added ~600 lines of extra kernel maintenance for marginal gain.
+
 ---
 
 Next: **[Runtime Control Vectors →](control_vectors.md)** · **[Hardware Sizing & Porting →](hardware_guide.md)**

@@ -111,8 +111,9 @@ Use the included launcher script to safely back up and patch both files, then st
 | `--kv-ram-mb` | `1800` | Cold KV RAM budget before spilling to QD=12 `544 B/tok` NVMe swap (`1800 MB` = `0 MB` swap up to `~384K`) |
 | `--evict-q3-ratio` | `0.45` | Fraction of expert VRAM for async On-GPU warm eviction (`0.0` = ultra-fidelity Pure 4-bit) |
 | `--evict-w2-mode` | `2d8` | Warm W2 eviction quantization format: `2d8` (`2.16 MiB`, best KL/slot), `q2` (`1.97 MiB`, max speed/slots), or `q3` (`2.34 MiB`, highest W2 SQNR) |
-| `--ram-min-gb` | `6.0` | Guaranteed floor (GB) for the Exclusive Warm-Victim RAM Cache (`2,653` `2D8` / `2,906` `Q2` slots) |
+| `--ram-min-gb` | `2.0` | Guaranteed floor (GB) for the Exclusive Warm-Victim RAM Cache (`884` `2D8` / `968` `Q2` slots) |
 | `--ram-headroom-gb` | `2.0` | Target free OS RAM headroom (GB) for dynamic cache expansion & Win32 `VirtualFree` trimming (`0` = static floor only) |
+| `--no-cpu-ram-experts` | `false` | Disable direct CPU AVX2 execution of warm RAM-resident experts (default ON: overlaps inside GPU mixer, `0` OCuLink H2D & `0` VRAM eviction) |
 | `--e8p-psr-scale` | `0.85` | PSR bonus multiplier on warm evicted slots (`1.0` = equal to 4-bit) |
 | `--rs-lrfu` | *auto-on with warm slab* | Exact 14,336-expert Router-Shadow LRFU + 32-slot bypass ring (`1.08×` eviction hysteresis) |
 | `--no-psr` | `false` | Disable Predictive Speculative Routing (exact top-10 routing) |

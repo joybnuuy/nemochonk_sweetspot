@@ -361,6 +361,8 @@ pub struct Kernels {
     pub q3_prefill_w2_sparse16: CUfunction,
     pub q3q2_prefill_w2_sparse16: CUfunction,
     pub q3d28_prefill_w2_sparse16: CUfunction,
+    pub gdp_prefill_prep: CUfunction,
+    pub gdp_prefill_scan8: CUfunction,
 }
 
 unsafe impl Send for CudaContext {}
@@ -527,6 +529,8 @@ impl CudaContext {
                 "q3_prefill_w2_sparse16_sm120",
                 "q3q2_prefill_w2_sparse16_sm120",
                 "q3d28_prefill_w2_sparse16_sm120",
+                "gdp_prefill_prep_sm120",
+                "gdp_prefill_scan8_sm120",
             ];
 
             let mut funcs = HashMap::new();
@@ -642,6 +646,8 @@ impl CudaContext {
                 q3_prefill_w2_sparse16: funcs["q3_prefill_w2_sparse16_sm120"],
                 q3q2_prefill_w2_sparse16: funcs["q3q2_prefill_w2_sparse16_sm120"],
                 q3d28_prefill_w2_sparse16: funcs["q3d28_prefill_w2_sparse16_sm120"],
+                gdp_prefill_prep: funcs["gdp_prefill_prep_sm120"],
+                gdp_prefill_scan8: funcs["gdp_prefill_scan8_sm120"],
             };
 
             Ok(Arc::new(Self {

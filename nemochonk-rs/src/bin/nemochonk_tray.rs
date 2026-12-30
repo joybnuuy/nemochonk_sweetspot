@@ -74,7 +74,7 @@ fn default_evict_w2_mode() -> String { "2d8".to_string() }
 fn default_max_seq() -> usize { 1_048_576 }
 fn default_dsa() -> usize { 16_384 }
 fn default_kv_ram() -> usize { 1800 }
-fn default_ram_min_gb() -> f64 { 6.0 }
+fn default_ram_min_gb() -> f64 { 2.0 }
 fn default_ram_headroom_gb() -> f64 { 2.0 }
 fn default_cv_scale() -> f32 { 1.0 }
 
