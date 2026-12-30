@@ -1115,10 +1115,13 @@ extern "C" __global__ void wide_read_rmsnorm_sm120(
     }
 }
 
-// Fused Wide-Residual Read + Rank-R Projective Control Vector Steering + RMSNorm!
-// Applies `m <- m - (scale * alpha_k) * dot(m, u_k) * u_k` directly on NemoChonk's learned
+// Fused Wide-Residual Read + Rank-R Projective Control Vector Steering + Scale-Invariant Cosine Diode Gate + RMSNorm!
+// Applies `m <- m - (scale * alpha_k) * mag_k * u_k` directly on NemoChonk's learned
 // wide-residual read BEFORE RMSNorm without mutating the 3-stream hyperstream (GLP v3 spec).
-// 100% CUDA-Graph safe via device-side `d_scale` pointer!
+// When `*d_tau <= -1e8f`: unconditional GLP v3 (`mag_k = dot(m, u_k)`).
+// When `*d_tau >  -1e8f`: cosine diode gate (`mag_k = max(0, dot(m, u_k) - max(tau, 0) * ||m||_2)`),
+//   leaving benign tokens with `cos(m, u_k) <= tau` BIT-FOR-BIT IDENTICAL!
+// 100% CUDA-Graph safe via device-side `d_scale` and `d_tau` pointers!
 // Grid: (T, 1, 1), Block: (256, 1, 1)
 extern "C" __global__ void wide_read_rmsnorm_project_sm120(
     const float* __restrict__ streams,    // (T, 3, 3072) float32
@@ -1127,6 +1130,7 @@ extern "C" __global__ void wide_read_rmsnorm_project_sm120(
     const float* __restrict__ proj_u,     // (rank, 3072) unit directions f32
     const float* __restrict__ proj_alpha, // (rank,) per-rank baked alpha f32
     const float* __restrict__ d_scale,    // (1,) live device-side scalar knob f32
+    const float* __restrict__ d_tau,      // (1,) live device-side cosine diode gate threshold f32
     u16*         __restrict__ out,        // (T, 3072) bf16
     int rank,
     int D
@@ -1141,6 +1145,7 @@ extern "C" __global__ void wide_read_rmsnorm_project_sm120(
 
     __shared__ float s_red[8];
     __shared__ float s_dots[8];
+    __shared__ float s_m_norm;
     float m_reg[12];
     #pragma unroll
     for (int r = 0; r < 12; ++r) {
@@ -1151,6 +1156,22 @@ extern "C" __global__ void wide_read_rmsnorm_project_sm120(
     float sc = *d_scale;
     if (sc != 0.0f && rank > 0) {
         int r_cap = (rank <= 8) ? rank : 8;
+        float tau = *d_tau;
+        bool use_diode = (tau > -1e8f);
+        if (use_diode) {
+            float msq = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 12; ++r) {
+                msq = fmaf(m_reg[r], m_reg[r], msq);
+            }
+            msq = warp_sum(msq);
+            if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = msq;
+            __syncthreads();
+            float mtot = (threadIdx.x < 8) ? s_red[threadIdx.x] : 0.0f;
+            mtot = warp_sum(mtot);
+            if (threadIdx.x == 0) s_m_norm = sqrtf(mtot) + 1e-6f;
+            __syncthreads();
+        }
         // Symmetric simultaneous projection onto span(u_0..u_{r-1}) using original m_reg
         for (int k = 0; k < r_cap; ++k) {
             const float* uk = proj_u + (u64)k * (u64)D;
@@ -1165,11 +1186,19 @@ extern "C" __global__ void wide_read_rmsnorm_project_sm120(
             __syncthreads();
             float tot = (threadIdx.x < 8) ? s_red[threadIdx.x] : 0.0f;
             tot = warp_sum(tot);
-            if (threadIdx.x == 0) s_dots[k] = tot * sc * proj_alpha[k];
+            if (threadIdx.x == 0) {
+                float mag = tot;
+                if (use_diode) {
+                    float thresh = fmaxf(tau, 0.0f) * s_m_norm;
+                    mag = fmaxf(0.0f, tot - thresh);
+                }
+                s_dots[k] = mag * sc * proj_alpha[k];
+            }
             __syncthreads();
         }
         for (int k = 0; k < r_cap; ++k) {
             float coeff = s_dots[k];
+            if (coeff == 0.0f) continue; // Bit-exact preservation on benign tokens!
             const float* uk = proj_u + (u64)k * (u64)D;
             #pragma unroll
             for (int r = 0; r < 12; ++r) {

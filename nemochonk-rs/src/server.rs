@@ -160,6 +160,8 @@ struct ControlVectorReq {
     #[serde(default)]
     scale: Option<f32>,
     #[serde(default)]
+    threshold: Option<f32>,
+    #[serde(default)]
     layer_start: Option<usize>,
     #[serde(default)]
     layer_end: Option<usize>,
@@ -181,6 +183,8 @@ fn control_vector_json(engine: &NemoChonkEngine) -> Value {
             "mode": cv.mode.as_str(),
             "rank": cv.proj_max_rank.max(1),
             "scale": cv.scale,
+            "threshold": cv.effective_threshold_summary(),
+            "threshold_override": cv.threshold_override,
             "layer_start": cv.layer_start,
             "layer_end": cv.layer_end,
             "active_blocks": cv.active_blocks_in_range(),
@@ -812,19 +816,54 @@ pub fn run_server(
     );
 
     let mut last_activity = Instant::now();
+    let mut last_gpu_probe = Instant::now();
+    let mut last_kv_backup_err: Option<Instant> = None;
 
     loop {
+        if crate::cuda::is_ctx_poisoned() {
+            let code = crate::cuda::poison_code();
+            eprintln!(
+                "[nemochonk-rs] FATAL GPU/CUDA context loss (code={}, likely OCuLink disconnect or TDR reset). Exiting so watchdog/tray can cleanly reinitialize.",
+                code
+            );
+            anyhow::bail!("Fatal CUDA context loss (error {})", code);
+        }
+
         let mut req = match server.recv_timeout(Duration::from_secs(2)) {
             Ok(Some(r)) => r,
             Ok(None) => {
+                // Periodically probe GPU health while idle (~10s) to catch silent OCuLink drops immediately!
+                if last_gpu_probe.elapsed().as_secs() >= 10 {
+                    last_gpu_probe = Instant::now();
+                    if let Err(e) = engine.ctx.mem_get_info() {
+                        if crate::cuda::is_fatal_cuda_error(&e) {
+                            eprintln!(
+                                "[nemochonk-rs] FATAL idle GPU probe failed ({}). Exiting so watchdog/tray can auto-recover!",
+                                e
+                            );
+                            return Err(e);
+                        }
+                    }
+                }
                 // Dynamically release spare expert RAM back to the OS within ~2s if another app needs memory!
                 engine.expert_cache.poll_dynamic_ram_budget();
                 // Idle-only dirty KV backup: wait until no requests are coming (>= 45s idle) so active
                 // tool-calling loops and /compact are never stalled mid-flight!
                 if engine.kv_dirty && engine.cached_prefix_len() >= 256 {
-                    if last_activity.elapsed().as_secs() >= KV_AUTO_BACKUP_IDLE_SECS {
+                    let backoff_ok = last_kv_backup_err.map_or(true, |t| t.elapsed().as_secs() >= 60);
+                    if backoff_ok && last_activity.elapsed().as_secs() >= KV_AUTO_BACKUP_IDLE_SECS {
                         if let Err(e) = engine.backup_kv_session("idle_autosave") {
-                            eprintln!("[KV Backup] Auto-backup skipped/error: {}", e);
+                            if crate::cuda::is_fatal_cuda_error(&e) {
+                                eprintln!(
+                                    "[nemochonk-rs] FATAL GPU error during idle KV backup ({}). Exiting immediately for watchdog restart!",
+                                    e
+                                );
+                                return Err(e);
+                            }
+                            eprintln!("[KV Backup] Auto-backup skipped/error (backing off 60s): {}", e);
+                            last_kv_backup_err = Some(Instant::now());
+                        } else {
+                            last_kv_backup_err = None;
                         }
                     }
                 }
@@ -860,8 +899,33 @@ pub fn run_server(
 
         if method == Method::Get && path == "/health" {
             engine.expert_cache.poll_dynamic_ram_budget();
+            let (free_b, tot_b) = match engine.ctx.mem_get_info() {
+                Ok(v) if !crate::cuda::is_ctx_poisoned() => v,
+                Err(e) if crate::cuda::is_fatal_cuda_error(&e) => {
+                    let body = json!({
+                        "status": "gpu_lost",
+                        "cuda_error": crate::cuda::poison_code(),
+                        "message": e.to_string(),
+                    })
+                    .to_string();
+                    let _ = req.respond(make_json_response(body, 503));
+                    eprintln!("[nemochonk-rs] /health detected fatal GPU loss ({}). Exiting for watchdog restart!", e);
+                    return Err(e);
+                }
+                _ if crate::cuda::is_ctx_poisoned() => {
+                    let code = crate::cuda::poison_code();
+                    let body = json!({
+                        "status": "gpu_lost",
+                        "cuda_error": code,
+                    })
+                    .to_string();
+                    let _ = req.respond(make_json_response(body, 503));
+                    anyhow::bail!("Fatal CUDA context loss (error {})", code);
+                }
+                Ok(v) => v,
+                Err(_) => (0, 0),
+            };
             let (kv_ram_b, kv_swap_b) = engine.kv_archive_stats();
-            let (free_b, tot_b) = engine.ctx.mem_get_info().unwrap_or((0, 0));
             let (sys_ram_avail_gb, sys_ram_total_gb) = crate::expert_cache::query_system_ram_bytes()
                 .map(|(a, t)| (a as f64 / 1e9, t as f64 / 1e9))
                 .unwrap_or((0.0, 0.0));
@@ -1049,7 +1113,7 @@ pub fn run_server(
             };
             if let Some(ref p_str) = parsed.path {
                 let sc = parsed.scale.unwrap_or(1.0);
-                if let Err(e) = engine.load_control_vector(std::path::Path::new(p_str), sc, lrange) {
+                if let Err(e) = engine.load_control_vector(std::path::Path::new(p_str), sc, lrange, parsed.threshold) {
                     let err = json!({"error": {"message": e.to_string(), "type": "invalid_request_error"}});
                     let _ = req.respond(make_json_response(err.to_string(), 400));
                     continue;
@@ -1057,7 +1121,8 @@ pub fn run_server(
             } else {
                 let cur_scale = engine.control_vec.as_ref().map_or(0.0, |c| c.scale);
                 let new_scale = parsed.scale.unwrap_or(cur_scale);
-                match engine.set_control_vector_knob(new_scale, lrange) {
+                let tau_patch = parsed.threshold.map(Some);
+                match engine.set_control_vector_knob(new_scale, lrange, tau_patch) {
                     Ok(true) => {}
                     Ok(false) => {
                         let err = json!({"error": {"message": "No control vector loaded; provide 'path' to load a .safetensors vector first.", "type": "invalid_request_error"}});
@@ -1065,8 +1130,13 @@ pub fn run_server(
                         continue;
                     }
                     Err(e) => {
+                        let fatal = crate::cuda::is_fatal_cuda_error(&e);
                         let err = json!({"error": {"message": e.to_string(), "type": "server_error"}});
                         let _ = req.respond(make_json_response(err.to_string(), 500));
+                        if fatal {
+                            eprintln!("[nemochonk-rs] FATAL GPU/CUDA error in JSON inference ({}). Exiting immediately so tray/watchdog can auto-recover!", e);
+                            return Err(e);
+                        }
                         continue;
                     }
                 }
@@ -1256,6 +1326,10 @@ pub fn run_server(
                                 }
                             });
                             let _ = req.respond(make_json_response(err.to_string(), 500));
+                            if crate::cuda::is_fatal_cuda_error(&e) {
+                                eprintln!("[nemochonk-rs] FATAL GPU error during vision encode ({}). Exiting for watchdog restart!", e);
+                                return Err(e);
+                            }
                             continue;
                         }
                     };
@@ -1306,7 +1380,7 @@ pub fn run_server(
             let prev_cv_scale = if let (Some(req_sc), Some(ref cv)) = (req_cv_override, &engine.control_vec) {
                 let old = cv.scale;
                 if (req_sc - old).abs() > 1e-6 {
-                    let _ = engine.set_control_vector_knob(req_sc, None);
+                    let _ = engine.set_control_vector_knob(req_sc, None, None);
                     Some(old)
                 } else {
                     None
@@ -1423,6 +1497,7 @@ pub fn run_server(
                         );
                     }
                     Err(e) => {
+                        let fatal = crate::cuda::is_fatal_cuda_error(&e);
                         let err_chunk = json!({
                             "error": {
                                 "message": e.to_string(),
@@ -1432,12 +1507,18 @@ pub fn run_server(
                         let _ = tx.send(format!("data: {}\n\n", err_chunk).into_bytes());
                         let _ = tx.send(b"data: [DONE]\n\n".to_vec());
                         eprintln!("[Serve #{req_seq}] SSE error: {}", e);
+                        if fatal {
+                            drop(tx);
+                            let _ = resp_thread.join();
+                            eprintln!("[nemochonk-rs] FATAL GPU/CUDA error in SSE inference ({}). Exiting immediately so tray/watchdog can auto-recover!", e);
+                            return Err(e);
+                        }
                     }
                 }
                 drop(tx);
                 let _ = resp_thread.join();
                 if let Some(old_sc) = prev_cv_scale {
-                    let _ = engine.set_control_vector_knob(old_sc, None);
+                    let _ = engine.set_control_vector_knob(old_sc, None, None);
                 }
                 last_activity = Instant::now();
             } else {
@@ -1462,8 +1543,13 @@ pub fn run_server(
                 ) {
                     Ok(st) => st,
                     Err(e) => {
+                        let fatal = crate::cuda::is_fatal_cuda_error(&e);
                         let err = json!({"error": {"message": e.to_string(), "type": "server_error"}});
                         let _ = req.respond(make_json_response(err.to_string(), 500));
+                        if fatal {
+                            eprintln!("[nemochonk-rs] FATAL GPU/CUDA error in JSON inference ({}). Exiting immediately so tray/watchdog can auto-recover!", e);
+                            return Err(e);
+                        }
                         continue;
                     }
                 };
@@ -1536,7 +1622,7 @@ pub fn run_server(
                 );
                 let _ = req.respond(make_json_response(resp, 200));
                 if let Some(old_sc) = prev_cv_scale {
-                    let _ = engine.set_control_vector_knob(old_sc, None);
+                    let _ = engine.set_control_vector_knob(old_sc, None, None);
                 }
                 last_activity = Instant::now();
             }

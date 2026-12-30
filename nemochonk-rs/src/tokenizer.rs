@@ -522,21 +522,45 @@ impl StreamDecoder {
         } else {
             tok.token_bytes(tid, self.skip_special)
         };
+        self.push_bytes(b)
+    }
+
+    /// UTF-8-resilient incremental byte decoder using `Utf8Error::valid_up_to()` + `error_len()`.
+    /// Valid incomplete multi-byte tails (<= 3 B) remain buffered for the next token; any genuine
+    /// invalid byte sequence emits `\u{FFFD}` and drains immediately so `pending` can never wedge.
+    pub fn push_bytes(&mut self, b: &[u8]) -> String {
         if b.is_empty() {
             return String::new();
         }
         self.pending.extend_from_slice(b);
-        let len = self.pending.len();
-        let max_trim = len.min(4);
-        for trim in 0..max_trim {
-            let end = len - trim;
-            if let Ok(s) = std::str::from_utf8(&self.pending[..end]) {
-                let out = s.to_string();
-                self.pending.drain(..end);
-                return out;
+        let mut out = String::new();
+        while !self.pending.is_empty() {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let good = e.valid_up_to();
+                    if good > 0 {
+                        // Safety: `from_utf8` verified `..good` is valid UTF-8.
+                        let valid = unsafe { std::str::from_utf8_unchecked(&self.pending[..good]) };
+                        out.push_str(valid);
+                        self.pending.drain(..good);
+                    }
+                    if let Some(bad_len) = e.error_len() {
+                        out.push('\u{FFFD}');
+                        let drop_n = bad_len.min(self.pending.len()).max(1);
+                        self.pending.drain(..drop_n);
+                    } else {
+                        // Genuinely incomplete trailing UTF-8 sequence (1..=3 bytes): wait for next token.
+                        break;
+                    }
+                }
             }
         }
-        String::new()
+        out
     }
 
     pub fn flush(&mut self) -> String {
@@ -546,5 +570,28 @@ impl StreamDecoder {
         let s = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();
         s
+    }
+}
+
+#[cfg(test)]
+mod stream_decoder_tests {
+    use super::*;
+
+    #[test]
+    fn stream_decoder_never_wedges_on_invalid_utf8() {
+        let mut dec = StreamDecoder::new(true);
+        // 1) Split em-dash (U+2014 = E2 80 94) across 3 chunks
+        assert_eq!(dec.push_bytes(&[0xE2]), "");
+        assert_eq!(dec.push_bytes(&[0x80]), "");
+        assert_eq!(dec.push_bytes(&[0x94]), "\u{2014}");
+
+        // 2) Stray invalid lead byte 0xC3 followed by ASCII must NOT wedge!
+        assert_eq!(dec.push_bytes(&[0xC3]), "");
+        assert_eq!(dec.push_bytes(b"abc"), "\u{FFFD}abc");
+
+        // 3) Invalid 0xFF followed by split Korean UTF-8 ("한" = ED 95 9C)
+        assert_eq!(dec.push_bytes(&[0xFF, 0xED]), "\u{FFFD}");
+        assert_eq!(dec.push_bytes(&[0x95, 0x9C]), "한");
+        assert!(dec.pending.is_empty());
     }
 }

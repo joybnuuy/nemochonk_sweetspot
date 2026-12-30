@@ -27,6 +27,7 @@ use std::sync::Arc;
 pub const STEER_DIM: usize = 3072;
 pub const STEER_STREAMS: usize = 3;
 pub const MAX_PROJ_RANK: usize = 8;
+pub const UNCONDITIONAL_TAU: f32 = -1e9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SteerMode {
@@ -64,6 +65,8 @@ pub struct ParsedControlVector {
     pub proj_max_rank: usize,
     pub proj_u_f32: Vec<f32>,
     pub proj_alpha_f32: Vec<f32>,
+    /// Per-physical-block baked cosine diode gate threshold `tau_c` (`<= -1e8` = unconditional GLP v3).
+    pub proj_tau_f32: Vec<f32>,
     /// True for each physical block `0..num_blocks` that has an active steering vector.
     pub has_block: Vec<bool>,
     /// Logical layer index (0..39 for 40-layer GGUF, or 0..43 for 44-block safetensors) per physical block.
@@ -167,24 +170,53 @@ impl ParsedControlVector {
             .unwrap_or_default();
 
         // Collect (gguf_layer -> Vec<(rank_idx, Vec<f32>)>)
+        // Supports 1D `[3072]` as well as stacked 2D GGML `[3072, R]` and `[R, 3072]` tensors!
         let mut layer_vecs: HashMap<usize, Vec<(usize, Vec<f32>)>> = HashMap::new();
         for t in &tensors {
             let Some((lidx, ridx)) = parse_gguf_direction_name(&t.name) else {
                 continue;
             };
             let n_elems: usize = t.dims.iter().product();
-            if n_elems != STEER_DIM {
+            if n_elems == STEER_DIM {
+                let vals = decode_ggml_tensor_f32(payload, t.offset, n_elems, t.ggml_type)
+                    .with_context(|| format!("Decoding GGUF tensor '{}'", t.name))?;
+                if vals.iter().any(|&v| v != 0.0) {
+                    layer_vecs.entry(lidx).or_default().push((ridx, vals));
+                }
+            } else if t.dims.len() == 2 && t.dims[0] == STEER_DIM && t.dims[1] >= 1 && t.dims[1] <= MAX_PROJ_RANK {
+                // Contiguous [3072, R] (GGML ne0=3072, ne1=R): rank k is slice [k*3072..(k+1)*3072]
+                let r = t.dims[1];
+                let vals = decode_ggml_tensor_f32(payload, t.offset, n_elems, t.ggml_type)
+                    .with_context(|| format!("Decoding 2D GGUF tensor '{}'", t.name))?;
+                for k in 0..r {
+                    let slice = vals[k * STEER_DIM..(k + 1) * STEER_DIM].to_vec();
+                    if slice.iter().any(|&v| v != 0.0) {
+                        layer_vecs.entry(lidx).or_default().push((ridx + k, slice));
+                    }
+                }
+            } else if t.dims.len() == 2 && t.dims[1] == STEER_DIM && t.dims[0] >= 1 && t.dims[0] <= MAX_PROJ_RANK {
+                // Transposed [R, 3072] (GGML ne0=R, ne1=3072): rank k is strided vals[d*R + k]
+                let r = t.dims[0];
+                let vals = decode_ggml_tensor_f32(payload, t.offset, n_elems, t.ggml_type)
+                    .with_context(|| format!("Decoding 2D GGUF tensor '{}'", t.name))?;
+                for k in 0..r {
+                    let mut slice = vec![0.0f32; STEER_DIM];
+                    for d in 0..STEER_DIM {
+                        slice[d] = vals[d * r + k];
+                    }
+                    if slice.iter().any(|&v| v != 0.0) {
+                        layer_vecs.entry(lidx).or_default().push((ridx + k, slice));
+                    }
+                }
+            } else {
                 bail!(
-                    "Unsupported GGUF tensor '{}' dims {:?} (expected {} elements)",
+                    "Unsupported GGUF tensor '{}' dims {:?} (expected [{}], [{}, R], or [R, {}])",
                     t.name,
                     t.dims,
+                    STEER_DIM,
+                    STEER_DIM,
                     STEER_DIM
                 );
-            }
-            let vals = decode_ggml_tensor_f32(payload, t.offset, n_elems, t.ggml_type)
-                .with_context(|| format!("Decoding GGUF tensor '{}'", t.name))?;
-            if vals.iter().any(|&v| v != 0.0) {
-                layer_vecs.entry(lidx).or_default().push((ridx, vals));
             }
         }
 
@@ -192,10 +224,52 @@ impl ParsedControlVector {
             bail!("No non-zero direction.* tensors found in GGUF control vector");
         }
 
-        // Determine whether layer IDs are 40-layer GGUF indices (<=39) or direct 44-block indices
+        // Determine whether layer IDs are explicit physical block indices, 40-layer GGUF indices, or 44-block indices
+        let explicit_physical = metadata
+            .get("glp.indexing")
+            .map(|s| s.eq_ignore_ascii_case("physical_blocks"))
+            .unwrap_or(false);
         let max_lid = *layer_vecs.keys().max().unwrap_or(&0);
         let max_gguf = block_to_gguf_layer.iter().copied().max().unwrap_or(39);
-        let use_gguf_map = max_lid <= max_gguf;
+        let use_gguf_map = !explicit_physical && max_lid <= max_gguf;
+
+        // Parse optional per-block cosine diode thresholds (`glp.block_taus`, e.g. "0.05,0.11,..." or "10:0.05,22:0.11")
+        let mut proj_tau_f32 = vec![UNCONDITIONAL_TAU; num_blocks];
+        if let Some(raw_taus) = metadata.get("glp.block_taus") {
+            let parts: Vec<&str> = raw_taus.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+            if parts.iter().any(|p| p.contains(':')) {
+                for p in parts {
+                    if let Some((ks, vs)) = p.split_once(':') {
+                        if let (Ok(bi), Ok(tv)) = (ks.trim().parse::<usize>(), vs.trim().parse::<f32>()) {
+                            if bi < num_blocks {
+                                proj_tau_f32[bi] = tv;
+                            }
+                        }
+                    }
+                }
+            } else if parts.len() == num_blocks {
+                for (bi, p) in parts.iter().enumerate() {
+                    if let Ok(tv) = p.parse::<f32>() {
+                        proj_tau_f32[bi] = tv;
+                    }
+                }
+            } else {
+                let mut sorted_lids: Vec<usize> = layer_vecs.keys().copied().collect();
+                sorted_lids.sort_unstable();
+                if parts.len() == sorted_lids.len() {
+                    for (lid, p) in sorted_lids.iter().zip(parts.iter()) {
+                        if let Ok(tv) = p.parse::<f32>() {
+                            for bi in 0..num_blocks {
+                                let mapped = if use_gguf_map { block_to_gguf_layer[bi] } else { bi };
+                                if mapped == *lid {
+                                    proj_tau_f32[bi] = tv;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let mut has_block = vec![false; num_blocks];
         let block_to_logical_layer: Vec<usize> = if use_gguf_map {
@@ -247,6 +321,7 @@ impl ParsedControlVector {
                 proj_max_rank: max_rank,
                 proj_u_f32,
                 proj_alpha_f32,
+                proj_tau_f32,
                 has_block,
                 block_to_logical_layer,
                 metadata,
@@ -275,6 +350,7 @@ impl ParsedControlVector {
                 proj_max_rank: 0,
                 proj_u_f32: Vec::new(),
                 proj_alpha_f32: Vec::new(),
+                proj_tau_f32: vec![UNCONDITIONAL_TAU; num_blocks],
                 has_block,
                 block_to_logical_layer,
                 metadata,
@@ -414,6 +490,7 @@ impl ParsedControlVector {
             proj_max_rank: 0,
             proj_u_f32: Vec::new(),
             proj_alpha_f32: Vec::new(),
+            proj_tau_f32: vec![UNCONDITIONAL_TAU; num_blocks],
             has_block,
             block_to_logical_layer: (0..num_blocks).collect(),
             metadata,
@@ -631,12 +708,17 @@ pub struct RuntimeControlVector {
     pub mode: SteerMode,
     pub num_blocks: usize,
     pub scale: f32,
+    /// Temporary runtime multiplier (e.g. `0.0` during `LoopGuard` escape or PI damping) without mutating `scale`.
+    pub temp_scale_mult: f32,
+    /// Optional global override for the cosine diode gate threshold `tau_c` (`None` = use baked `proj_tau_f32`).
+    pub threshold_override: Option<f32>,
     pub layer_start: usize,
     pub layer_end: usize,
     pub has_block: Vec<bool>,
     pub block_to_logical_layer: Vec<usize>,
     pub proj_rank_per_block: Vec<usize>,
     pub proj_max_rank: usize,
+    pub proj_tau_f32: Vec<f32>,
     pub metadata: HashMap<String, String>,
     /// For `Add`: `(num_blocks, 3, 3072)` f32. For `Project`: `(num_blocks, proj_max_rank, 3072)` f32 unit vecs.
     pub d_vecs: DeviceBuf,
@@ -645,6 +727,9 @@ pub struct RuntimeControlVector {
     /// `(num_blocks,)` f32 per-block effective live scale on GPU (`176 B`, CUDA-Graph safe!).
     pub d_scales: DeviceBuf,
     h_scales_pin: PinnedBuf,
+    /// `(num_blocks,)` f32 per-block live cosine diode threshold on GPU (`176 B`, CUDA-Graph safe!).
+    pub d_taus: DeviceBuf,
+    h_taus_pin: PinnedBuf,
 }
 
 impl RuntimeControlVector {
@@ -654,6 +739,7 @@ impl RuntimeControlVector {
         block_to_gguf_layer: &[usize],
         scale: f32,
         layer_range: Option<(usize, usize)>,
+        threshold_override: Option<f32>,
     ) -> Result<Self> {
         let parsed = ParsedControlVector::from_file(path, block_to_gguf_layer)?;
         let num_blocks = parsed.num_blocks;
@@ -693,25 +779,33 @@ impl RuntimeControlVector {
 
         let d_scales = ctx.alloc(num_blocks * 4)?;
         let h_scales_pin = ctx.alloc_pinned(num_blocks * 4)?;
+        let d_taus = ctx.alloc(num_blocks * 4)?;
+        let h_taus_pin = ctx.alloc_pinned(num_blocks * 4)?;
 
         let mut cv = Self {
             path: path.to_path_buf(),
             mode: parsed.mode,
             num_blocks,
             scale,
+            temp_scale_mult: 1.0,
+            threshold_override,
             layer_start,
             layer_end,
             has_block: parsed.has_block,
             block_to_logical_layer: parsed.block_to_logical_layer,
             proj_rank_per_block: parsed.proj_rank_per_block,
             proj_max_rank: parsed.proj_max_rank,
+            proj_tau_f32: parsed.proj_tau_f32,
             metadata: parsed.metadata,
             d_vecs,
             d_proj_alphas,
             d_scales,
             h_scales_pin,
+            d_taus,
+            h_taus_pin,
         };
         cv.sync_scales(ctx.compute_stream)?;
+        cv.sync_taus(ctx.compute_stream)?;
         Ok(cv)
     }
 
@@ -719,6 +813,7 @@ impl RuntimeControlVector {
         &mut self,
         scale: f32,
         layer_range: Option<(usize, usize)>,
+        threshold_override: Option<Option<f32>>,
         st: CUstream,
     ) -> Result<()> {
         self.scale = scale;
@@ -727,17 +822,34 @@ impl RuntimeControlVector {
             self.layer_start = lo.min(max_l);
             self.layer_end = hi.min(max_l).max(self.layer_start);
         }
+        self.sync_scales(st)?;
+        if let Some(new_tau) = threshold_override {
+            self.threshold_override = new_tau;
+            self.sync_taus(st)?;
+        }
+        Ok(())
+    }
+
+    /// CUDA-Graph-safe temporary scale multiplier (`176 B` async H2D write, zero KV invalidation!).
+    /// Used by `LoopGuard` escape bursts and PI-coupled steering damping.
+    pub fn set_temp_scale_mult(&mut self, mult: f32, st: CUstream) -> Result<()> {
+        let clamped = mult.clamp(0.0, 2.0);
+        if (clamped - self.temp_scale_mult).abs() <= 1e-6 {
+            return Ok(());
+        }
+        self.temp_scale_mult = clamped;
         self.sync_scales(st)
     }
 
     fn sync_scales(&mut self, st: CUstream) -> Result<()> {
+        let eff = self.scale * self.temp_scale_mult;
         unsafe {
             let dst = std::slice::from_raw_parts_mut(self.h_scales_pin.ptr as *mut f32, self.num_blocks);
             for bi in 0..self.num_blocks {
                 let lid = self.block_to_logical_layer[bi];
                 let in_range = lid >= self.layer_start && lid <= self.layer_end;
                 dst[bi] = if self.has_block[bi] && in_range {
-                    self.scale
+                    eff
                 } else {
                     0.0f32
                 };
@@ -745,6 +857,19 @@ impl RuntimeControlVector {
         }
         self.d_scales
             .copy_from_host_async_at(0, self.h_scales_pin.ptr, self.num_blocks * 4, st)
+    }
+
+    fn sync_taus(&mut self, st: CUstream) -> Result<()> {
+        unsafe {
+            let dst = std::slice::from_raw_parts_mut(self.h_taus_pin.ptr as *mut f32, self.num_blocks);
+            for bi in 0..self.num_blocks {
+                dst[bi] = self.threshold_override.unwrap_or_else(|| {
+                    self.proj_tau_f32.get(bi).copied().unwrap_or(UNCONDITIONAL_TAU)
+                });
+            }
+        }
+        self.d_taus
+            .copy_from_host_async_at(0, self.h_taus_pin.ptr, self.num_blocks * 4, st)
     }
 
     #[inline]
@@ -768,6 +893,27 @@ impl RuntimeControlVector {
     #[inline]
     pub fn scale_ptr_for_block(&self, bi: usize) -> u64 {
         self.d_scales.byte_ptr(bi * 4)
+    }
+
+    #[inline]
+    pub fn tau_ptr_for_block(&self, bi: usize) -> u64 {
+        self.d_taus.byte_ptr(bi * 4)
+    }
+
+    pub fn effective_threshold_summary(&self) -> Option<f32> {
+        if let Some(t) = self.threshold_override {
+            return Some(t);
+        }
+        let active_taus: Vec<f32> = (0..self.num_blocks)
+            .filter(|&bi| self.has_block[bi])
+            .map(|bi| self.proj_tau_f32.get(bi).copied().unwrap_or(UNCONDITIONAL_TAU))
+            .filter(|&t| t > -1e8)
+            .collect();
+        if active_taus.is_empty() {
+            None
+        } else {
+            Some(active_taus.iter().sum::<f32>() / active_taus.len() as f32)
+        }
     }
 
     pub fn active_blocks_in_range(&self) -> usize {
@@ -833,6 +979,56 @@ mod tests {
         }
         assert_eq!(parse_layer_range("10:36", 40).unwrap(), (10, 36));
         assert_eq!(parse_layer_range("18", 40).unwrap(), (18, 18));
+    }
+
+    #[test]
+    fn parse_2d_gguf_and_physical_block_taus_roundtrip() {
+        let gmap = nemochonk_gguf_map();
+        // Build a minimal GGUF v3 with 2D [3072, 2] direction tensor + glp.indexing=physical_blocks + glp.block_taus
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&1u64.to_le_bytes()); // n_tensors = 1
+        buf.extend_from_slice(&3u64.to_le_bytes()); // n_kv = 3
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        for (k, v) in [
+            ("glp.mode", "project"),
+            ("glp.indexing", "physical_blocks"),
+            ("glp.block_taus", "22:0.11"),
+        ] {
+            write_str(&mut buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+            write_str(&mut buf, v);
+        }
+        // Tensor: direction.22, dims = [3072, 2], F32, offset = 0
+        write_str(&mut buf, "direction.22");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&(STEER_DIM as u64).to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+        buf.extend_from_slice(&0u64.to_le_bytes()); // offset 0
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        for d in 0..STEER_DIM {
+            let v = if d == 0 { 1.0f32 } else { 0.0f32 };
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for d in 0..STEER_DIM {
+            let v = if d == 1 { 1.5f32 } else { 0.0f32 };
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let parsed = ParsedControlVector::from_gguf_bytes(&buf, &gmap).unwrap();
+        assert_eq!(parsed.mode, SteerMode::Project);
+        assert_eq!(parsed.proj_max_rank, 2);
+        assert_eq!(parsed.active_block_count(), 1);
+        assert!(parsed.has_block[22]);
+        assert!((parsed.proj_tau_f32[22] - 0.11).abs() < 1e-6);
+        assert!((parsed.proj_alpha_f32[22 * 2] - 1.0).abs() < 1e-5);
+        assert!((parsed.proj_alpha_f32[22 * 2 + 1] - 1.5).abs() < 1e-5);
     }
 
     #[test]

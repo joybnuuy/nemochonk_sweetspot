@@ -104,6 +104,11 @@ Measured across **4 domains** (`Code` `6,497` tok, `Math` `5,205` tok, 8-languag
 | **`nemochonk-rs` Ultra-Fidelity (`Pure 4b+PSR`)** | **`41.9 GiB` · `16+16 GB`** | **`97.68%`** | **`0.0030`** | `96.9%` *(0.0032)* | **`99.0%`** *(0.0010)* | `96.9%` *(0.0041)* | `97.9%` *(64K, 0.0038)* |
 
 > **Notes:** Across all 16 `nemochonk-rs` runs (`1,536` steps), **Top-5 agreement was `100.0%`** and **`min_p=0.005` mass kept was `99.82–99.98%`**. Unsloth's numbers come from their separate 300-prompt suite (`32`-tok greedy) while ours use 4 long prompts (`96`-tok greedy, `64K` long context), so individual-domain Top-1 has `~1%` step granularity while Avg KLD directly compares drift against the native MXFP4+MXFP8 checkpoint.
+>
+> **5-Domain Check (+ Dedicated `CJK 3.8K` Suite — Korean, Japanese, Simplified/Traditional Chinese classical + technical + dialogue):** Re-verified on the current 512K stack (`INT4 k_idx + 10K FP8-K cache`, 96 greedy steps/domain):
+> - **Balanced (`2D-Abs8 r=0.45`):** `Code = 0.0081`, `Math = 0.0027`, `Multilingual = 0.0168`, **`CJK = 0.0106`** (`p95 = 0.0270`, `Top-1 = 94.8%`, `Top-5 = 100.0%`), `65K LongCtx = 0.0099` → **5-Domain Avg `KL = 0.0096 nats`, `Top-1 = 96.26%`, `Top-5 = 100.0%`**.
+> - **Q2-Fast (`Q2 r=0.50, k=10`):** `Code = 0.0140`, `Math = 0.0043`, `Multilingual = 0.0188`, **`CJK = 0.0182`** (`Top-1 = 95.8%`, `Top-5 = 100.0%`) → **4-Domain Avg `KL = 0.0138`, `Top-1 = 96.35%`**.
+> - **Max Speed (`Q2 r=0.70, k=9, dsa=1024`):** `Code = 0.0266`, `Math = 0.0096`, `Multilingual = 0.0382`, **`CJK = 0.0416`** (`Top-1 = 90.6%`, `Top-5 = 99.0%`) → **4-Domain Avg `KL = 0.0290`, `Top-1 = 92.20%`**.
 
 ### 3.2 Component SQNR & Compression Verification
 - **On-GPU `Q3-H32-g128` Eviction Quant:** **`14.68 dB`** SQNR (`18.4%` Rel-L2, `0.085 ms` unvectorized on RTX 5060 Ti, async on `transfer_stream`) vs offline `E8P-512` 2-bit's `10.49 dB` (`29.9%` Rel-L2, `17.93 ms` online) — **`2.6×` lower MSE**, `0 GB` extra SSD, `0` upgrade reads.
@@ -179,6 +184,26 @@ Across **118 long-context GPU runs** (70 initial hybrid/pure-4b runs + 48 Option
   - Verifying `54–145`-token Vibe chunks activates **`~90–115` unique experts per layer** at once, thrashing the 16 GB VRAM cache into RAM/NVMe and capping raw 95B verification at **`28–53 tok/s`** (`12.59 s` verify alone on the `82.1%`-accepted prose run).
   - Bulk `~400 tok/s` Layer-Major prefill only amortizes all 128 experts at **`B >= 1,024–4,096` tokens**.
 - **Conclusion:** Keep native **MTP K=3 + 1-Fork** for interactive streaming decode; cross-model Vibe Mode only makes mathematical sense as an **offline 1,000+ token draft-then-audit pass**, not streaming generation.
+
+### 5.3 Head-to-Head Routing & Caching Comparison (`Code / Math / Multilingual / CJK`, `96` Steps Each)
+
+Comparing **Legacy PSR**, **Clamped PSR + Jaccard PI Dampener**, **Grand Canonical $\alpha$-Statistics Dynamic-$k$**, **Static $k=9$**, and **OXIL/HYPREX-style Early-Layer Pinning (`--pin-early-layers 3`)** against the exact Pure-4b Bit-Exact baseline on RTX 5060 Ti 16 GB:
+
+| Method / Config | Avg $k$ | **4-Dom Avg KL** | Code KL | Math KL | Multi KL | **CJK KL** | Top-1 | Top-5 | EvalTPS | VRAM % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **New Default: GC Dynamic-$k$ (`g=0.12, a=-0.25`) + PI PSR** | **`9.25`** | **`0.0084`** | `0.0092` | **`0.0025`** | **`0.0129`** | **`0.0090`** | `96.10%` | **`100.0%`** | **`38.9`** | `79.0%` |
+| Clamped PSR (`dmax=0.12`) + Jaccard PI (`k=10`) | `10.00` | `0.0087` | `0.0094` | `0.0029` | `0.0136` | `0.0088` | **`96.62%`** | `100.0%` | `37.2` | `79.4%` |
+| Clamped PSR (`dmax=0.16`) + Jaccard PI (`k=10`) | `10.00` | `0.0093` | `0.0088` | `0.0026` | `0.0149` | `0.0108` | `96.10%` | `100.0%` | `37.8` | `79.7%` |
+| Legacy Undamped PSR (`dmax=0.20`, no PI) | `10.00` | `0.0095` | `0.0095` | `0.0024` | `0.0157` | `0.0103` | `95.83%` | `100.0%` | `42.3` | `82.2%` |
+| Static `moe_active_k = 9` (PI + `dmax=0.16`) | `9.00` | `0.0141` | `0.0122` | `0.0041` | `0.0206` | `0.0196` | `94.80%` | `100.0%` | `39.5` | `79.2%` |
+| Aggressive GC Dynamic-$k$ (`g=0.20, a=-0.50`) | `5.78` | `0.0391` | `0.0425` | `0.0123` | `0.0521` | `0.0496` | `90.62%` | `99.8%` | `43.5` | `75.3%` |
+| **HYPREX Early-Layer Pin-3** + `2D-Abs8` (`k=10`) | `10.00` | `0.0090` | `0.0110` | `0.0031` | `0.0123` | `0.0097` | `95.58%` | `100.0%` | `37.0` | `79.3%` |
+| **HYPREX Pure-4b Pin-3** (0-ULP slab, no eviction quant) | `10.00` | `0.0024` | `0.0024` | `0.0008` | `0.0041` | `0.0023` | `97.40%` | `100.0%` | `30.2` | `73.5%` |
+| **Our Pure-4b Unweighted `RS-LRFU`** (0-ULP, no pinning) | `10.00` | `0.0026` | `0.0020` | `0.0011` | `0.0044` | `0.0027` | **`97.95%`** | `100.0%` | `29.8` | `73.5%` |
+
+- **Key Takeaways:**
+  1. **Grand Canonical Dynamic-$k$ (`avg k = 9.25`) strictly dominates both Fixed $k=10$ and Static $k=9$:** it achieved the **lowest KLD of all `2D-Abs8` runs (`0.0084`, `-9.7%` vs Fixed `k=10`, `-40.4%` vs Static `k=9`, `-54%` on CJK vs Static `k=9`)** while running **`+1.1` to `+1.7 tok/s` faster** than Fixed `k=10` PI-PSR by dropping cold tail padding experts instead of polluting VRAM!
+  2. **Unweighted `RS-LRFU` + `2D-Abs8` beats HYPREX Early-Layer Pinning:** pinning early high-entropy layers `L0–L2` in `2D-Abs8` degraded both KL (`0.0087 → 0.0090`) and Top-1 (`96.62% → 95.58%`); in 0-ULP Pure-4b, early pinning was a wash (`-0.55%` Top-1, `+0.4 tok/s`), and omitting eviction requantization sacrificed **`-8.7 tok/s` (`-22%`)** due to `~43%` fewer VRAM slots (`73.5%` vs `79.0%` VRAM hit rate).
 
 ---
 

@@ -52,6 +52,8 @@ pub struct TrayConfig {
     #[serde(default = "default_cv_scale")]
     pub control_vector_scale: f32,
     #[serde(default)]
+    pub control_vector_threshold: Option<f32>,
+    #[serde(default)]
     pub extra_args: Vec<String>,
 }
 
@@ -94,6 +96,7 @@ impl Default for TrayConfig {
             ram_headroom_gb: default_ram_headroom_gb(),
             control_vector: String::new(),
             control_vector_scale: default_cv_scale(),
+            control_vector_threshold: None,
             extra_args: Vec::new(),
         }
     }
@@ -156,6 +159,7 @@ fn load_or_create_config(path: &Path) -> TrayConfig {
 enum HealthProbe {
     Down,
     Busy,
+    GpuLost,
     Ok(String),
 }
 
@@ -189,6 +193,8 @@ fn probe_health(host: &str, port: u16, timeout_ms: u64) -> HealthProbe {
                 .unwrap_or(0);
             if code == 200 {
                 HealthProbe::Ok(body_out)
+            } else if code == 503 {
+                HealthProbe::GpuLost
             } else {
                 HealthProbe::Busy
             }
@@ -310,9 +316,11 @@ mod win_tray {
         last_w2_mode: String,
         last_tokens: usize,
         last_vram_free: f64,
+        gpu_recovering: bool,
         icon_gray: HICON,
         icon_amber: HICON,
         icon_green: HICON,
+        icon_red: HICON,
         cur_icon: HICON,
         last_tip: String,
     }
@@ -412,11 +420,15 @@ mod win_tray {
     impl TrayApp {
         fn update_tray_icon(&mut self, add: bool) {
             let icon = match self.state {
+                EngineState::Unloaded if self.gpu_recovering => self.icon_red,
                 EngineState::Unloaded => self.icon_gray,
                 EngineState::Loading | EngineState::Cooldown => self.icon_amber,
                 EngineState::Ready => self.icon_green,
             };
             let tip = match self.state {
+                EngineState::Unloaded if self.gpu_recovering => {
+                    "NemoChonk: GPU lost (OCuLink/TDR) — auto-recovering when eGPU returns...".to_string()
+                }
                 EngineState::Unloaded => format!(
                     "NemoChonk: Unloaded ({}) — 0 MB VRAM",
                     match self.mode {
@@ -517,6 +529,9 @@ mod win_tray {
                     "--control-vector-scale",
                     &self.cfg.control_vector_scale.to_string(),
                 ]);
+                if let Some(tau) = self.cfg.control_vector_threshold {
+                    cmd.args(["--control-vector-threshold", &tau.to_string()]);
+                }
             }
             for extra in &self.cfg.extra_args {
                 cmd.arg(extra);
@@ -558,10 +573,11 @@ mod win_tray {
             self.update_tray_icon(false);
         }
 
-        fn poll_health(&mut self) -> bool {
+        fn poll_health(&mut self) -> HealthProbe {
             match probe_health(&self.cfg.host, self.cfg.port, 450) {
-                HealthProbe::Down => false,
-                HealthProbe::Busy => true, // Alive & actively running inference!
+                HealthProbe::Down => HealthProbe::Down,
+                HealthProbe::Busy => HealthProbe::Busy,
+                HealthProbe::GpuLost => HealthProbe::GpuLost,
                 HealthProbe::Ok(body) => {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
                         self.last_tokens = v.get("cached_prefix_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
@@ -573,24 +589,42 @@ mod win_tray {
                             self.last_w2_mode = wm.to_string();
                         }
                     }
-                    true
+                    HealthProbe::Ok(body)
                 }
             }
         }
 
+        fn log_tray_event(&self, msg: &str) {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.log_path) {
+                let _ = writeln!(f, "[nemochonk-tray] {}", msg);
+            }
+        }
+
         fn on_tick(&mut self) {
-            // Check if child exited unexpectedly
+            // Check if child exited unexpectedly (e.g. self-exit on CUDA 700/999 OCuLink drop!)
             if let Some(ref mut ch) = self.child {
-                if let Ok(Some(_)) = ch.try_wait() {
+                if let Ok(Some(status)) = ch.try_wait() {
+                    let was_ready = matches!(self.state, EngineState::Ready | EngineState::Cooldown);
                     self.child = None;
                     self.state = EngineState::Unloaded;
                     self.cooldown_start = None;
-                    if self
-                        .last_start_attempt
-                        .map_or(false, |t| t.elapsed() < Duration::from_secs(6))
-                    {
-                        // Fast startup failure (e.g., eGPU disconnected / cuInit error 100): back off 15s!
-                        self.start_backoff_until = Some(Instant::now() + Duration::from_secs(15));
+                    if was_ready || !status.success() {
+                        self.gpu_recovering = true;
+                        let backoff_s = if self
+                            .last_start_attempt
+                            .map_or(false, |t| t.elapsed() < Duration::from_secs(6))
+                        {
+                            // Fast startup failure (e.g. eGPU still re-attaching / cuInit 100): back off 12s
+                            12
+                        } else {
+                            // Runtime GPU crash (e.g. TDR / OCuLink drop): quick 5s recovery attempt
+                            5
+                        };
+                        self.log_tray_event(&format!(
+                            "Engine exited (status={}) — scheduling auto-restart in {}s",
+                            status, backoff_s
+                        ));
+                        self.start_backoff_until = Some(Instant::now() + Duration::from_secs(backoff_s));
                     }
                 }
             }
@@ -601,13 +635,28 @@ mod win_tray {
                 WatchMode::Auto => any_watched_process_running(&self.cfg.watch_processes),
             };
 
-            let healthy = self.poll_health();
+            let probe = self.poll_health();
+            if matches!(probe, HealthProbe::GpuLost) {
+                self.log_tray_event("Server reported HTTP 503 gpu_lost — killing poisoned process and scheduling restart in 5s");
+                if let Some(mut ch) = self.child.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+                self.state = EngineState::Unloaded;
+                self.cooldown_start = None;
+                self.gpu_recovering = true;
+                self.start_backoff_until = Some(Instant::now() + Duration::from_secs(5));
+                self.update_tray_icon(false);
+                return;
+            }
+            let healthy = matches!(probe, HealthProbe::Ok(_) | HealthProbe::Busy);
 
             match self.state {
                 EngineState::Unloaded => {
                     if healthy {
                         // An external nemochonk server is already running on this port!
                         self.state = EngineState::Ready;
+                        self.gpu_recovering = false;
                         self.start_backoff_until = None;
                     } else if target_active {
                         let in_backoff = self
@@ -616,11 +665,14 @@ mod win_tray {
                         if !in_backoff {
                             self.start_engine();
                         }
+                    } else {
+                        self.gpu_recovering = false;
                     }
                 }
                 EngineState::Loading => {
                     if healthy {
                         self.state = EngineState::Ready;
+                        self.gpu_recovering = false;
                         if !self.applied_default_preset && self.cfg.default_preset != "balanced" {
                             let body = format!("{{\"preset\":\"{}\"}}", self.cfg.default_preset);
                             let _ = http_request(
@@ -846,6 +898,7 @@ mod win_tray {
                         DestroyIcon(self.icon_gray);
                         DestroyIcon(self.icon_amber);
                         DestroyIcon(self.icon_green);
+                        DestroyIcon(self.icon_red);
                         PostQuitMessage(0);
                     }
                 }
@@ -1018,6 +1071,7 @@ mod win_tray {
             let icon_gray = make_circle_icon(140, 146, 165);
             let icon_amber = make_circle_icon(245, 185, 66);
             let icon_green = make_circle_icon(61, 214, 140);
+            let icon_red = make_circle_icon(235, 87, 87);
 
             let mut app = TrayApp {
                 hwnd,
@@ -1036,9 +1090,11 @@ mod win_tray {
                 last_w2_mode: "2d8".to_string(),
                 last_tokens: 0,
                 last_vram_free: 0.0,
+                gpu_recovering: false,
                 icon_gray,
                 icon_amber,
                 icon_green,
+                icon_red,
                 cur_icon: icon_gray,
                 last_tip: String::new(),
             };

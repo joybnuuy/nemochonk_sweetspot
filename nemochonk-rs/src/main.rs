@@ -73,8 +73,32 @@ struct CommonArgs {
     psr_delta: f32,
     #[arg(long, default_value_t = 0.03)]
     psr_delta_min: f32,
-    #[arg(long, default_value_t = 0.20)]
+    #[arg(long, default_value_t = 0.16)]
     psr_delta_max: f32,
+    /// Disable per-layer Jaccard PI dampener + 3 structural guardrails (enabled by default with PSR)
+    #[arg(long)]
+    no_pi_dampener: bool,
+    /// Disable Grand Canonical alpha-statistics dynamic-k routing (enabled by default at sweet-spot g=0.12, a=-0.25)
+    #[arg(long)]
+    no_gc_routing: bool,
+    /// Explicitly enable Grand Canonical alpha-statistics dynamic-k routing (default ON; kept for backwards compatibility)
+    #[arg(long)]
+    gc_routing: bool,
+    /// Grand Canonical relative occupancy cutoff gamma (default 0.12 -> avg k~9.25, beats fixed k=10 on both KL & speed!)
+    #[arg(long, default_value_t = 0.12)]
+    gc_gamma: f32,
+    /// Grand Canonical statistics parameter alpha in [-0.98, +1.0] (+1=Fermionic, 0=Classical, -0.25=gentle Bosonic)
+    #[arg(long, default_value_t = -0.25, allow_hyphen_values = true)]
+    gc_alpha: f32,
+    /// Grand Canonical inverse temperature beta (default 1.0)
+    #[arg(long, default_value_t = 1.0)]
+    gc_beta: f32,
+    /// Grand Canonical surviving-weight renormalization exponent (0.0=unnormalized, 0.5=soft blend, 1.0=full renorm)
+    #[arg(long, default_value_t = 0.5)]
+    gc_renorm_exp: f32,
+    /// Experimental HYPREX comparison: pin early MoE layers `0..N` in 4-bit VRAM (0 = off / unweighted RS-LRFU)
+    #[arg(long, default_value_t = 0)]
+    pin_early_layers: usize,
     #[arg(long, default_value_t = 2)]
     lookahead: usize,
     #[arg(long, default_value_t = 3)]
@@ -116,7 +140,7 @@ struct CommonArgs {
     /// Enable exact 14,336-expert Router-Shadow LRFU + 32-slot 4-bit selective bypass ring (auto-on with Q3)
     #[arg(long)]
     rs_lrfu: bool,
-    /// Optional runtime control vector (.safetensors) for activation steering
+    /// Optional runtime control vector (.safetensors or .gguf) for activation steering
     #[arg(long)]
     control_vector: Option<PathBuf>,
     /// Runtime control vector scalar strength (0.0 = bypassed; default 1.0 when --control-vector is set)
@@ -125,6 +149,9 @@ struct CommonArgs {
     /// Optional inclusive physical block range for control vector steering (e.g. "12:34")
     #[arg(long)]
     control_vector_layers: Option<String>,
+    /// Optional cosine diode gate threshold tau_c override (omit to use baked GGUF taus; -1e9 forces unconditional GLP v3)
+    #[arg(long, allow_hyphen_values = true)]
+    control_vector_threshold: Option<f32>,
 }
 
 impl CommonArgs {
@@ -148,6 +175,13 @@ impl CommonArgs {
             psr_delta: self.psr_delta,
             psr_delta_min: self.psr_delta_min,
             psr_delta_max: self.psr_delta_max,
+            pi_dampener_enabled: !self.no_pi_dampener,
+            gc_routing: if self.no_gc_routing { false } else { true || self.gc_routing },
+            gc_gamma: self.gc_gamma,
+            gc_alpha: self.gc_alpha,
+            gc_beta: self.gc_beta,
+            gc_renorm_exp: self.gc_renorm_exp,
+            pin_early_layers: self.pin_early_layers,
             lookahead: self.lookahead,
             mtp_draft_k: self.mtp_k,
             mtp_ram_slots: self.mtp_ram_slots,
@@ -171,6 +205,7 @@ impl CommonArgs {
             control_vector: self.control_vector.clone(),
             control_vector_scale: self.control_vector_scale,
             control_vector_layers: self.control_vector_layers.clone(),
+            control_vector_threshold: self.control_vector_threshold,
         }
     }
 }

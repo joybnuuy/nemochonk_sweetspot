@@ -7,7 +7,73 @@ use libloading::{Library, Symbol};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
+
+static CUDA_CTX_POISONED: AtomicBool = AtomicBool::new(false);
+static CUDA_POISON_CODE: AtomicI32 = AtomicI32::new(0);
+
+/// Returns `true` for sticky/fatal CUDA driver errors that permanently poison the active
+/// `CUcontext` (e.g. OCuLink PCIe link drop, Windows TDR GPU reset, illegal address 700,
+/// launch failed 719, unknown 999, device lost 100/46). Once triggered, the process MUST
+/// exit so the watchdog/tray can initialize a fresh CUDA context when the GPU returns.
+#[inline]
+pub fn is_fatal_cu_result(res: CUresult) -> bool {
+    matches!(
+        res,
+        3   // CUDA_ERROR_NOT_INITIALIZED
+        | 4 // CUDA_ERROR_DEINITIALIZED
+        | 46 // CUDA_ERROR_DEVICES_UNAVAILABLE
+        | 100 // CUDA_ERROR_NO_DEVICE
+        | 201 // CUDA_ERROR_INVALID_CONTEXT
+        | 214 // CUDA_ERROR_ECC_UNCORRECTABLE
+        | 219 // CUDA_ERROR_SYSTEM_DRIVER_MISMATCH
+        | 700 // CUDA_ERROR_ILLEGAL_ADDRESS
+        | 701 // CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES
+        | 702 // CUDA_ERROR_LAUNCH_TIMEOUT (Windows TDR!)
+        | 704 // CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED / fatal
+        | 709 // CUDA_ERROR_CONTEXT_IS_DESTROYED
+        | 710 // CUDA_ERROR_ASSERT
+        | 714 // CUDA_ERROR_HARDWARE_STACK_ERROR
+        | 715 // CUDA_ERROR_ILLEGAL_INSTRUCTION
+        | 716 // CUDA_ERROR_MISALIGNED_ADDRESS
+        | 717 // CUDA_ERROR_INVALID_ADDRESS_SPACE
+        | 718 // CUDA_ERROR_INVALID_PC
+        | 719 // CUDA_ERROR_LAUNCH_FAILED
+        | 800 // CUDA_ERROR_NOT_PERMITTED
+        | 804 // CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE
+        | 999 // CUDA_ERROR_UNKNOWN (common on eGPU/OCuLink disconnect)
+    )
+}
+
+#[inline]
+pub fn is_ctx_poisoned() -> bool {
+    CUDA_CTX_POISONED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn poison_code() -> i32 {
+    CUDA_POISON_CODE.load(Ordering::Acquire)
+}
+
+pub fn is_fatal_cuda_error(err: &anyhow::Error) -> bool {
+    if is_ctx_poisoned() {
+        return true;
+    }
+    let msg = format!("{:#}", err);
+    if let Some(idx) = msg.find("CUDA Driver error ") {
+        let rest = &msg[idx + "CUDA Driver error ".len()..];
+        let code_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(code) = code_str.parse::<CUresult>() {
+            if is_fatal_cu_result(code) {
+                CUDA_POISON_CODE.store(code, Ordering::Release);
+                CUDA_CTX_POISONED.store(true, Ordering::Release);
+                return true;
+            }
+        }
+    }
+    false
+}
 
 pub type CUresult = c_int;
 pub type CUdevice = c_int;
@@ -33,6 +99,10 @@ fn cu_check(res: CUresult, op: &str) -> Result<()> {
     if res == 0 {
         Ok(())
     } else {
+        if is_fatal_cu_result(res) {
+            CUDA_POISON_CODE.store(res, Ordering::Release);
+            CUDA_CTX_POISONED.store(true, Ordering::Release);
+        }
         bail!("CUDA Driver error {} in {}", res, op)
     }
 }
@@ -298,6 +368,8 @@ unsafe impl Sync for CudaContext {}
 
 impl CudaContext {
     pub fn new(device_idx: i32, kernel_cu_src: &str, cache_dir: &Path) -> Result<Arc<Self>> {
+        CUDA_CTX_POISONED.store(false, Ordering::Release);
+        CUDA_POISON_CODE.store(0, Ordering::Release);
         let api = CudaDriverApi::load()?;
         unsafe {
             cu_check((api.cu_init)(0), "cuInit")?;

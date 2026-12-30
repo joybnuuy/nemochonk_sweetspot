@@ -63,6 +63,13 @@ pub struct EngineConfig {
     pub psr_delta: f32,
     pub psr_delta_min: f32,
     pub psr_delta_max: f32,
+    pub pi_dampener_enabled: bool,
+    pub gc_routing: bool,
+    pub gc_gamma: f32,
+    pub gc_alpha: f32,
+    pub gc_beta: f32,
+    pub gc_renorm_exp: f32,
+    pub pin_early_layers: usize,
     pub lookahead: usize, // 0 = off, 1 = L+1, 2 = L+1 & L+2
     pub mtp_draft_k: usize, // 0 = off, 1..=4 = MTP speculative decoding depth (default 3; 4 = opt-in)
     pub mtp_ram_slots: usize,
@@ -79,9 +86,10 @@ pub struct EngineConfig {
     pub evict_q3_ratio: f64, // 0.0 = off; 0.50 = 50% VRAM for on-GPU eviction-quantized Q3-H32-g128 (0 extra SSD!)
     pub evict_w2_mode: u8,   // 0=Q3 (2.34M), 1=Q2 bit-planar (1.97M, 2 ops), 2=2D-Abs8 bit-planar (2.16M, 12.4dB)
     pub rs_lrfu: bool,       // Exact 14,336-expert Router-Shadow LRFU + 24-slot 4-bit bypass ring!
-    pub control_vector: Option<PathBuf>,        // Optional .safetensors runtime steering vector
+    pub control_vector: Option<PathBuf>,        // Optional .safetensors / .gguf runtime steering vector
     pub control_vector_scale: f32,              // Scalar steering knob (0.0 = bypassed, 1.0 = full)
     pub control_vector_layers: Option<String>,  // Optional inclusive block range e.g. "12:34"
+    pub control_vector_threshold: Option<f32>,  // Optional cosine diode gate tau_c override (-1e9 = unconditional)
 }
 
 impl Default for EngineConfig {
@@ -104,7 +112,14 @@ impl Default for EngineConfig {
             psr_protect_k: 4,
             psr_delta: 0.12,
             psr_delta_min: 0.03,
-            psr_delta_max: 0.20,
+            psr_delta_max: 0.16,
+            pi_dampener_enabled: true,
+            gc_routing: true,
+            gc_gamma: 0.12,
+            gc_alpha: -0.25,
+            gc_beta: 1.0,
+            gc_renorm_exp: 0.5,
+            pin_early_layers: 0,
             lookahead: 2,
             mtp_draft_k: 3,
             mtp_ram_slots: 512,
@@ -124,6 +139,7 @@ impl Default for EngineConfig {
             control_vector: None,
             control_vector_scale: 1.0,
             control_vector_layers: None,
+            control_vector_threshold: None,
         }
     }
 }
@@ -1255,6 +1271,98 @@ pub struct PolicyPatch {
     pub default_thinking: Option<bool>,
 }
 
+/// Active `LoopGuard` escape context: carries the detected cycle tokens so additive penalties
+/// and direct cycle/special-token bans break positive-logit attractors on escape token #1.
+struct LoopEscapeCtx {
+    pat_first: u32,
+    cycle_tokens: Vec<u32>,
+    escape_step: usize,
+}
+
+/// Apply deduplicated HF/llama.cpp `repetition_penalty`, presence/frequency penalties, Mode-Aware DRY,
+/// and (when `escape` is active) additive recent-64 frequency penalties + hard cycle/invisible-special bans
+/// that cross positive-logit sign barriers (e.g. stuck token at `+20.0` vs valid text at `-4.0`).
+fn apply_rep_and_escape_penalties(
+    logits: &mut [(f32, u32)],
+    sp: &SamplingParams,
+    generated: &[u32],
+    dry_penalties: &[(u32, f32)],
+    escape: Option<&LoopEscapeCtx>,
+) {
+    if sp.repetition_penalty != 1.0 && !generated.is_empty() {
+        let start = generated.len().saturating_sub(256);
+        let mut seen = std::collections::HashSet::with_capacity(generated.len() - start);
+        for &g in &generated[start..] {
+            if seen.insert(g) {
+                let idx = g as usize;
+                if idx < logits.len() {
+                    if logits[idx].0 > 0.0 {
+                        logits[idx].0 /= sp.repetition_penalty;
+                    } else {
+                        logits[idx].0 *= sp.repetition_penalty;
+                    }
+                }
+            }
+        }
+    }
+    if (sp.presence_penalty != 0.0 || sp.frequency_penalty != 0.0) && !generated.is_empty() {
+        let start = generated.len().saturating_sub(512);
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        for &g in &generated[start..] {
+            *counts.entry(g).or_insert(0) += 1;
+        }
+        for (tok, cnt) in counts {
+            let idx = tok as usize;
+            if idx < logits.len() {
+                logits[idx].0 -= sp.presence_penalty + sp.frequency_penalty * (cnt as f32);
+            }
+        }
+    }
+    for &(tok, pen) in dry_penalties {
+        let idx = tok as usize;
+        if idx < logits.len() {
+            logits[idx].0 -= pen;
+        }
+    }
+    if let Some(esc) = escape {
+        // 1) Additive recent-64 frequency penalty (-1.5 * count, capped at -16.0): crosses positive-logit barriers!
+        if !generated.is_empty() {
+            let start = generated.len().saturating_sub(64);
+            let mut counts: HashMap<u32, u32> = HashMap::new();
+            for &g in &generated[start..] {
+                *counts.entry(g).or_insert(0) += 1;
+            }
+            for (tok, cnt) in counts {
+                let idx = tok as usize;
+                if idx < logits.len() {
+                    logits[idx].0 -= (1.5f32 * cnt as f32).min(16.0);
+                }
+            }
+        }
+        // 2) Ban cycle tokens (-8.0 across cycle; hard -1000.0 on `pat_first` for first 3 escape steps)
+        for &ct in &esc.cycle_tokens {
+            let idx = ct as usize;
+            if idx < logits.len() {
+                logits[idx].0 -= 8.0;
+            }
+        }
+        if esc.escape_step < 3 {
+            let idx = esc.pat_first as usize;
+            if idx < logits.len() {
+                logits[idx].0 -= 1000.0;
+            }
+        }
+        // 3) Hard -1000.0 ban on invisible special tokens < 1000 (except EOS and [/THINK]) during escape
+        let special_cap = 1000usize.min(logits.len());
+        for tid in 0..special_cap {
+            let t = tid as u32;
+            if t != TekkenTokenizer::EOS_ID && t != TekkenTokenizer::THINK_END_ID {
+                logits[tid].0 -= 1000.0;
+            }
+        }
+    }
+}
+
 pub struct NemoChonkEngine {
     pub ctx: Arc<CudaContext>,
     pack: Arc<SweetSpotPack>,
@@ -1584,7 +1692,7 @@ impl NemoChonkEngine {
             );
         }
 
-        let expert_cache = TieredExpertCache::new(
+        let mut expert_cache = TieredExpertCache::new(
             ctx.clone(),
             pack.clone(),
             cfg.vram_slots,
@@ -1608,6 +1716,13 @@ impl NemoChonkEngine {
             cfg.evict_w2_mode,
             cfg.rs_lrfu,
         )?;
+        expert_cache.pi_dampener_enabled = cfg.pi_dampener_enabled;
+        expert_cache.gc_routing = cfg.gc_routing;
+        expert_cache.gc_gamma = cfg.gc_gamma;
+        expert_cache.gc_alpha = cfg.gc_alpha;
+        expert_cache.gc_beta = cfg.gc_beta;
+        expert_cache.gc_renorm_exp = cfg.gc_renorm_exp;
+        expert_cache.pin_early_layers = cfg.pin_early_layers;
 
         ctx.sync_compute()?;
         let (free_b, tot_b) = ctx.mem_get_info()?;
@@ -1696,10 +1811,21 @@ impl NemoChonkEngine {
                 Some(spec) if !spec.trim().is_empty() => Some(parse_layer_range(spec, max_layers)?),
                 _ => None,
             };
-            let cv = RuntimeControlVector::load(&ctx, cv_path, &block_to_gguf_layer, cfg.control_vector_scale, lrange)?;
+            let cv = RuntimeControlVector::load(
+                &ctx,
+                cv_path,
+                &block_to_gguf_layer,
+                cfg.control_vector_scale,
+                lrange,
+                cfg.control_vector_threshold,
+            )?;
             if verbose {
+                let tau_desc = match cv.effective_threshold_summary() {
+                    Some(t) => format!("cosine-diode tau={:.3}", t),
+                    None => "unconditional".to_string(),
+                };
                 println!(
-                    "[nemochonk-rs] Control vector: {} (mode={}, rank={}, {}/{} blocks active, layers {}..={}, scale={:.3})",
+                    "[nemochonk-rs] Control vector: {} (mode={}, rank={}, {}/{} blocks active, layers {}..={}, scale={:.3}, {})",
                     cv.path.display(),
                     cv.mode.as_str(),
                     cv.proj_max_rank.max(1),
@@ -1707,7 +1833,8 @@ impl NemoChonkEngine {
                     cv.num_blocks,
                     cv.layer_start,
                     cv.layer_end,
-                    cv.scale
+                    cv.scale,
+                    tau_desc
                 );
             }
             Some(cv)
@@ -1805,8 +1932,16 @@ impl NemoChonkEngine {
         path: &Path,
         scale: f32,
         layer_range: Option<(usize, usize)>,
+        threshold_override: Option<f32>,
     ) -> Result<()> {
-        let cv = RuntimeControlVector::load(&self.ctx, path, &self.block_to_gguf_layer, scale, layer_range)?;
+        let cv = RuntimeControlVector::load(
+            &self.ctx,
+            path,
+            &self.block_to_gguf_layer,
+            scale,
+            layer_range,
+            threshold_override,
+        )?;
         self.control_vec = Some(cv);
         // Graphs capture control vector pointers & active-block presence; invalidate once on load/unload
         self.graphs.dec_router.clear();
@@ -1821,11 +1956,12 @@ impl NemoChonkEngine {
         Ok(())
     }
 
-    /// Update live steering knob (scale & optional block range) WITHOUT invalidating CUDA Graphs!
+    /// Update live steering knob (scale, optional block range, optional cosine diode tau) WITHOUT invalidating CUDA Graphs!
     pub fn set_control_vector_knob(
         &mut self,
         scale: f32,
         layer_range: Option<(usize, usize)>,
+        threshold_override: Option<Option<f32>>,
     ) -> Result<bool> {
         let Some(cv) = self.control_vec.as_mut() else {
             return Ok(false);
@@ -1833,8 +1969,12 @@ impl NemoChonkEngine {
         let old_s = cv.scale;
         let old_lo = cv.layer_start;
         let old_hi = cv.layer_end;
-        cv.update_knob(scale, layer_range, self.ctx.compute_stream)?;
-        let changed = (cv.scale - old_s).abs() > 1e-6 || cv.layer_start != old_lo || cv.layer_end != old_hi;
+        let old_tau = cv.threshold_override;
+        cv.update_knob(scale, layer_range, threshold_override, self.ctx.compute_stream)?;
+        let changed = (cv.scale - old_s).abs() > 1e-6
+            || cv.layer_start != old_lo
+            || cv.layer_end != old_hi
+            || cv.threshold_override != old_tau;
         if changed {
             // Invalidate cached KV/GDP prefix so subsequent prompts reflect the new steering knob cleanly
             self.prefill_ckpts.clear();
@@ -1946,6 +2086,7 @@ impl NemoChonkEngine {
         self.kv_img_sigs.clear();
         self.prefill_ckpts.clear();
         self.kv_dirty = false;
+        self.expert_cache.reset_pi_state();
         Ok(())
     }
 
@@ -2014,7 +2155,8 @@ impl NemoChonkEngine {
                     self.cfg.psr_protect_k = 4;
                     self.cfg.psr_delta = 0.12;
                     self.cfg.psr_delta_min = 0.03;
-                    self.cfg.psr_delta_max = 0.20;
+                    self.cfg.psr_delta_max = 0.16;
+                    self.cfg.gc_routing = true;
                     self.cfg.e8p_psr_scale = 0.85;
                     self.cfg.lookahead = 2;
                     self.cfg.mtp_draft_k = if self.mtp.is_some() { 3 } else { 0 };
@@ -2031,16 +2173,17 @@ impl NemoChonkEngine {
                     target_lrfu = true;
                     self.cfg.psr_enabled = true;
                     self.cfg.psr_protect_k = 2;
-                    self.cfg.psr_delta = 0.18;
+                    self.cfg.psr_delta = 0.14;
                     self.cfg.psr_delta_min = 0.06;
-                    self.cfg.psr_delta_max = 0.28;
+                    self.cfg.psr_delta_max = 0.16;
+                    self.cfg.gc_routing = true;
                     self.cfg.e8p_psr_scale = 0.95;
                     self.cfg.lookahead = 2;
                     self.cfg.mtp_draft_k = if self.mtp.is_some() { 3 } else { 0 };
                     self.cfg.mtp_conf_margin = 1.0;
                     self.cfg.dsa_thresh = 16_384;
                     self.cfg.dsa_topk = 1024;
-                    self.cfg.moe_active_k = 9;
+                    self.cfg.moe_active_k = 10;
                     self.kv_swap.set_fp8_k_demote_tokens(HOT_KV_TOKENS);
                     self.active_preset = "max_speed".to_string();
                 }
@@ -2049,9 +2192,10 @@ impl NemoChonkEngine {
                     target_lrfu = true;
                     self.cfg.psr_enabled = true;
                     self.cfg.psr_protect_k = 4;
-                    self.cfg.psr_delta = 0.10;
+                    self.cfg.psr_delta = 0.08;
                     self.cfg.psr_delta_min = 0.02;
-                    self.cfg.psr_delta_max = 0.16;
+                    self.cfg.psr_delta_max = 0.10;
+                    self.cfg.gc_routing = false;
                     self.cfg.e8p_psr_scale = 0.85;
                     self.cfg.lookahead = 2;
                     self.cfg.mtp_draft_k = if self.mtp.is_some() { 3 } else { 0 };
@@ -2070,6 +2214,7 @@ impl NemoChonkEngine {
                     self.cfg.psr_delta = 0.0;
                     self.cfg.psr_delta_min = 0.0;
                     self.cfg.psr_delta_max = 0.0;
+                    self.cfg.gc_routing = false;
                     self.cfg.lookahead = 2;
                     self.cfg.mtp_draft_k = if self.mtp.is_some() { 3 } else { 0 };
                     self.cfg.mtp_conf_margin = 1.5;
@@ -2174,6 +2319,7 @@ impl NemoChonkEngine {
         self.expert_cache.psr_delta = self.cfg.psr_delta;
         self.expert_cache.psr_delta_min = self.cfg.psr_delta_min;
         self.expert_cache.psr_delta_max = self.cfg.psr_delta_max;
+        self.expert_cache.gc_routing = self.cfg.gc_routing;
         self.expert_cache.e8p_psr_scale = self.cfg.e8p_psr_scale;
 
         let need_slab_rebuild = (target_q3 - self.cfg.evict_q3_ratio).abs() > 1e-4
@@ -2209,6 +2355,13 @@ impl NemoChonkEngine {
                 self.cfg.evict_w2_mode,
                 self.cfg.rs_lrfu,
             )?;
+            self.expert_cache.pi_dampener_enabled = self.cfg.pi_dampener_enabled;
+            self.expert_cache.gc_routing = self.cfg.gc_routing;
+            self.expert_cache.gc_gamma = self.cfg.gc_gamma;
+            self.expert_cache.gc_alpha = self.cfg.gc_alpha;
+            self.expert_cache.gc_beta = self.cfg.gc_beta;
+            self.expert_cache.gc_renorm_exp = self.cfg.gc_renorm_exp;
+            self.expert_cache.pin_early_layers = self.cfg.pin_early_layers;
             self.graphs = GraphCache::default();
             println!(
                 "[Policy] Rebuilt expert cache slabs in {:.0}ms (ratio={:.2}, w2={}, 4b={} + warm={} slots, KV preserved at {} tok)",
@@ -2501,6 +2654,13 @@ impl NemoChonkEngine {
                 self.cfg.rs_lrfu,
             );
             self.expert_cache = rebuild_res?;
+            self.expert_cache.pi_dampener_enabled = self.cfg.pi_dampener_enabled;
+            self.expert_cache.gc_routing = self.cfg.gc_routing;
+            self.expert_cache.gc_gamma = self.cfg.gc_gamma;
+            self.expert_cache.gc_alpha = self.cfg.gc_alpha;
+            self.expert_cache.gc_beta = self.cfg.gc_beta;
+            self.expert_cache.gc_renorm_exp = self.cfg.gc_renorm_exp;
+            self.expert_cache.pin_early_layers = self.cfg.pin_early_layers;
             self.graphs = GraphCache::default();
             println!(
                 "[Vision] Transiently released & restored expert slabs around vision encode ({:.0}ms total)",
@@ -2698,7 +2858,8 @@ impl NemoChonkEngine {
         if la_mode >= 1 {
             if let Some(nbi) = self.next_moe_block[bi] {
                 if let FfnKind::Moe(nmoe) = &self.blocks[nbi].ffn {
-                    self.launch_wide_read_blk(nbi, &nmoe.sc_read_logit, &nmoe.sc_pre_norm, self.ws.tmp_d1.ptr, 1)?;
+                    // Unsteered lookahead read: never project future block `nbi`'s steering vector onto block `bi`'s streams!
+                    self.launch_wide_read(&nmoe.sc_read_logit, &nmoe.sc_pre_norm, self.ws.tmp_d1.ptr, 1)?;
                     self.launch_mxfp8_rows(self.ws.tmp_d1.ptr, &nmoe.w_gate_down, self.ws.d_la_logits.ptr, 512, 1, false)?;
                     let f_la = self.ctx.k.router_topk16_la;
                     let mut lg_p = self.ws.d_la_logits.ptr;
@@ -2719,7 +2880,7 @@ impl NemoChonkEngine {
         if la_mode >= 2 {
             if let Some(n2bi) = self.next2_moe_block[bi] {
                 if let FfnKind::Moe(n2moe) = &self.blocks[n2bi].ffn {
-                    self.launch_wide_read_blk(n2bi, &n2moe.sc_read_logit, &n2moe.sc_pre_norm, self.ws.tmp_d1.ptr, 1)?;
+                    self.launch_wide_read(&n2moe.sc_read_logit, &n2moe.sc_pre_norm, self.ws.tmp_d1.ptr, 1)?;
                     self.launch_mxfp8_rows(self.ws.tmp_d1.ptr, &n2moe.w_gate_down, self.ws.d_la_logits.ptr, 512, 1, false)?;
                     let f_la = self.ctx.k.router_topk16_la;
                     let mut lg_p = self.ws.d_la_logits.ptr;
@@ -2929,7 +3090,8 @@ impl NemoChonkEngine {
         if la_mode >= 1 {
             if let Some(nbi) = self.next_moe_block[bi] {
                 if let FfnKind::Moe(nmoe) = &self.blocks[nbi].ffn {
-                    self.launch_wide_read_blk(nbi, &nmoe.sc_read_logit, &nmoe.sc_pre_norm, self.ws.tmp_d1.ptr, t)?;
+                    // Unsteered lookahead read: never project future block `nbi`'s steering vector onto block `bi`'s streams!
+                    self.launch_wide_read(&nmoe.sc_read_logit, &nmoe.sc_pre_norm, self.ws.tmp_d1.ptr, t)?;
                     self.launch_mxfp8_rows(self.ws.tmp_d1.ptr, &nmoe.w_gate_down, self.ws.d_ver_la_logits.ptr, 512, t, false)?;
                     let mut lg_p = self.ws.d_ver_la_logits.ptr;
                     let mut nrb_p = nmoe.router_bias.ptr;
@@ -2948,7 +3110,7 @@ impl NemoChonkEngine {
         if la_mode >= 2 && has_la1 {
             if let Some(nbi2) = self.next2_moe_block[bi] {
                 if let FfnKind::Moe(nmoe2) = &self.blocks[nbi2].ffn {
-                    self.launch_wide_read_blk(nbi2, &nmoe2.sc_read_logit, &nmoe2.sc_pre_norm, self.ws.tmp_d1.ptr, t)?;
+                    self.launch_wide_read(&nmoe2.sc_read_logit, &nmoe2.sc_pre_norm, self.ws.tmp_d1.ptr, t)?;
                     self.launch_mxfp8_rows(self.ws.tmp_d1.ptr, &nmoe2.w_gate_down, self.ws.d_ver_la_logits.ptr, 512, t, false)?;
                     let mut lg_p = self.ws.d_ver_la_logits.ptr;
                     let mut nrb_p = nmoe2.router_bias.ptr;
@@ -3690,16 +3852,18 @@ impl NemoChonkEngine {
                 let mut u_p = cv.proj_u_ptr_for_block(bi);
                 let mut a_p = cv.proj_alpha_ptr_for_block(bi);
                 let mut sc_p = cv.scale_ptr_for_block(bi);
+                let mut tau_p = cv.tau_ptr_for_block(bi);
                 let mut o_p = out;
                 let mut rank_i = cv.proj_rank_per_block[bi] as i32;
                 let mut d_i = DIM as i32;
-                let mut args: [*mut c_void; 9] = [
+                let mut args: [*mut c_void; 10] = [
                     &mut s_p as *mut _ as *mut c_void,
                     &mut r_p as *mut _ as *mut c_void,
                     &mut n_p as *mut _ as *mut c_void,
                     &mut u_p as *mut _ as *mut c_void,
                     &mut a_p as *mut _ as *mut c_void,
                     &mut sc_p as *mut _ as *mut c_void,
+                    &mut tau_p as *mut _ as *mut c_void,
                     &mut o_p as *mut _ as *mut c_void,
                     &mut rank_i as *mut _ as *mut c_void,
                     &mut d_i as *mut _ as *mut c_void,
@@ -3907,25 +4071,33 @@ impl NemoChonkEngine {
                         None,
                         None,
                     );
-                    // 1. Highest priority: overlap current layer misses with mixer + shared expert!
-                    self.expert_cache.start_fetch_async(moe_layer_idx, &eids)?;
+                    // 1. Highest priority: overlap current layer active misses (skipping GC-dropped w==0!) with mixer + shared expert!
+                    let mut active_eids = [0u16; 10];
+                    let mut n_act = 0usize;
+                    for i in 0..10 {
+                        if ws[i] > 0.0 {
+                            active_eids[n_act] = eids[i];
+                            n_act += 1;
+                        }
+                    }
+                    self.expert_cache.start_fetch_async(moe_layer_idx, &active_eids[..n_act])?;
 
                     // 2. Surgical Grand-Canonical Lookahead for protected top-K of L+1 (and L+2 if enabled)
                     let mut protect = [(0u16, 0u16); 10];
-                    for i in 0..10 {
-                        protect[i] = (moe_layer_idx, eids[i]);
+                    for i in 0..n_act {
+                        protect[i] = (moe_layer_idx, active_eids[i]);
                     }
                     if let Some(l1) = la1_layer {
                         let (la1_ids, la1_sel) = unsafe {
                             (*(hptr.add(384) as *const [i32; 16]), *(hptr.add(448) as *const [f32; 16]))
                         };
-                        self.expert_cache.prefetch_lookahead(l1, &la1_ids, &la1_sel, &protect, 0.78, 3, 10, true, true)?;
+                        self.expert_cache.prefetch_lookahead(l1, &la1_ids, &la1_sel, &protect[..n_act], 0.78, 3, 10, true, true)?;
                     }
                     if let Some(l2) = la2_layer {
                         let (la2_ids, la2_sel) = unsafe {
                             (*(hptr.add(512) as *const [i32; 16]), *(hptr.add(576) as *const [f32; 16]))
                         };
-                        self.expert_cache.prefetch_lookahead(l2, &la2_ids, &la2_sel, &protect, 0.93, 2, 2, true, false)?;
+                        self.expert_cache.prefetch_lookahead(l2, &la2_ids, &la2_sel, &protect[..n_act], 0.93, 2, 2, true, false)?;
                     }
                     if let Some(t0) = t_enq {
                         self.profile.start_fetch_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -3970,7 +4142,22 @@ impl NemoChonkEngine {
                     let (eids, ws) = dec_chosen.unwrap();
                     let prev_misses = self.expert_cache.stats.nvme_misses + self.expert_cache.stats.ram_hits;
                     let t_fw = if do_prof { Some(Instant::now()) } else { None };
-                    let slots = self.expert_cache.fetch_experts(moe_layer_idx, &eids, true)?;
+                    let mut act_eids = [0u16; 10];
+                    let mut act_pos = [0usize; 10];
+                    let mut n_act = 0usize;
+                    for i in 0..10 {
+                        if ws[i] > 0.0 {
+                            act_eids[n_act] = eids[i];
+                            act_pos[n_act] = i;
+                            n_act += 1;
+                        }
+                    }
+                    let act_slots = self.expert_cache.fetch_experts(moe_layer_idx, &act_eids[..n_act], true)?;
+                    let fallback_slot = act_slots.first().copied().unwrap_or(0);
+                    let mut slots = [fallback_slot; 10];
+                    for (j, &pos) in act_pos[..n_act].iter().enumerate() {
+                        slots[pos] = act_slots[j];
+                    }
                     if let Some(t0) = t_fw {
                         self.profile.fetch_wait_ms += t0.elapsed().as_secs_f64() * 1000.0;
                     }
@@ -6173,9 +6360,13 @@ impl NemoChonkEngine {
                         1.0
                     };
                     for k in 0..keep_k {
+                        let w = ws10[k] * renorm;
+                        if w <= 0.0 {
+                            // Grand Canonical dropped tail expert: skip BOTH NVMe/RAM fetch AND GPU launch!
+                            continue;
+                        }
                         let eid = eids10[k];
                         let e_idx = eid as usize;
-                        let w = ws10[k] * renorm;
                         batch_chosen[e_idx >> 6] |= 1u64 << (e_idx & 63);
                         let u = if eid_to_u[e_idx] != 0xFF {
                             let eu = eid_to_u[e_idx] as usize;
@@ -6487,6 +6678,46 @@ impl NemoChonkEngine {
         probs.last().map(|x| x.1).unwrap_or(0)
     }
 
+    /// O(1) (<300 ns) negative-feedback cycle detector with zero false positives on normal prose/markdown.
+    /// Period 1: >= 10 consecutive repeats; Period 2..=3: >= 6; Period 4..=8: >= 4; Period 9..=128: >= 3.
+    pub fn detect_token_loop(generated: &[u32]) -> Option<usize> {
+        let n = generated.len();
+        if n < 10 {
+            return None;
+        }
+        for p in 1..=128usize {
+            let min_reps = match p {
+                1 => 10,
+                2..=3 => 6,
+                4..=8 => 4,
+                _ => 3,
+            };
+            let need = p * min_reps;
+            if n < need {
+                continue;
+            }
+            let tail = &generated[n - need..];
+            let pat = &tail[need - p..];
+            let mut matched = true;
+            for r in 0..(min_reps - 1) {
+                if &tail[r * p..(r + 1) * p] != pat {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn set_cv_temp_mult(&mut self, mult: f32) {
+        if let Some(ref mut cv) = self.control_vec {
+            let _ = cv.set_temp_scale_mult(mult, self.ctx.compute_stream);
+        }
+    }
+
     fn sample_next(
         &mut self,
         sp: &SamplingParams,
@@ -6494,11 +6725,23 @@ impl NemoChonkEngine {
         dry_penalties: &[(u32, f32)],
         rng: &mut StdRng,
     ) -> Result<u32> {
+        self.sample_next_ex(sp, generated, dry_penalties, None, rng)
+    }
+
+    fn sample_next_ex(
+        &mut self,
+        sp: &SamplingParams,
+        generated: &[u32],
+        dry_penalties: &[(u32, f32)],
+        escape: Option<&LoopEscapeCtx>,
+        rng: &mut StdRng,
+    ) -> Result<u32> {
         let st = self.ctx.compute_stream;
         let has_penalties = sp.repetition_penalty != 1.0
             || sp.presence_penalty != 0.0
             || sp.frequency_penalty != 0.0
-            || !dry_penalties.is_empty();
+            || !dry_penalties.is_empty()
+            || escape.is_some();
         if sp.temperature <= 0.0 && !has_penalties {
             // Ultra-fast 2-stage GPU argmax -> 4-byte sync!
             let f1 = self.ctx.k.vocab_argmax_s1;
@@ -6531,7 +6774,7 @@ impl NemoChonkEngine {
             return Ok(tid as u32);
         }
 
-        // Full temperature / min_p / top_p / top_k / DRY / presence / frequency sampling on CPU (512 KB D2H = <0.1 ms!)
+        // Full temperature / min_p / top_p / top_k / DRY / presence / frequency / LoopGuard sampling on CPU (512 KB D2H = <0.1 ms!)
         self.ctx.sync_compute()?;
         self.ws.logits_bf16.copy_to_host(unsafe {
             std::slice::from_raw_parts_mut(self.host_logits_bf16.as_mut_ptr() as *mut u8, VOCAB_SIZE * 2)
@@ -6543,38 +6786,7 @@ impl NemoChonkEngine {
             .map(|(i, &h)| (f32::from_bits((h as u32) << 16), i as u32))
             .collect();
 
-        if sp.repetition_penalty != 1.0 && !generated.is_empty() {
-            let start = generated.len().saturating_sub(256);
-            for &g in &generated[start..] {
-                let idx = g as usize;
-                if idx < logits.len() {
-                    if logits[idx].0 > 0.0 {
-                        logits[idx].0 /= sp.repetition_penalty;
-                    } else {
-                        logits[idx].0 *= sp.repetition_penalty;
-                    }
-                }
-            }
-        }
-        if (sp.presence_penalty != 0.0 || sp.frequency_penalty != 0.0) && !generated.is_empty() {
-            let start = generated.len().saturating_sub(512);
-            let mut counts: HashMap<u32, u32> = HashMap::new();
-            for &g in &generated[start..] {
-                *counts.entry(g).or_insert(0) += 1;
-            }
-            for (tok, cnt) in counts {
-                let idx = tok as usize;
-                if idx < logits.len() {
-                    logits[idx].0 -= sp.presence_penalty + sp.frequency_penalty * (cnt as f32);
-                }
-            }
-        }
-        for &(tok, pen) in dry_penalties {
-            let idx = tok as usize;
-            if idx < logits.len() {
-                logits[idx].0 -= pen;
-            }
-        }
+        apply_rep_and_escape_penalties(&mut logits, sp, generated, dry_penalties, escape);
 
         if sp.temperature <= 0.0 {
             let best = logits.iter().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
@@ -6885,6 +7097,10 @@ impl NemoChonkEngine {
             && sp.frequency_penalty == 0.0;
         let mut hit_eos = false;
         let mut aborted = false;
+        let mut loop_triggers: usize = 0;
+        let mut post_escape_cv_mult: f32 = 1.0;
+        let mut escape_rem: usize = 0;
+        let mut escape_ctx: Option<LoopEscapeCtx> = None;
 
         if !use_mtp {
             for step in 0..max_gen {
@@ -6907,11 +7123,63 @@ impl NemoChonkEngine {
                 if step + 1 >= max_gen || self.cur_pos + 1 >= self.cfg.max_seq_len {
                     break;
                 }
+                if escape_rem == 0 {
+                    if let Some(period) = Self::detect_token_loop(&generated) {
+                        loop_triggers += 1;
+                        let burst_len = match loop_triggers {
+                            1 => 16,
+                            2 => 24,
+                            _ => 32,
+                        };
+                        post_escape_cv_mult = match loop_triggers {
+                            1 => 1.0,
+                            2 => 0.5,
+                            _ => 0.0,
+                        };
+                        let pat = generated[generated.len() - period..].to_vec();
+                        escape_ctx = Some(LoopEscapeCtx {
+                            pat_first: pat[0],
+                            cycle_tokens: pat,
+                            escape_step: 0,
+                        });
+                        escape_rem = burst_len;
+                        self.expert_cache.psr_suppressed = true;
+                        self.set_cv_temp_mult(0.0);
+                        eprintln!(
+                            "[LoopGuard] Trigger #{} at gen_tok={} (period={}) -> {} tok exact-routing+cvec-mute escape (post_cvec={:.1}x)",
+                            loop_triggers,
+                            generated.len(),
+                            period,
+                            burst_len,
+                            post_escape_cv_mult
+                        );
+                    } else if self.control_vec.is_some() && self.expert_cache.pi_dampener_enabled {
+                        let pi_a = self.expert_cache.mean_pi_alpha();
+                        let target_m = if pi_a < 0.5 { pi_a.min(post_escape_cv_mult) } else { post_escape_cv_mult };
+                        self.set_cv_temp_mult(target_m);
+                    }
+                }
                 self.forward_chunk(&[next_tid], true)?;
                 self.kv_tokens.push(next_tid);
                 let t_s = if self.cfg.profile { Some(Instant::now()) } else { None };
                 let dry_pen = dry.compute_penalties();
-                next_tid = self.sample_next(sp, &generated, &dry_pen, &mut rng)?;
+                if escape_rem > 0 {
+                    let mut esc_sp = sp.clone();
+                    esc_sp.repetition_penalty = esc_sp.repetition_penalty.max(1.15);
+                    esc_sp.temperature = esc_sp.temperature.max(0.75);
+                    next_tid = self.sample_next_ex(&esc_sp, &generated, &dry_pen, escape_ctx.as_ref(), &mut rng)?;
+                    if let Some(ref mut ec) = escape_ctx {
+                        ec.escape_step += 1;
+                    }
+                    escape_rem -= 1;
+                    if escape_rem == 0 {
+                        escape_ctx = None;
+                        self.expert_cache.psr_suppressed = false;
+                        self.set_cv_temp_mult(post_escape_cv_mult);
+                    }
+                } else {
+                    next_tid = self.sample_next(sp, &generated, &dry_pen, &mut rng)?;
+                }
                 if let Some(t0) = t_s {
                     self.profile.lm_sample_ms += t0.elapsed().as_secs_f64() * 1000.0;
                 }
@@ -6936,9 +7204,48 @@ impl NemoChonkEngine {
                 let ctx_rem = self.cfg.max_seq_len.saturating_sub(self.cur_pos + 1);
                 let max_k = self.cfg.mtp_draft_k.min(4).min(rem.saturating_sub(1)).min(ctx_rem);
 
-                // If only 1 token left OR Mode-Aware DRY detected a verbatim prose copy streak approaching
-                // `dry_allowed_length`, run an exact single-token step (preserving MTP KV continuity)!
-                if max_k == 0 || dry.needs_single_step() {
+                // Check O(1) LoopGuard cycle detector (0% overhead on normal tokens!)
+                if escape_rem == 0 {
+                    if let Some(period) = Self::detect_token_loop(&generated) {
+                        loop_triggers += 1;
+                        let burst_len = match loop_triggers {
+                            1 => 16,
+                            2 => 24,
+                            _ => 32,
+                        };
+                        post_escape_cv_mult = match loop_triggers {
+                            1 => 1.0,
+                            2 => 0.5,
+                            _ => 0.0,
+                        };
+                        let pat = generated[generated.len() - period..].to_vec();
+                        escape_ctx = Some(LoopEscapeCtx {
+                            pat_first: pat[0],
+                            cycle_tokens: pat,
+                            escape_step: 0,
+                        });
+                        escape_rem = burst_len;
+                        self.expert_cache.psr_suppressed = true;
+                        self.set_cv_temp_mult(0.0);
+                        eprintln!(
+                            "[LoopGuard] Trigger #{} at gen_tok={} (period={}) -> {} tok exact-routing+cvec-mute escape (post_cvec={:.1}x)",
+                            loop_triggers,
+                            generated.len(),
+                            period,
+                            burst_len,
+                            post_escape_cv_mult
+                        );
+                    } else if self.control_vec.is_some() && self.expert_cache.pi_dampener_enabled {
+                        // Gentle PI-coupled steering damping when Jaccard PI dampener detects elevated overlap
+                        let pi_a = self.expert_cache.mean_pi_alpha();
+                        let target_m = if pi_a < 0.5 { pi_a.min(post_escape_cv_mult) } else { post_escape_cv_mult };
+                        self.set_cv_temp_mult(target_m);
+                    }
+                }
+
+                // If only 1 token left, OR LoopGuard escape burst is active, OR Mode-Aware DRY detected a verbatim
+                // prose copy streak, run an exact single-token step while maintaining 100% exact MTP KV continuity!
+                if max_k == 0 || escape_rem > 0 || dry.needs_single_step() {
                     if max_k == 0 {
                         self.forward_chunk(&[last_tok], true)?;
                         self.kv_tokens.push(last_tok);
@@ -6958,7 +7265,25 @@ impl NemoChonkEngine {
                         m.mtp_pos = mtp_base_pos + 1;
                     }
                     let dry_pen = dry.compute_penalties();
-                    let tok = self.sample_next(sp, &generated, &dry_pen, &mut rng)?;
+                    let tok = if escape_rem > 0 {
+                        let mut esc_sp = sp.clone();
+                        esc_sp.repetition_penalty = esc_sp.repetition_penalty.max(1.15);
+                        esc_sp.temperature = esc_sp.temperature.max(0.75);
+                        let t_out = self.sample_next_ex(&esc_sp, &generated, &dry_pen, escape_ctx.as_ref(), &mut rng)?;
+                        if let Some(ref mut ec) = escape_ctx {
+                            ec.escape_step += 1;
+                        }
+                        escape_rem -= 1;
+                        if escape_rem == 0 {
+                            escape_ctx = None;
+                            self.expert_cache.psr_suppressed = false;
+                            self.set_cv_temp_mult(post_escape_cv_mult);
+                            last_margin = 0.5;
+                        }
+                        t_out
+                    } else {
+                        self.sample_next(sp, &generated, &dry_pen, &mut rng)?
+                    };
                     if tok == TekkenTokenizer::EOS_ID {
                         hit_eos = true;
                         break;
@@ -7253,6 +7578,9 @@ impl NemoChonkEngine {
                 }
             }
         }
+        // Unconditionally restore PSR & control-vector temp scale multiplier on exit!
+        self.expert_cache.psr_suppressed = false;
+        self.set_cv_temp_mult(1.0);
         self.ctx.sync_compute()?;
         let decode_s = t_dec.elapsed().as_secs_f64().max(1e-6);
 
@@ -7417,6 +7745,7 @@ impl NemoChonkEngine {
         let mut top5_ok = 0usize;
         let mut minp_kept_sum = 0.0f64;
         let mut minp_junk_sum = 0.0f64;
+        let t_eval = Instant::now();
 
         let mut idx = 0usize;
         while idx < n_steps {
@@ -7507,12 +7836,14 @@ impl NemoChonkEngine {
             }
             idx += b;
         }
+        let eval_s = t_eval.elapsed().as_secs_f64().max(1e-6);
+        let eval_tps = n_steps as f64 / eval_s;
         kls.sort_by(|a, b| a.total_cmp(b));
         let mean_kl = kls.iter().sum::<f64>() / kls.len().max(1) as f64;
         let p95_kl = kls[((kls.len() as f64 * 0.95) as usize).min(kls.len().saturating_sub(1))];
         let max_kl = *kls.last().unwrap_or(&0.0);
         Ok(format!(
-            "KL_mean={:.4} nats | KL_p95={:.4} | KL_max={:.4} | Top1={:.1}% | Top5={:.1}% | min_p_kept={:.2}% | min_p_junk={:.2}% | Cache: {}",
+            "KL_mean={:.4} nats | KL_p95={:.4} | KL_max={:.4} | Top1={:.1}% | Top5={:.1}% | min_p_kept={:.2}% | min_p_junk={:.2}% | EvalTPS={:.1} tok/s | Cache: {}",
             mean_kl,
             p95_kl,
             max_kl,
@@ -7520,6 +7851,7 @@ impl NemoChonkEngine {
             top5_ok as f64 / n_steps as f64 * 100.0,
             minp_kept_sum / n_steps as f64 * 100.0,
             minp_junk_sum / n_steps as f64 * 100.0,
+            eval_tps,
             self.expert_cache.stats.summary(),
         ))
     }
@@ -9831,6 +10163,48 @@ mod sparse_w2_tests {
         let mqa_lin = run_mqa(&h_qkv_lin, 2, -1);
         assert_eq!(&mqa_fk[3 * 4096..4 * 4096], &mqa_lin[4096..2 * 4096], "Fork MQA output mismatch!");
         println!("[1-Fork Tree Parity] Top2-ID2 + GDP(conv+recur+snaps) + Dense-MQA -> 100% BIT-EXACT!");
+    }
+
+    #[test]
+    fn loop_guard_detects_cycles_without_false_positives() {
+        // Normal diverse tokens -> None
+        let normal: Vec<u32> = (1000..1200).collect();
+        assert_eq!(NemoChonkEngine::detect_token_loop(&normal), None);
+        // Short 5x markdown separator ("---") -> None (needs >=10 for period 1)
+        let md = vec![2000, 2001, 1500, 1500, 1500, 1500, 1500, 2002, 2003, 2004];
+        assert_eq!(NemoChonkEngine::detect_token_loop(&md), None);
+        // Period-1 loop (10 repeats) -> Some(1)
+        let mut p1 = vec![1001, 1002];
+        p1.extend(std::iter::repeat(4242).take(10));
+        assert_eq!(NemoChonkEngine::detect_token_loop(&p1), Some(1));
+        // Period-6 loop (4 repeats) -> Some(6)
+        let mut p6 = vec![1001, 1002];
+        for _ in 0..4 {
+            p6.extend_from_slice(&[1010, 1011, 1012, 1013, 1014, 1015]);
+        }
+        assert_eq!(NemoChonkEngine::detect_token_loop(&p6), Some(6));
+    }
+
+    #[test]
+    fn loop_escape_breaks_positive_logit_attractor() {
+        let mut logits: Vec<(f32, u32)> = (0..2048u32).map(|i| (-10.0f32, i)).collect();
+        // Stuck positive-logit token at +20.0 + hidden [THINK] token (34) at +18.0 vs valid text (1500) at -4.0!
+        logits[1234].0 = 20.0;
+        logits[TekkenTokenizer::THINK_START_ID as usize].0 = 18.0;
+        logits[1500].0 = -4.0;
+        let generated = vec![1234u32; 16];
+        let esc = LoopEscapeCtx {
+            pat_first: 1234,
+            cycle_tokens: vec![1234],
+            escape_step: 0,
+        };
+        let sp = SamplingParams {
+            repetition_penalty: 1.15,
+            ..Default::default()
+        };
+        apply_rep_and_escape_penalties(&mut logits, &sp, &generated, &[], Some(&esc));
+        let best = logits.iter().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        assert_eq!(best.1, 1500, "Loop escape must beat positive-logit attractor & hidden special token!");
     }
 
     #[test]

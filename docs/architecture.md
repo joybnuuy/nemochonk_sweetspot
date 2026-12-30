@@ -60,25 +60,26 @@ flowchart TD
 
 ## 3. Full 1M (`1,048,576`) Context Tiered KV & Coarse DSA Stack
 
-Every MQA layer uses a **4-tier aging pipeline** (`kv_cache.rs` + `model.rs` + `sm120_kernels.cu`) that keeps VRAM usage completely flat (`15.25–15.62 / 17.10 GB`) from 4K to 1,048,576 tokens:
+Every MQA layer uses a **4-tier aging pipeline** (`kv_cache.rs` + `model.rs` + `sm120_kernels.cu`) that keeps VRAM usage completely flat (`15.85–16.34 / 16.65 GB`) from 4K to 1,048,576 tokens:
 
 | Context Span | Key (`K`) Format | Value (`V`) Format | DSA `k_idx` Location & Scoring | Memory Tier |
 |---|---|---|---|---|
-| **0 – 16K** (`HOT_KV_TOKENS`) | **BF16** (bit-exact) | **FP8 E4M3 (g32)** | GPU VRAM (`16.5 MB` @ 16K); dense CUDA-graphed MQA | **GPU VRAM** (`98 MB` fixed ring) |
-| **16K – 256K** | **SplitZip-BF16** (`1.326×` lossless) | **FP8 E4M3 (g32)** | GPU VRAM (`≤264 MB` @ 256K); exact GPU `dsa_score_fp8` + `dsa_topk2048` | **Host RAM** (`~5.39 KB/tok`, `0 MB` swap!) |
-| **256K – ~415K** | Auto-demoted **FP8 E4M3 (g32)** (`>30 dB` SQNR, `-29%` RAM) | **FP8 E4M3 (g32)** | Host RAM + **16-tok GPU INT8 `[k_min, k_max]` coarse boxes** (`23×` less PCIe) | **Host RAM** (`≤1,800 MB`, `0 MB` swap @ 384K!) |
-| **~415K – 1M** | **FP8 E4M3 (g32)** | **FP8 E4M3 (g32)** | Same 2-stage coarse-to-fine DSA (`≤32K` candidate tokens/step via pinned async H2D) | **NVMe Swap** (fixed `544 B/tok`, **12 independent OS handles**, 4KB coalescing, 32K LRU) |
+| **0 – 16K** (`HOT_KV_TOKENS`) | **BF16** (bit-exact) | **FP8 E4M3 (g32)** | GPU VRAM (`9 MB` @ 16K, `INT4(g32)`); dense CUDA-graphed MQA | **GPU VRAM** (`98 MB` fixed ring) |
+| **16K – 256K** | **SplitZip-BF16** (`1.326×` lossless) | **FP8 E4M3 (g32)** | GPU VRAM (`144 MB` @ 256K, `INT4(g32)`); `dsa_score_i4_tiled` + `Split-16` TopK | **Host RAM** (`~5.39 KB/tok`, `0 MB` swap!) |
+| **256K – 528K** (`540,672` tok) | Auto-demoted **FP8 E4M3 (g32)** (`>30 dB` SQNR) | Auto-demoted **INT4(g32) V** (`>21 dB` SQNR, 16-B LUT → FP8) at 85% RAM watermark | **100% GPU VRAM** (`297 MB` @ 528K, **0 MB RAM overflow**, 1-Fork active!) | **Host RAM** (`≤1,800 MB`, **`0 MB` swap @ 512K!**) |
+| **528K – 1M** | **FP8 E4M3 (g32)** | **FP8 E4M3 (g32)** (in swap) | Host RAM + **16-tok GPU INT8 `[k_min, k_max]` coarse boxes** (`dsa_score_i4_blocks`) | **NVMe Swap** (fixed `544 B/tok`, **12 independent OS handles**, 4KB coalescing, 32K LRU) |
 
 ### Why Each Piece Matters
-- **SM120 Tensor-Core Tiled Lightning Indexer (`dsa_score_fp8_tiled_sm120` + `dsa_score_fp8_blocks_sm120`):** Uses hardware `cvt.rn.f16x2.e4m3x2` + `mma.sync.m16n8k16` reading each FP8 key once across all `T ≤ 16` queries (`15.0×` faster at `64K T=4`, `22.2×` at `64K T=16`, `max_abs_err = 3.05e-5`), making exact `≤256K` indexing faster than any approximate heuristic (`13.5 µs` @ 64K).
-- **Persistent GPU Sparse-KV Delta Cache (`6,144` slots/layer = `38.5 MB` lazy, `0 MB` at `≤16K`) + `mb=16` Block-Union Prefill:** Generation-pinned CLOCK-LRU cache on GPU (`scatter_sparse_kv_sm120`) eliminates `46–66%` (decode) and `56–82%` (prefill) of SplitZip CPU unpack + OCuLink H2D with `0.0000` KLD drift.
-- **FlashDecoding Split-K=4 Sparse MQA (`mqa_attn_sparse_fp8v_splitk_sm120` + reduce):** Splits `n_sel` across 4 blocks per head-group during decode (`32` active blocks on RTX 5060 Ti → **`3.80×`** faster attention, `85.4 dB` SQNR).
+- **SM120 Tensor-Core `INT4(g32)` Lightning Indexer (`dsa_score_i4_tiled_sm120` + `dsa_score_i4_blocks_sm120`):** Packs `k_idx` into `64 B` nibbles + `4 × FP16` scales (`72 B/tok`, `-45%` VRAM bandwidth vs FP8) so **528K tokens (`512K + 16K` gen headroom)** stay 100% resident in GPU VRAM (`297 MB`). Uses a zero-float `__byte_perm` + IEEE-754 FP16 magic-bias (`0x6400 | q - 0x6408`) unpacker into `mma.sync.m16n8k16` (`13.6 µs` @ 64K `T=4`, `25.1 dB` Score SQNR, `0.0099` 65K KLD).
+- **Multi-SM `Split-16` `float4` Warp-Aggregated Top-K (`dsa_topk_zero/hist1/hist2/compact`):** Replaces the 4-block single-pass radix Top-K above `64K` with a 64-block lock-free `__match_any_sync` histogram + single-pass strict/tie compactor (`542.3 µs → 121.1 µs` @ 512K `T=4` = **`4.48×` faster**, 100% exact).
+- **Persistent Native `FP8(g32)` GPU Sparse-KV Delta Cache (`10,240` slots/layer = `44.6 MB` lazy, `0 MB` at `≤16K`) + `mb=16` Block-Union Prefill:** Stores cold archived `K` natively as `FP8(g32)` (`544 B/slot`, `+67%` more slots, `-47%` OCuLink H2D, zero CPU `K` decompression on `FP8`/`Swap` pages) via `scatter_sparse_kv_fp8k_sm120` and `mqa_attn_sparse_fp8kv[_splitk]_sm120` while keeping the hot 16K ring in exact BF16.
+- **Cold `INT4(g32) V` Demotion Tier (`ArchivedV::Int4`):** Starting at the `85%` RAM-budget watermark (`~384K`), oldest `FP8 V` pages (`69.6 KB`) demote to `INT4(g32) V` (`36.9 KB`, `>21 dB` SQNR). Because every integer `-8..=+7` is bit-exact in OCP FP8 E4M3FN, unpacking back to GPU FP8 V is a zero-math 16-byte LUT lookup — keeping **full `512K` context 100% RAM-resident (`0 MB` NVMe swap)** and keeping KV Stash active up to 512K.
 - **SplitZip-BF16 K (`16K–256K`):** BF16 has an 8-bit exponent whose top-15 values cover >97% of keys per 256-token page. Storing a 15-entry exponent LUT + 4-bit codes + per-token `esc_offsets[256]` + sign/mantissa bytes achieves **`1.326×` 100% bit-exact lossless compression** with $O(1)$ per-token random access (no page-level decompression!).
-- **16-Token Coarse Block-Max Pre-Filter (`>256K` only, `0 B` at `<=256K`):**
-  - Each 16-token RAM block stores conservative `floor`/`ceil` INT8 `[k_min, k_max]` + `f32` scale on GPU (`12.8 MB/layer` at 1M).
-  - Stage 1 (`dsa_coarse_score_i8_sm120`, `~28 µs/layer`) computes an exact L1 upper bound (`dm + dr`) for **0%-error pruning** against `vram_cut` (`dsa_vram_cutoff_sm120`) and ranks surviving blocks with a sub-Gaussian L2 extreme-value score (`dm + 0.75 * sqrt(sum (q * rad)^2)`).
-  - Stage 2 packs at most `2,048` blocks (`32,768` tokens = `4.3 MB/layer` vs `101 MB/layer`) into pinned staging memory for one async H2D + Tensor-Core `dsa_score_fp8_blocks_sm120` merge.
-- **QD=12 Parallel `544 B/tok` NVMe Swap (`>415K`):**
+- **16-Token Coarse Block-Max Pre-Filter (`>528K` only, `0 B` at `<=528K`):**
+  - Each 16-token RAM block stores conservative `floor`/`ceil` INT8 `[k_min, k_max]` + `f32` scale on GPU (`8.5 MB/layer` at 1M).
+  - Stage 1 (`dsa_coarse_score_i8_sm120`) computes an exact L1 upper bound (`dm + dr`) for **0%-error pruning** against `vram_cut` (`dsa_vram_cutoff_sm120`) and ranks surviving blocks with a sub-Gaussian L2 extreme-value score (`dm + 0.75 * sqrt(sum (q * rad)^2)`).
+  - Stage 2 packs at most `2,048` blocks (`32,768` tokens = `2.36 MB/layer`) into pinned staging memory for one async H2D + Tensor-Core `dsa_score_i4_blocks_sm120` merge.
+- **QD=12 Parallel `544 B/tok` NVMe Swap (`>550K`):**
   - Windows serializes concurrent `seek_read` calls on a single synchronous `HANDLE` inside `ntoskrnl`. Opening **12 independent read-only `File` handles** + coalescing nearby offsets within 4 KB unlocks true QD=12 NVMe parallelism, paired with a lazy `32,768`-token/layer LRU cache.
 - **MTP Sliding Ring (`8,192` tokens):** Constant `8 MB` VRAM up to 1M tokens (valid because `mtp_layers.0` is NoPE).
 
@@ -87,6 +88,73 @@ Every MQA layer uses a **4-tier aging pipeline** (`kv_cache.rs` + `model.rs` + `
 ## 4. Multi-Turn Prefix Reuse & OpenAI Streaming (`server.rs`)
 
 Because OpenCode strips assistant `reasoning_content` (`[THINK]...[/THINK]`) on follow-up turns, `nemochonk-rs` splits prefill right *before* the primed trailing `[THINK]` token and checkpoints all 32 GDP recurrent states + MTP conditioning vector (`~27.7 MB` in host RAM) at the `[/INST]` / `[/TOOL_RESULTS]` boundary. Subsequent turns match the exact token prefix and rewind in `~4 ms`, processing only the newly appended delta tokens (`~1.1–1.4 s` TTFT even at 18K+ context). Outbound SSE token deltas use **3-token / 65 ms coalescing** (with immediate `0 ms` TTFT first-token flush and mode-boundary flushes) for smooth `~10–15 FPS` OpenCode UI rendering with zero throughput drop.
+
+---
+
+## 5. Weight Spectroscopy: 3-Band Inversion, $O(768)$ Spherical Bottleneck & Layer-45 Gain Jump
+
+Static read-only spectroscopy directly on the frozen `NemoChonk-Nano-95B-A7B-Preview` checkpoint weights (`trunk_mxfp8.bin`, input-independent — applies identically to **every token of any prompt**) reveals three structural properties that explain why this architecture tolerates aggressive sub-3-bit eviction and Fermi-Dirac PSR unusually well:
+
+```mermaid
+flowchart LR
+    subgraph Bus["3-Stream Wide Residual (3 x 3072)"]
+        B0["Band 0<br/>L5-L41: Routed MoE<br/>L52-L64: Shared Expert"]
+        B1["Band 1<br/>L5-L34: Shared Expert"]
+        B2["Band 2<br/>L5-L41: Express Memory Bus<br/>L45: Dumps into BOTH!<br/>L52-L64: Routed MoE"]
+    end
+    B1 --> Shared["Shared Expert Bypass<br/>(3072 -> 4096 -> 3072)"]
+    B0 --> Down["down_proj (4:1 Funnel)<br/>3072 -> 768 (MP Isotropic)"]
+    Down --> Moe["10 of 512 Experts<br/>768 -> 4096 ReLU^2 -> 768<br/>(~95% diode-blocked)"]
+    Moe --> Norm["exp_norm (RMSNorm 768)<br/>S^767 Spherical AGC<br/>1.88x (L5) -> 12.44x (L45) -> 13.69x (L66)"]
+    Norm --> Up["up_proj (1:4 Step-Up)<br/>768 -> 3072"]
+    Shared --> Out["Add & Wide-Write -> 3-Stream Bus"]
+    Up --> Out
+```
+
+### 5.1 Isotropic Marchenko-Pastur `768`-Dim Bottleneck ($O(768)$ Spherical Model)
+
+| MoE Layer | `down_proj` EffRank (`90% / 99%`) | `s_max / s_min` | `up_proj` EffRank (`90% / 99%`) | Effective `ChanGain` `‖up·exp_norm‖` (`min / med / max`, **CV**) | Top-50% Energy | `Tr(W_down W_up)` |
+|---:|---:|---:|---:|---|---:|---:|
+| **L5** | `627 / 750 / 768` | `2.36 / 0.65` (`3.6×`) | `626 / 750 / 768` | `1.95 / 2.02 / 2.09` (**`0.01`**) | `50.9%` | `-0.0003` |
+| **L14** | `635 / 752 / 768` | `2.61 / 0.77` (`3.4×`) | `643 / 751 / 768` | `3.33 / 3.52 / 3.61` (**`0.01`**) | `50.8%` | `-0.0012` |
+| **L27** | `635 / 753 / 768` | `2.98 / 0.85` (`3.5×`) | `646 / 752 / 768` | `4.03 / 4.25 / 4.37` (**`0.01`**) | `50.8%` | `-0.0019` |
+| **L41** | `647 / 755 / 768` | `3.38 / 0.97` (`3.5×`) | `648 / 753 / 768` | `4.47 / 5.00 / 5.17` (**`0.02`**) | `51.1%` | `-0.0008` |
+| **L54** | `656 / 756 / 768` | `3.95 / 0.89` (`4.4×`) | `655 / 754 / 768` | `2.07 / 9.93 / 10.12` (**`0.03`**) | `50.6%` | `-0.0005` |
+| **L66** | `650 / 755 / 768` | `4.44 / 1.11` (`4.0×`) | `651 / 752 / 768` | `2.82 / 17.31 / 17.69` (**`0.03`**) | `50.8%` | `+0.0014` |
+
+- **No low-rank slack in the `768` bottleneck:** All 768 coordinates have `1%–3%` channel-gain CV, `50.6–51.1%` top-half energy, and `s_max / s_min ≈ 3.4–4.0×` (matching the theoretical Marchenko-Pastur bulk ratio `(1 + √0.25)/(1 - √0.25) = 3.0×`). `Tr(W_down W_up) ≈ 0` (zero linear feedthrough), and `shared_expert.w1` overlaps `21.8–29.6%` with the `768`-D subspace (exact isotropic `768 / 3072 = 25%` baseline).
+- **Why cramming into `768` stays clean:** `clamped ReLU²` acts as a square-law Schottky diode — negative crosstalk is blocked to `0`, and `O(1/√768) ≈ 0.036` positive superposition overlap is squared down to `0.0013` (`~30×` interference suppression).
+- **Why radial quantization error self-heals:** `routed_expert_norm` (`exp_norm`) projects `Σ w_e y_e` onto the 768-D hypersphere $S^{767}$ *before* `up_proj`. Any uniform L2 norm shrinkage from `2D-Abs8` / `Q2` quantization, hard `ReLU²` deadzone clipping (`τ`), or tail-expert dropping is automatically normalized away — leaving only pure angular error on $S^{767}$.
+
+### 5.2 Depth Phase Transition: 3-Band Track Inversion & `7.3×` `exp_norm` Gain Ramp
+
+| Depth Regime | MoE Layers | `SC_Rd` (Routed MoE Input) | `ReadW` (Shared Expert Input) | `exp_norm` Median Gain | `router_bias` Std | Working-Set Character (4K/8K Traces) |
+|---|---|---|---|---:|---:|---|
+| **Regime I (Quiet & Broad)** | `L5 – L41` (17 layers) | **Band 0** (`~0.9–1.0`) | **Band 1** (`~0.8–1.0`) · **Band 2 untouched express bus** (`retent 0.32–0.44`) | `1.88 – 4.22×` | `0.026 – 0.068` | High entropy (`H ≈ 8.2` bits), `~455–475` unique experts active |
+| **Phase Jump** | **`L43 → L45`** | Snaps **100% → Band 2** (`0.99`) | Snaps **100% → Band 2** (`1.00`) | **`5.03 → 12.44×`** (`2.5×` jump!) | `0.066 – 0.072` | Express bus dumps into both MoE branches simultaneously |
+| **Regime II (Loud & Focused)** | `L48 – L66` (10 layers) | **Band 2** (`0.89–0.99`, `L66` merges Band 0) | **Band 0** (`0.88–1.00`, tracks inverted!) | **`7.00 – 13.69×`** (`up to 8.5× ChanGain` vs L5) | `0.056 – 0.090` | Low entropy (`H ≈ 5.8` bits), `~100–175` hot experts carry `~98%` of hits |
+
+### 5.3 Empirical A/B Verification (`48` Runs Across Code, Math, Multilingual & CJK)
+Testing explicit per-layer `exp_norm^γ` 4-bit retention weighting (`γ ∈ {-1.0, -0.5, 0.0, +0.75, +1.0, +1.5}`) across 4 diverse domains (`Code 6.5K`, `Math 5.2K`, `Multilingual 3.8K`, and dedicated `CJK 3.8K`) confirmed **both** the physics and why unweighted `RS-LRFU` already wins:
+- **Physics confirmed at equal 4-bit hit rate (`37.8%` 4b / `44.3%` `2D-Abs8`):** Protecting loud deep layers (`γ = +0.75`, `Avg KL = 0.0131`, `CJK = 0.0130`) strictly beat protecting quiet early layers (`γ = -1.00`, `Avg KL = 0.0167`, `CJK = 0.0215` — **`+65%` worse on CJK**; and on `Q2`, `γ = +1.0` beat `γ = -1.0` on CJK `0.0282` vs `0.0391`).
+- **Why pure unweighted `RS-LRFU` (`γ = 0.0`) still won globally (`Avg KL = 0.0095`, `CJK = 0.0106`, `4b = 51.8%`):** Because `L45–L66` already have `~3.8×` higher per-expert hit frequency (`~120` hot experts vs `~460` in `L5–L14`), unweighted `RS-LRFU` **already** gives loud deep layers natural `~3.8×` 4-bit preference without letting cold 1-hit deep experts steal 4-bit slots from genuinely hot early experts (which caused explicit `γ > 0` to drop 4-bit hits from `51.8% → 30.6–37.8%`).
+- **Conclusion:** Keep `RS-LRFU` unweighted (`γ = 0.0`) — no model-specific hardcoded layer table needed, and portable to future Mistral 5 checkpoints out of the box.
+
+---
+
+## 6. Loop-Damped Routing, Grand Canonical Dynamic-$k$, Cosine Diode Steering & OCuLink Crash Recovery
+
+1. **Grand Canonical $\alpha$-Statistics Dynamic-$k$ Routing (`--gc-gamma 0.12 --gc-alpha -0.25 --gc-beta 1.0 --gc-renorm-exp 0.5`):**
+   - Post-Top-10 log-energy occupancy filter $n_i = s_i^\beta / (s_0^\beta + \alpha s_i^\beta)$ ($s_0 = 1.08\,s_{(1)}$) with a descending layer schedule (conservative early layers `min_k = 8`, moderate mid `6`, deep `4`) and soft `0.5`-exponent renormalization.
+   - Dropped tail experts (`w == 0.0`) are skipped from **both** NVMe/RAM fetches and GPU launches. At `avg k = 9.25`, it **beats fixed `k = 10` on both KLD (`0.0084` vs `0.0093`) and speed (`38.9` vs `37.8 tok/s`)** and beats static `k = 9` by **`-40.4%` lower KL** (`0.0084` vs `0.0141`).
+2. **Clamped PSR + Per-Layer Jaccard PI Dampener + `LoopGuard`:**
+   - Removed the `c_t >= 0.85` `psr_protect_k - 1` relaxation that caused positive-feedback repetition latching in long agentic sessions, and added a zero-allocation 512-bit POPCNT **Jaccard EMA $J_t$ + Substitution Debt $D_t$ PI Dampener** ($\alpha_t = \exp(-\lambda_J(J_t - J_0)_+ - \lambda_D D_t)$) with 3 structural guardrails (Drop-instead-of-Substitute below `0.35`, per-expert 16-step refractory cooldown after 6 substitute uses in 32 steps, and Exact-Fetch escape below `0.15`).
+   - Paired with an O(1) (`<300 ns`) **`LoopGuard`** cycle watchdog that breaks even positive-logit / steering-sustained attractors via exact routing, control-vector muting/escalation (`16→24→32` tok bursts), additive frequency penalties, and invisible special-token bans — maintaining 100% exact MTP KV parity.
+3. **Scale-Invariant Cosine Diode Gate (`d_tau`) & 2D GGUF Control Vectors:**
+   - Fused per-block `d_tau` cosine diode gate into `wide_read_rmsnorm_project_sm120` (bit-exact on benign tokens with $\cos(\mathbf{m}, \hat{\mathbf{u}}_k) \le \tau_c$), unsteered L+1/L+2 lookahead routers, native 2D `[3072, R]`/`[R, 3072]` GGUF loading, and CUDA-Graph-safe `set_temp_scale_mult`.
+4. **GPU / OCuLink Crash Self-Exit & Tray Auto-Recovery (`cuda.rs`, `server.rs`, `nemochonk_tray.rs`):**
+   - Sticky/fatal CUDA driver errors (`700` Illegal Address, `702` TDR Timeout, `719` Launch Failed, `999` Unknown, `100`/`46` Device Lost) immediately set `CUDA_CTX_POISONED`.
+   - `nemochonk.exe serve` returns HTTP `503 {"status":"gpu_lost"}` on `/health`, probes GPU health every 10s while idle, and exits non-zero immediately instead of lingering as a zombie or spamming KV auto-backup errors. `nemochonk-tray.exe` switches to a red recovery icon and automatically respawns `nemochonk.exe` once the eGPU/OCuLink link re-attaches (reviving the last `.kv_backups/` snapshot transparently).
 
 ---
 

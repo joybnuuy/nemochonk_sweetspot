@@ -174,6 +174,10 @@ pub struct CacheStats {
     pub d2h_saves: u64,
     pub q3_mode: bool,
     pub psr_subs: u64,
+    pub pi_exact_escapes: u64,
+    pub pi_drop_modes: u64,
+    pub gc_dropped_experts: u64,
+    pub gc_layer_evals: u64,
     pub la_submitted: u64,
     pub la_hits: u64,
     pub la_ram_hits: u64,
@@ -204,9 +208,17 @@ impl CacheStats {
         let vram_tot = self.vram_hits + self.vram2_hits;
         let ram_tot = self.ram_hits + self.ram2_hits;
         let nvme_tot = self.nvme_misses + self.nvme2_misses;
+        let gc_str = if self.gc_layer_evals > 0 {
+            let avg_k = 10.0 - (self.gc_dropped_experts as f64 / self.gc_layer_evals as f64);
+            format!(" | GC-k={:.2} (PI-esc={})", avg_k, self.pi_exact_escapes)
+        } else if self.pi_exact_escapes > 0 {
+            format!(" | PI-esc={}", self.pi_exact_escapes)
+        } else {
+            String::new()
+        };
         if self.q3_mode {
             format!(
-                "VRAM={:.1}% (4b={:.1}%+Q3={:.1}%) | RAM={:.1}% ({}sl, d2h={}) | NVMe={:.1}% (tr={}, q3ev={}, LA-hid={}) | PSR-Sub={:.1}% | LA={}/{} ({:.0}%) | Stall={:.2} ms/tok",
+                "VRAM={:.1}% (4b={:.1}%+Q3={:.1}%) | RAM={:.1}% ({}sl, d2h={}) | NVMe={:.1}% (tr={}, q3ev={}, LA-hid={}) | PSR-Sub={:.1}%{} | LA={}/{} ({:.0}%) | Stall={:.2} ms/tok",
                 vram_tot as f64 / c * 100.0,
                 self.vram_hits as f64 / c * 100.0,
                 self.vram2_hits as f64 / c * 100.0,
@@ -218,6 +230,7 @@ impl CacheStats {
                 self.q3_evict_quants,
                 self.la_nvme_hid,
                 self.psr_subs as f64 / c * 100.0,
+                gc_str,
                 self.la_hits,
                 self.la_submitted,
                 la_pct,
@@ -394,6 +407,137 @@ pub fn fermi_dirac_probs(scores: &[f32], k_target: f32, tau: f32) -> [f32; 16] {
     probs
 }
 
+/// Zero-allocation per-layer Jaccard Proportional-Integral (PI) Dampener + 3 Structural Guardrails
+/// to prevent Kramers-escape cache-substitution repetition collapse at ultra-long contexts (up to 1M).
+#[derive(Clone)]
+struct LayerPiDampener {
+    prev_mask: [u64; 8],
+    has_prev: bool,
+    j_ema: f32,
+    debt: f32,
+    last_alpha: f32,
+    step: u32,
+    // Sliding 32-step window of substituted experts (up to 6 per step) for O(1) Guardrail B refractory checks
+    sub_ring: [[u16; 6]; 32],
+    sub_ring_len: [u8; 32],
+    sub_cursor: usize,
+    sub_counts: [u8; 512],
+    cooldown_until: [u32; 512],
+}
+
+impl LayerPiDampener {
+    const J0: f32 = 0.35;
+    const BETA_J: f32 = 0.15;
+    const BETA_D: f32 = 0.94;
+    const LAMBDA_J: f32 = 6.0;
+    const LAMBDA_D: f32 = 2.5;
+    const ALPHA_DROP: f32 = 0.35;
+    const ALPHA_FETCH: f32 = 0.15;
+    const SUB_LIMIT: u8 = 6;
+    const REFRACTORY_STEPS: u32 = 16;
+
+    fn new() -> Self {
+        Self {
+            prev_mask: [0u64; 8],
+            has_prev: false,
+            j_ema: Self::J0,
+            debt: 0.0,
+            last_alpha: 1.0,
+            step: 0,
+            sub_ring: [[0u16; 6]; 32],
+            sub_ring_len: [0u8; 32],
+            sub_cursor: 0,
+            sub_counts: [0u8; 512],
+            cooldown_until: [0u32; 512],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.prev_mask = [0u64; 8];
+        self.has_prev = false;
+        self.j_ema = Self::J0;
+        self.debt = 0.0;
+        self.last_alpha = 1.0;
+        self.step = 0;
+        self.sub_ring = [[0u16; 6]; 32];
+        self.sub_ring_len = [0u8; 32];
+        self.sub_cursor = 0;
+        self.sub_counts = [0u8; 512];
+        self.cooldown_until = [0u32; 512];
+    }
+
+    /// Update Jaccard EMA against the true Top-10 router set and compute dampened gain `alpha_t`.
+    #[inline]
+    fn step_and_alpha(&mut self, top10_ids: &[i32; 32]) -> f32 {
+        self.step = self.step.wrapping_add(1);
+        let mut cur_mask = [0u64; 8];
+        for i in 0..10 {
+            let e = top10_ids[i] as usize;
+            if e < 512 {
+                cur_mask[e >> 6] |= 1u64 << (e & 63);
+            }
+        }
+        if self.has_prev {
+            let mut inter = 0u32;
+            let mut union = 0u32;
+            for w in 0..8 {
+                inter += (cur_mask[w] & self.prev_mask[w]).count_ones();
+                union += (cur_mask[w] | self.prev_mask[w]).count_ones();
+            }
+            let j = inter as f32 / union.max(1) as f32;
+            self.j_ema = (1.0 - Self::BETA_J) * self.j_ema + Self::BETA_J * j;
+        } else {
+            self.has_prev = true;
+        }
+        self.prev_mask = cur_mask;
+        let excess_j = (self.j_ema - Self::J0).max(0.0);
+        let alpha = (-(Self::LAMBDA_J * excess_j + Self::LAMBDA_D * self.debt)).exp().clamp(0.0, 1.0);
+        self.last_alpha = alpha;
+        alpha
+    }
+
+    /// Guardrail B: returns `true` if `eid` is eligible to act as a cached substitute on this step.
+    #[inline]
+    fn eligible_substitute(&mut self, eid: u16) -> bool {
+        let idx = eid as usize;
+        if idx >= 512 {
+            return false;
+        }
+        if self.cooldown_until[idx] > self.step {
+            return false;
+        }
+        if self.sub_counts[idx] >= Self::SUB_LIMIT {
+            self.cooldown_until[idx] = self.step.saturating_add(Self::REFRACTORY_STEPS);
+            return false;
+        }
+        true
+    }
+
+    /// Commit substituted mass and update the 32-step sliding refractory window.
+    #[inline]
+    fn commit(&mut self, sub_mass: f32, subs: &[u16], n_subs: usize) {
+        self.debt = Self::BETA_D * self.debt + sub_mass;
+        let slot = self.sub_cursor & 31;
+        let old_len = self.sub_ring_len[slot] as usize;
+        for i in 0..old_len {
+            let e = self.sub_ring[slot][i] as usize;
+            if e < 512 {
+                self.sub_counts[e] = self.sub_counts[e].saturating_sub(1);
+            }
+        }
+        let keep = n_subs.min(6);
+        self.sub_ring_len[slot] = keep as u8;
+        for i in 0..keep {
+            let e = subs[i];
+            self.sub_ring[slot][i] = e;
+            if (e as usize) < 512 {
+                self.sub_counts[e as usize] = self.sub_counts[e as usize].saturating_add(1);
+            }
+        }
+        self.sub_cursor = self.sub_cursor.wrapping_add(1);
+    }
+}
+
 pub struct TieredExpertCache {
     ctx: Arc<CudaContext>,
     pack: Arc<SweetSpotPack>,
@@ -502,13 +646,25 @@ pub struct TieredExpertCache {
     ram_promote_thread: Option<JoinHandle<()>>,
     ram_saver_thread: Option<JoinHandle<()>>,
 
-    // PSR settings (fixed + MTP-Confidence-Modulated range!)
+    // PSR settings (fixed + MTP-Confidence-Modulated range + LoopGuard override)
     pub psr_enabled: bool,
+    pub psr_suppressed: bool,
     pub psr_protect_k: usize,
     pub psr_delta: f32,
     pub psr_delta_min: f32,
     pub psr_delta_max: f32,
     pub e8p_psr_scale: f32,
+
+    // Jaccard PI Dampener + Grand Canonical alpha-statistics dynamic-k routing
+    pub pi_dampener_enabled: bool,
+    pi_layers: Vec<LayerPiDampener>,
+    pub gc_routing: bool,
+    pub gc_gamma: f32,
+    pub gc_alpha: f32,
+    pub gc_beta: f32,
+    pub gc_renorm_exp: f32,
+    // HYPREX comparison knob: pin early MoE layers `0..pin_early_layers` in 4-bit VRAM
+    pub pin_early_layers: usize,
 
     pub stats: CacheStats,
 }
@@ -1230,13 +1386,47 @@ impl TieredExpertCache {
             ram_promote_thread,
             ram_saver_thread,
             psr_enabled,
+            psr_suppressed: false,
             psr_protect_k,
             psr_delta,
             psr_delta_min,
             psr_delta_max,
             e8p_psr_scale,
+            pi_dampener_enabled: true,
+            pi_layers: (0..28).map(|_| LayerPiDampener::new()).collect(),
+            gc_routing: true,
+            gc_gamma: 0.12,
+            gc_alpha: -0.25,
+            gc_beta: 1.0,
+            gc_renorm_exp: 0.5,
+            pin_early_layers: 0,
             stats,
         })
+    }
+
+    pub fn reset_pi_state(&mut self) {
+        for p in &mut self.pi_layers {
+            p.reset();
+        }
+        self.psr_suppressed = false;
+    }
+
+    /// Mean Jaccard PI dampener gain `alpha_t` across all 28 MoE layers (1.0 = normal, <0.5 = elevated loop risk).
+    pub fn mean_pi_alpha(&self) -> f32 {
+        if self.pi_layers.is_empty() {
+            return 1.0;
+        }
+        let s: f32 = self.pi_layers.iter().map(|p| p.last_alpha).sum();
+        s / (self.pi_layers.len() as f32)
+    }
+
+    /// Mean Jaccard EMA `J_t` across all 28 MoE layers (for Forced-Attractor relaxation telemetry).
+    pub fn mean_pi_jaccard(&self) -> f32 {
+        if self.pi_layers.is_empty() {
+            return 0.0;
+        }
+        let s: f32 = self.pi_layers.iter().map(|p| p.j_ema).sum();
+        s / (self.pi_layers.len() as f32)
     }
 
     pub fn vram_gb(&self) -> f64 {
@@ -1733,7 +1923,20 @@ impl TieredExpertCache {
 
     #[inline]
     fn put_vram4(&mut self, key: (u16, u16), sl: usize) {
-        self.vram_lru.put(key, sl);
+        if let Some((old_k, old_sl)) = self.vram_lru.push(key, sl) {
+            if old_sl != sl {
+                if old_sl < self.vram_lru_cap {
+                    self.slot4_key[old_sl] = (u16::MAX, u16::MAX);
+                    self.slot4_idx[old_sl] = u16::MAX;
+                    self.slot4_busy[old_sl] |= 4;
+                }
+                self.la_ready_keys.remove(&old_k);
+                self.pinned_vram.remove(&old_sl);
+                if old_sl < self.vram_lru_cap && !self.free_vram.contains(&old_sl) {
+                    self.free_vram.push(old_sl);
+                }
+            }
+        }
         if sl < self.vram_lru_cap {
             self.slot4_key[sl] = key;
             self.slot4_idx[sl] = self.lrfu_idx(key) as u16;
@@ -1757,8 +1960,25 @@ impl TieredExpertCache {
 
     #[inline]
     fn put_vram2(&mut self, key: (u16, u16), sl: usize) {
-        if let Some(v2) = self.vram2_lru.as_mut() {
-            v2.put(key, sl);
+        // Use `push` (not `put`) so any displaced/overwritten warm slot is cleanly retired and never
+        // left stranded with `slot2_busy[old_sl] == 0` while missing from `vram2_lru`!
+        let displaced = self.vram2_lru.as_mut().and_then(|v2| v2.push(key, sl));
+        if let Some((old_k, old_sl)) = displaced {
+            if old_sl != sl {
+                if old_sl < self.e8p_lru_cap {
+                    self.slot2_key[old_sl] = (u16::MAX, u16::MAX);
+                    self.slot2_idx[old_sl] = u16::MAX;
+                    self.slot2_busy[old_sl] |= 4;
+                }
+                self.la_ready_keys.remove(&old_k);
+                if self.pinned_vram2.contains(&old_sl) {
+                    if !self.pending_free_vram2.contains(&old_sl) {
+                        self.pending_free_vram2.push(old_sl);
+                    }
+                } else if old_sl < self.e8p_lru_cap && !self.free_vram2.contains(&old_sl) {
+                    self.free_vram2.push(old_sl);
+                }
+            }
         }
         if sl < self.e8p_lru_cap {
             self.slot2_key[sl] = key;
@@ -2031,7 +2251,15 @@ impl TieredExpertCache {
             }
             if best_sl != usize::MAX && vscore >= best_sc * 1.08 {
                 let qk = self.slot2_key[best_sl];
-                let qsl = self.pop_vram2(&qk).unwrap();
+                let qsl = match self.pop_vram2(&qk) {
+                    Some(s) => s,
+                    None => {
+                        self.slot2_key[best_sl] = (u16::MAX, u16::MAX);
+                        self.slot2_idx[best_sl] = u16::MAX;
+                        self.slot2_busy[best_sl] |= 4;
+                        best_sl
+                    }
+                };
                 self.la_ready_keys.remove(&qk);
                 self.was_evicted_from_vram.insert(qk);
                 ev_d2h_out = self.kick_d2h_save_q3(qk, qsl, best_sc, ev_comp);
@@ -2100,7 +2328,15 @@ impl TieredExpertCache {
             return Err(anyhow!("No evictable warm Q3/2D8/Q2 VRAM slot available"));
         }
         let qk = self.slot2_key[best_sl];
-        let qsl = self.pop_vram2(&qk).unwrap();
+        let qsl = match self.pop_vram2(&qk) {
+            Some(s) => s,
+            None => {
+                self.slot2_key[best_sl] = (u16::MAX, u16::MAX);
+                self.slot2_idx[best_sl] = u16::MAX;
+                self.slot2_busy[best_sl] |= 4;
+                best_sl
+            }
+        };
         self.la_ready_keys.remove(&qk);
         self.was_evicted_from_vram.insert(qk);
         let ev_comp = self.record_compute_ev()?;
@@ -2174,14 +2410,18 @@ impl TieredExpertCache {
             // while evicted 4-bit experts get evaluated by Multi-Scale (24+96) for warm 2D8/Q2/RAM retention!
             let inv_f = 1.0f32 / self.lrfu_scale;
             let n_lrfu = self.lrfu_m.len();
+            let pin_early = self.pin_early_layers as u16;
             for sl in 0..self.vram_lru_cap {
                 if self.slot4_busy[sl] == 0 {
                     let idx = self.slot4_idx[sl] as usize;
-                    let sc = if idx < n_lrfu {
+                    let mut sc = if idx < n_lrfu {
                         self.lrfu_m[idx] * inv_f
                     } else {
                         f32::INFINITY
                     };
+                    if pin_early > 0 && self.slot4_key[sl].0 < pin_early {
+                        sc += 1.0e6;
+                    }
                     if sc < best_sc {
                         best_sc = sc;
                         best_sl = sl;
@@ -2216,7 +2456,15 @@ impl TieredExpertCache {
                 }
             }
 
-            let vslot = self.pop_vram4(&vkey).unwrap();
+            let vslot = match self.pop_vram4(&vkey) {
+                Some(s) => s,
+                None => {
+                    self.slot4_key[best_sl] = (u16::MAX, u16::MAX);
+                    self.slot4_idx[best_sl] = u16::MAX;
+                    self.slot4_busy[best_sl] |= 4;
+                    best_sl
+                }
+            };
             self.la_ready_keys.remove(&vkey);
             let ev_comp = self.record_compute_ev()?;
             // Reserve Warm Q3 destination slot for async `transfer_stream` quantization (100% overlapped with compute!)
@@ -2554,11 +2802,12 @@ impl TieredExpertCache {
         Ok(true)
     }
 
-    /// Select top-10 experts with optional Batch-Aware & MTP-Confidence-Modulated PSR!
-    /// When `mtp_margin` is `Some(delta_mtp)` (from MTP's l1 - l2 logit gap):
-    ///   c_t = clip(delta_mtp / 5.30, 0, 1)^1.5
-    ///   eff_delta = psr_delta_min + (psr_delta_max - psr_delta_min) * c_t
-    ///   eff_protect_k = psr_protect_k - 1 (min 3) when c_t >= 0.85 (>99% confident token!)
+    /// Select top-10 (or Grand Canonical dynamic-k <= 10) experts with Clamped PSR,
+    /// Per-Layer Jaccard PI Dampener + 3 Structural Guardrails, and optional Grand Canonical
+    /// alpha-statistics dynamic-k truncation!
+    ///
+    /// Dropped tail experts (under Grand Canonical routing) are returned with `sigs[k] == 0.0`
+    /// so callers skip both NVMe/RAM fetches and GPU launches for dropped experts.
     pub fn select_experts_with_psr(
         &mut self,
         layer_idx: u16,
@@ -2581,24 +2830,53 @@ impl TieredExpertCache {
             }
         }
 
-        if !is_decode || !self.psr_enabled || self.psr_protect_k >= 10 {
+        let li = layer_idx as usize;
+        let alpha_t = if is_decode && self.pi_dampener_enabled && li < self.pi_layers.len() {
+            self.pi_layers[li].step_and_alpha(ids32)
+        } else {
+            1.0f32
+        };
+
+        let pi_exact_escape = is_decode
+            && self.pi_dampener_enabled
+            && alpha_t < LayerPiDampener::ALPHA_FETCH;
+        let pi_drop_only = is_decode
+            && self.pi_dampener_enabled
+            && alpha_t >= LayerPiDampener::ALPHA_FETCH
+            && alpha_t < LayerPiDampener::ALPHA_DROP;
+
+        if pi_exact_escape {
+            self.stats.pi_exact_escapes += 1;
+        } else if pi_drop_only {
+            self.stats.pi_drop_modes += 1;
+        }
+
+        let mut sub_mass_this_step = 0.0f32;
+        let mut subs_used = [0u16; 6];
+        let mut n_subs_used = 0usize;
+
+        if !is_decode
+            || !self.psr_enabled
+            || self.psr_suppressed
+            || self.psr_protect_k >= 10
+            || pi_exact_escape
+            || pi_drop_only
+        {
             for i in 0..10 {
                 chosen[i] = ids32[i] as u16;
                 sigs[i] = sig32[i];
             }
         } else {
-            let (eff_delta, pk) = if let Some(margin) = mtp_margin {
+            // Clamped PSR: NEVER relax `psr_protect_k` below configured core count!
+            // Scale substitution delta smoothly by PI dampener `alpha_t`.
+            let base_delta = if let Some(margin) = mtp_margin {
                 let c_t = (margin / 5.30f32).clamp(0.0, 1.0).powf(1.5);
-                let d = self.psr_delta_min + (self.psr_delta_max - self.psr_delta_min) * c_t;
-                let pk_adj = if c_t >= 0.85 && self.psr_protect_k > 3 {
-                    self.psr_protect_k - 1
-                } else {
-                    self.psr_protect_k
-                };
-                (d, pk_adj)
+                self.psr_delta_min + (self.psr_delta_max - self.psr_delta_min) * c_t
             } else {
-                (self.psr_delta, self.psr_protect_k)
+                self.psr_delta
             };
+            let eff_delta = base_delta * alpha_t;
+            let pk = self.psr_protect_k;
 
             for i in 0..pk {
                 chosen[i] = ids32[i] as u16;
@@ -2610,49 +2888,136 @@ impl TieredExpertCache {
                 let idx = pk + j;
                 let eid = ids32[idx] as u16;
                 let key = (layer_idx, eid);
-                let in_batch = batch_chosen.map_or(false, |bs| {
-                    let e = eid as usize;
-                    e < 512 && ((bs[e >> 6] >> (e & 63)) & 1) != 0
-                });
-                let bonus = if in_batch || self.vram_lru.contains(&key) {
-                    eff_delta
-                } else if self.vram2_lru.as_ref().map_or(false, |v2| v2.contains(&key)) {
-                    eff_delta * self.e8p_psr_scale
-                } else if let Some(inf) = self.inflight.get(&key) {
-                    if inf.is_e8p {
-                        eff_delta * self.e8p_psr_scale
-                    } else {
-                        eff_delta
-                    }
-                } else if let Some(re) = self.ram_lru.as_ref().and_then(|r| r.peek(&key)) {
-                    if re.is_e8p || re.is_q3 {
-                        eff_delta * 0.80 * self.e8p_psr_scale
-                    } else {
-                        eff_delta * 0.80
-                    }
+                let is_non_orig_sub = idx >= 10;
+                // Guardrail B: per-expert substitution refractory check!
+                let eligible = if is_non_orig_sub && self.pi_dampener_enabled && li < self.pi_layers.len() {
+                    self.pi_layers[li].eligible_substitute(eid)
                 } else {
+                    true
+                };
+                let bonus = if !eligible {
                     0.0
+                } else {
+                    let in_batch = batch_chosen.map_or(false, |bs| {
+                        let e = eid as usize;
+                        e < 512 && ((bs[e >> 6] >> (e & 63)) & 1) != 0
+                    });
+                    if in_batch || self.vram_lru.contains(&key) {
+                        eff_delta
+                    } else if self.vram2_lru.as_ref().map_or(false, |v2| v2.contains(&key)) {
+                        eff_delta * self.e8p_psr_scale
+                    } else if let Some(inf) = self.inflight.get(&key) {
+                        if inf.is_e8p {
+                            eff_delta * self.e8p_psr_scale
+                        } else {
+                            eff_delta
+                        }
+                    } else if let Some(re) = self.ram_lru.as_ref().and_then(|r| r.peek(&key)) {
+                        if re.is_e8p || re.is_q3 {
+                            eff_delta * 0.80 * self.e8p_psr_scale
+                        } else {
+                            eff_delta * 0.80
+                        }
+                    } else {
+                        0.0
+                    }
                 };
                 rem[j] = (sel32[idx] + bonus, eid, sig32[idx]);
             }
             rem[..rem_n].sort_by(|a, b| b.0.total_cmp(&a.0));
+            let orig_sig_sum: f32 = sig32[..10].iter().sum::<f32>().max(1e-8);
             for j in 0..(10 - pk) {
                 chosen[pk + j] = rem[j].1;
                 sigs[pk + j] = rem[j].2;
             }
             let mut subs = 0u64;
-            for &c in &chosen[pk..10] {
+            for k in pk..10 {
+                let c = chosen[k];
                 if !ids32[..10].iter().any(|&orig| orig as u16 == c) {
                     subs += 1;
+                    sub_mass_this_step += sigs[k] / orig_sig_sum;
+                    if n_subs_used < 6 {
+                        subs_used[n_subs_used] = c;
+                        n_subs_used += 1;
+                    }
                 }
             }
             self.stats.psr_subs += subs;
         }
 
-        let sum_w: f32 = sigs.iter().sum::<f32>() + 1e-20;
-        let scale = 3.16f32 / sum_w;
+        let sum_all: f32 = sigs.iter().sum::<f32>() + 1e-20;
+
+        // Grand Canonical alpha-Statistics Dynamic-k Truncation (post-Top-10, log-energy + descending layer schedule):
+        //   n_i = s_i^beta / (s_0^beta + alpha * s_i^beta),  s_0 = s_(1) * 1.08
+        // Bypassed during LoopGuard (`psr_suppressed`) or PI Guardrail C (`pi_exact_escape`) so attractors break cleanly!
+        let mut kept_sum = sum_all;
+        if is_decode && self.gc_routing && !self.psr_suppressed && !pi_exact_escape {
+            let mut order = [0usize; 10];
+            for i in 0..10 {
+                order[i] = i;
+            }
+            order.sort_by(|&a, &b| sigs[b].total_cmp(&sigs[a]));
+            let s_max = (sigs[order[0]] / sum_all).max(1e-8);
+            let s0 = s_max * 1.08;
+            let beta = self.gc_beta.clamp(0.25, 4.0);
+            let alpha = self.gc_alpha.clamp(-0.98, 1.0);
+            let s0_b = s0.powf(beta);
+            let occ_max = {
+                let sb = s_max.powf(beta);
+                sb / (s0_b + alpha * sb).max(1e-12)
+            };
+
+            // Descending layer schedule: early layers stay conservative, mid/deep layers prune more aggressively
+            let (min_k, gamma_l) = if li < 5 {
+                (8usize, self.gc_gamma * 0.45)
+            } else if li < 16 {
+                (6usize, self.gc_gamma * 0.85)
+            } else {
+                (4usize, self.gc_gamma * 1.10)
+            };
+
+            let mut dropped = 0u64;
+            let mut dropped_mass = 0.0f32;
+            kept_sum = 0.0f32;
+            for (rank_i, &idx) in order.iter().enumerate() {
+                let s_i = (sigs[idx] / sum_all).max(0.0);
+                let keep = if rank_i < min_k {
+                    true
+                } else {
+                    let sb = s_i.powf(beta);
+                    let occ = sb / (s0_b + alpha * sb).max(1e-12);
+                    let rel_occ = occ / occ_max.max(1e-12);
+                    rel_occ >= gamma_l
+                };
+                if keep {
+                    kept_sum += sigs[idx];
+                } else {
+                    dropped_mass += s_i;
+                    sigs[idx] = 0.0;
+                    dropped += 1;
+                }
+            }
+            if pi_drop_only && dropped_mass > 0.0 {
+                // Guardrail A: light debt for dropped mass (zero directional pull toward C_t)
+                sub_mass_this_step += dropped_mass * 0.25;
+            }
+            self.stats.gc_dropped_experts += dropped;
+            self.stats.gc_layer_evals += 1;
+        }
+
+        // Commit PI dampener debt & sliding refractory window
+        if is_decode && self.pi_dampener_enabled && li < self.pi_layers.len() {
+            self.pi_layers[li].commit(sub_mass_this_step, &subs_used, n_subs_used);
+        }
+
+        let kept_ratio = (kept_sum / sum_all).clamp(1e-4, 1.0);
+        let renorm_scale = if self.gc_routing && kept_sum < sum_all {
+            (3.16f32 / sum_all) / kept_ratio.powf(self.gc_renorm_exp.clamp(0.0, 1.0))
+        } else {
+            3.16f32 / sum_all
+        };
         for w in &mut sigs {
-            *w *= scale;
+            *w *= renorm_scale;
         }
         (chosen, sigs)
     }
