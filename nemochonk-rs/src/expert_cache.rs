@@ -178,6 +178,10 @@ pub struct CacheStats {
     pub pi_drop_modes: u64,
     pub gc_dropped_experts: u64,
     pub gc_layer_evals: u64,
+    pub gc_layer_active: [u64; 28],
+    pub gc_layer_calls: [u64; 28],
+    pub baro_frozen: u64,
+    pub baro_final_lambda: f32,
     pub la_submitted: u64,
     pub la_hits: u64,
     pub la_ram_hits: u64,
@@ -210,7 +214,14 @@ impl CacheStats {
         let nvme_tot = self.nvme_misses + self.nvme2_misses;
         let gc_str = if self.gc_layer_evals > 0 {
             let avg_k = 10.0 - (self.gc_dropped_experts as f64 / self.gc_layer_evals as f64);
-            format!(" | GC-k={:.2} (PI-esc={})", avg_k, self.pi_exact_escapes)
+            if self.baro_final_lambda > 0.0 {
+                format!(
+                    " | GC-k={:.2} (PI-esc={}, lam={:.4}, frz={})",
+                    avg_k, self.pi_exact_escapes, self.baro_final_lambda, self.baro_frozen
+                )
+            } else {
+                format!(" | GC-k={:.2} (PI-esc={})", avg_k, self.pi_exact_escapes)
+            }
         } else if self.pi_exact_escapes > 0 {
             format!(" | PI-esc={}", self.pi_exact_escapes)
         } else {
@@ -405,6 +416,27 @@ pub fn fermi_dirac_probs(scores: &[f32], k_target: f32, tau: f32) -> [f32; 16] {
         probs[i] = 1.0 / (1.0 + x.exp());
     }
     probs
+}
+
+/// Dynamic-k MoE routing algorithm family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcMode {
+    /// Grand Canonical log-energy alpha-statistics occupancy: n_i = s_i^beta / (s_0^beta + alpha * s_i^beta)
+    Alpha,
+    /// Anderson Localization Inverse Participation Ratio: k_L(x) = clip(ceil(c_L * (1 / sum p_i^2)), k_min, 10)
+    Ipr,
+    /// Unified S^767 Spherical Rate-Distortion Water-Filling + IPR floor: drop i iff w_L * p_i^2 * k_IPR < lambda
+    Waterfill,
+}
+
+impl GcMode {
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ipr" | "localization" => Self::Ipr,
+            "waterfill" | "wf" | "rd" | "hybrid" => Self::Waterfill,
+            _ => Self::Alpha,
+        }
+    }
 }
 
 /// Zero-allocation per-layer Jaccard Proportional-Integral (PI) Dampener + 3 Structural Guardrails
@@ -655,14 +687,24 @@ pub struct TieredExpertCache {
     pub psr_delta_max: f32,
     pub e8p_psr_scale: f32,
 
-    // Jaccard PI Dampener + Grand Canonical alpha-statistics dynamic-k routing
+    // Jaccard PI Dampener + Grand Canonical / IPR / Spherical Water-Filling Dynamic-k + Online Barostat
     pub pi_dampener_enabled: bool,
     pi_layers: Vec<LayerPiDampener>,
     pub gc_routing: bool,
+    pub gc_mode: GcMode,
     pub gc_gamma: f32,
     pub gc_alpha: f32,
     pub gc_beta: f32,
     pub gc_renorm_exp: f32,
+    pub gc_lambda: f32,
+    pub gc_ipr_c: f32,
+    pub gc_target_k: f32,
+    pub gc_barostat_eta: f32,
+    pub gc_layer_w: [f32; 28],
+    pub gc_probe_drop_layer: Option<usize>,
+    baro_log_lambda: f32,
+    baro_tok_k_sum: f32,
+    baro_tok_layers: u32,
     // HYPREX comparison knob: pin early MoE layers `0..pin_early_layers` in 4-bit VRAM
     pub pin_early_layers: usize,
 
@@ -1395,10 +1437,20 @@ impl TieredExpertCache {
             pi_dampener_enabled: true,
             pi_layers: (0..28).map(|_| LayerPiDampener::new()).collect(),
             gc_routing: true,
+            gc_mode: GcMode::Waterfill,
             gc_gamma: 0.12,
             gc_alpha: -0.25,
             gc_beta: 1.0,
             gc_renorm_exp: 0.5,
+            gc_lambda: 0.015,
+            gc_ipr_c: 0.0,
+            gc_target_k: 8.8,
+            gc_barostat_eta: 0.04,
+            gc_layer_w: [1.0f32; 28],
+            gc_probe_drop_layer: None,
+            baro_log_lambda: 0.015f32.ln(),
+            baro_tok_k_sum: 0.0,
+            baro_tok_layers: 0,
             pin_early_layers: 0,
             stats,
         })
@@ -1409,6 +1461,25 @@ impl TieredExpertCache {
             p.reset();
         }
         self.psr_suppressed = false;
+        self.baro_log_lambda = match self.gc_mode {
+            GcMode::Waterfill => self.gc_lambda.max(1e-4).ln(),
+            GcMode::Ipr | GcMode::Alpha => 0.0,
+        };
+        self.baro_tok_k_sum = 0.0;
+        self.baro_tok_layers = 0;
+    }
+
+    /// Format per-layer average active expert count `k_L` across all 28 MoE layers.
+    pub fn per_layer_avg_k(&self) -> Vec<f32> {
+        (0..28)
+            .map(|l| {
+                if self.stats.gc_layer_calls[l] > 0 {
+                    self.stats.gc_layer_active[l] as f32 / self.stats.gc_layer_calls[l] as f32
+                } else {
+                    10.0
+                }
+            })
+            .collect()
     }
 
     /// Mean Jaccard PI dampener gain `alpha_t` across all 28 MoE layers (1.0 = normal, <0.5 = elevated loop risk).
@@ -2947,62 +3018,169 @@ impl TieredExpertCache {
 
         let sum_all: f32 = sigs.iter().sum::<f32>() + 1e-20;
 
-        // Grand Canonical alpha-Statistics Dynamic-k Truncation (post-Top-10, log-energy + descending layer schedule):
-        //   n_i = s_i^beta / (s_0^beta + alpha * s_i^beta),  s_0 = s_(1) * 1.08
-        // Bypassed during LoopGuard (`psr_suppressed`) or PI Guardrail C (`pi_exact_escape`) so attractors break cleanly!
+        // Offline empirical sensitivity probe: drop lowest 2 experts in `probe_layer` ONLY (exact k=10 elsewhere).
         let mut kept_sum = sum_all;
-        if is_decode && self.gc_routing && !self.psr_suppressed && !pi_exact_escape {
+        if let Some(probe_l) = self.gc_probe_drop_layer {
+            if is_decode && li == probe_l {
+                let mut order = [0usize; 10];
+                for i in 0..10 {
+                    order[i] = i;
+                }
+                order.sort_by(|&a, &b| sigs[b].total_cmp(&sigs[a]));
+                kept_sum = 0.0;
+                for (rank_i, &idx) in order.iter().enumerate() {
+                    if rank_i < 8 {
+                        kept_sum += sigs[idx];
+                    } else {
+                        sigs[idx] = 0.0;
+                    }
+                }
+            }
+        } else if is_decode && self.gc_routing && !self.psr_suppressed && !pi_exact_escape {
+            // Dynamic-k Truncation (post-Top-10): Alpha-Statistics | Anderson IPR | Spherical S^767 Water-Filling + Online Barostat!
+            // Bypassed during LoopGuard (`psr_suppressed`) or PI Guardrail C (`pi_exact_escape`) so attractors break cleanly!
             let mut order = [0usize; 10];
             for i in 0..10 {
                 order[i] = i;
             }
             order.sort_by(|&a, &b| sigs[b].total_cmp(&sigs[a]));
-            let s_max = (sigs[order[0]] / sum_all).max(1e-8);
-            let s0 = s_max * 1.08;
-            let beta = self.gc_beta.clamp(0.25, 4.0);
-            let alpha = self.gc_alpha.clamp(-0.98, 1.0);
-            let s0_b = s0.powf(beta);
-            let occ_max = {
-                let sb = s_max.powf(beta);
-                sb / (s0_b + alpha * sb).max(1e-12)
-            };
 
-            // Descending layer schedule: early layers stay conservative, mid/deep layers prune more aggressively
-            let (min_k, gamma_l) = if li < 5 {
-                (8usize, self.gc_gamma * 0.45)
-            } else if li < 16 {
-                (6usize, self.gc_gamma * 0.85)
-            } else {
-                (4usize, self.gc_gamma * 1.10)
-            };
+            // Compute zero-transcendental Anderson Localization IPR: k_IPR(x) = 1 / sum_i p_i^2
+            let mut sum_p2 = 0.0f32;
+            for i in 0..10 {
+                let p = (sigs[i] / sum_all).max(0.0);
+                sum_p2 += p * p;
+            }
+            let k_ipr = (1.0f32 / sum_p2.max(1e-12)).clamp(1.0, 10.0);
+            let w_l = if li < 28 { self.gc_layer_w[li] } else { 1.0 };
 
             let mut dropped = 0u64;
             let mut dropped_mass = 0.0f32;
             kept_sum = 0.0f32;
-            for (rank_i, &idx) in order.iter().enumerate() {
-                let s_i = (sigs[idx] / sum_all).max(0.0);
-                let keep = if rank_i < min_k {
-                    true
-                } else {
-                    let sb = s_i.powf(beta);
-                    let occ = sb / (s0_b + alpha * sb).max(1e-12);
-                    let rel_occ = occ / occ_max.max(1e-12);
-                    rel_occ >= gamma_l
-                };
-                if keep {
-                    kept_sum += sigs[idx];
-                } else {
-                    dropped_mass += s_i;
-                    sigs[idx] = 0.0;
-                    dropped += 1;
+
+            match self.gc_mode {
+                GcMode::Alpha => {
+                    let s_max = (sigs[order[0]] / sum_all).max(1e-8);
+                    let s0 = s_max * 1.08;
+                    let beta = self.gc_beta.clamp(0.25, 4.0);
+                    let alpha = self.gc_alpha.clamp(-0.98, 1.0);
+                    let s0_b = s0.powf(beta);
+                    let occ_max = {
+                        let sb = s_max.powf(beta);
+                        sb / (s0_b + alpha * sb).max(1e-12)
+                    };
+                    let baro_mult = if self.gc_target_k > 0.0 {
+                        self.baro_log_lambda.exp()
+                    } else {
+                        1.0
+                    };
+                    let (min_k, gamma_l) = if li < 5 {
+                        (8usize, self.gc_gamma * 0.45 * baro_mult)
+                    } else if li < 16 {
+                        (6usize, self.gc_gamma * 0.85 * baro_mult)
+                    } else {
+                        (4usize, self.gc_gamma * 1.10 * baro_mult)
+                    };
+                    for (rank_i, &idx) in order.iter().enumerate() {
+                        let s_i = (sigs[idx] / sum_all).max(0.0);
+                        let keep = if rank_i < min_k {
+                            true
+                        } else {
+                            let sb = s_i.powf(beta);
+                            let occ = sb / (s0_b + alpha * sb).max(1e-12);
+                            let rel_occ = occ / occ_max.max(1e-12);
+                            rel_occ >= gamma_l
+                        };
+                        if keep {
+                            kept_sum += sigs[idx];
+                        } else {
+                            dropped_mass += s_i;
+                            sigs[idx] = 0.0;
+                            dropped += 1;
+                        }
+                    }
+                }
+                GcMode::Ipr => {
+                    // Method 2: Pure Anderson Localization IPR (zero transcendentals per expert!)
+                    let c_base = if self.gc_target_k > 0.0 {
+                        self.gc_ipr_c * (-self.baro_log_lambda).exp()
+                    } else {
+                        self.gc_ipr_c
+                    };
+                    let c_l = c_base * w_l.powf(0.25);
+                    let k_keep = (c_l * k_ipr).ceil().clamp(4.0, 10.0) as usize;
+                    for (rank_i, &idx) in order.iter().enumerate() {
+                        let s_i = (sigs[idx] / sum_all).max(0.0);
+                        if rank_i < k_keep {
+                            kept_sum += sigs[idx];
+                        } else {
+                            dropped_mass += s_i;
+                            sigs[idx] = 0.0;
+                            dropped += 1;
+                        }
+                    }
+                }
+                GcMode::Waterfill => {
+                    // Method 1 + 2 Unified on S^767: Spherical Rate-Distortion Water-Filling + IPR Floor!
+                    // Angular variance on S^767 from dropping expert i: Delta_theta^2(i) = p_i^2 / sum(p_j^2) = p_i^2 * k_IPR.
+                    // Drop expert i iff w_L * p_i^2 * k_IPR < lambda_t AND rank_i >= k_floor(IPR).
+                    let eff_lambda = if self.gc_target_k > 0.0 {
+                        self.baro_log_lambda.exp()
+                    } else {
+                        self.gc_lambda
+                    };
+                    let k_floor = if self.gc_ipr_c > 0.0 {
+                        (self.gc_ipr_c * k_ipr).ceil().clamp(4.0, 10.0) as usize
+                    } else {
+                        4usize
+                    };
+                    for (rank_i, &idx) in order.iter().enumerate() {
+                        let s_i = (sigs[idx] / sum_all).max(0.0);
+                        let score = w_l * s_i * s_i * k_ipr;
+                        if rank_i < k_floor || score >= eff_lambda {
+                            kept_sum += sigs[idx];
+                        } else {
+                            dropped_mass += s_i;
+                            sigs[idx] = 0.0;
+                            dropped += 1;
+                        }
+                    }
                 }
             }
+
             if pi_drop_only && dropped_mass > 0.0 {
                 // Guardrail A: light debt for dropped mass (zero directional pull toward C_t)
                 sub_mass_this_step += dropped_mass * 0.25;
             }
+            let kept_count = 10u64.saturating_sub(dropped);
             self.stats.gc_dropped_experts += dropped;
             self.stats.gc_layer_evals += 1;
+            if li < 28 {
+                self.stats.gc_layer_active[li] += kept_count;
+                self.stats.gc_layer_calls[li] += 1;
+            }
+
+            // Method 3: Grand Canonical Online Dual-Ascent Barostat (1 update per full 28-layer token!)
+            // Mandatory Guardrail: FREEZE whenever Jaccard PI Dampener detects elevated loop risk (alpha < 0.5)!
+            if self.gc_target_k > 0.0 {
+                self.baro_tok_k_sum += kept_count as f32;
+                self.baro_tok_layers += 1;
+                if self.baro_tok_layers >= 28 {
+                    let k_tok = self.baro_tok_k_sum / (self.baro_tok_layers as f32);
+                    let pi_busy = self.psr_suppressed
+                        || (self.pi_dampener_enabled && self.mean_pi_alpha() < 0.5);
+                    if !pi_busy {
+                        let err = k_tok - self.gc_target_k;
+                        self.baro_log_lambda = (self.baro_log_lambda + self.gc_barostat_eta * err)
+                            .clamp(-7.0, 0.5);
+                    } else {
+                        self.stats.baro_frozen += 1;
+                    }
+                    self.stats.baro_final_lambda = self.baro_log_lambda.exp();
+                    self.baro_tok_k_sum = 0.0;
+                    self.baro_tok_layers = 0;
+                }
+            }
         }
 
         // Commit PI dampener debt & sliding refractory window
@@ -3011,7 +3189,7 @@ impl TieredExpertCache {
         }
 
         let kept_ratio = (kept_sum / sum_all).clamp(1e-4, 1.0);
-        let renorm_scale = if self.gc_routing && kept_sum < sum_all {
+        let renorm_scale = if (self.gc_routing || self.gc_probe_drop_layer.is_some()) && kept_sum < sum_all {
             (3.16f32 / sum_all) / kept_ratio.powf(self.gc_renorm_exp.clamp(0.0, 1.0))
         } else {
             3.16f32 / sum_all

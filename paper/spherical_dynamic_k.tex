@@ -1,0 +1,130 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=green!45!black,
+  urlcolor=blue!60!black
+}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\title{\textbf{Spherical Rate-Distortion Water-Filling, Anderson Localization IPR,\\and PI-Damped Barostat Control for Dynamic-$k$\\Mixture-of-Experts Inference}}
+\author{Joey Benelli\\
+\small Independent Researcher\\
+\small \texttt{https://github.com/joybnuuy/nemochonk-sweetspot}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Offloaded Mixture-of-Experts (MoE) inference on consumer GPUs faces two coupled routing failures: (1) \emph{canonical fixed-$k$ over-fetching}, where pretrained routers force every token to execute all $k_{\max}$ experts (e.g., $k=10$) even when $4\text{--}6$ localized experts already carry the residual signal, and (2) \emph{Kramers-escape repetition collapse}, where undamped cache-aware expert substitution (PSR) latches onto VRAM-resident experts over long contexts (up to $1\text{M}$ tokens) and traps generation in infinite cycles. Extending our prior Fermi--Dirac occupancy calibration and dynamic on-GPU eviction requantization work on Mistral~5 Nano (\texttt{NemoChonk-Nano-95B-A7B-Preview}, $L=28$ MoE layers, $N=512$, $k_{\max}=10$), we evaluate dynamic-$k$ expert allocation and closed-loop cache stabilization across $100+$ live RTX~5060~Ti 16\,GB runs spanning Code, Math, 8-language Multilingual, and CJK corpora.
+
+First, condensed-matter weight spectroscopy and a 28-layer single-layer drop-2 KL probe reveal that NemoChonk's 768-dim latent bottleneck forms an isotropic Marchenko--Pastur $O(768)$ spherical frame whose \texttt{routed\_expert\_norm} gain jumps $2.5\times$ at layer L45 ($1.88\times \to 12.33\times \to 13.58\times$), \textbf{inverting} textbook descending layer sensitivity: deep layers L45 ($1.32\times$) and L66 ($1.44\times$) are nearly $2\times$ more sensitive to tail pruning than the forgiving Regime~I valley (L16 $= 0.75\times$). Second, exploiting post-norm spherical geometry on $S^{767}$, we unify Rate-Distortion squared-variance water-filling and Anderson Localization Inverse Participation Ratio ($k_{\mathrm{IPR}} = 1/\sum_i p_i^2$) into a single zero-transcendental rule---drop expert $i$ iff $w_L p_i^2 k_{\mathrm{IPR}}(x) < \lambda_t$ ($\sim 2$\,ns/layer)---coupled to a \textbf{PI-Frozen Online Dual-Ascent Barostat} that locks $\langle k\rangle = 8.8$ across all four domains within a $0.05$ spread while freezing whenever a per-layer 512-bit Jaccard Proportional--Integral (PI) dampener detects nascent repetition. Evaluated head-to-head against Fixed $k=10$, Static $k=9$, Grand Canonical $\alpha$-statistics, Pure IPR, and OXIL/HYPREX early-layer pinning, Spherical Water-Filling + Barostat matches Fixed $k=10$ fidelity ($\mathrm{KL} = 0.0095$, CJK $= 0.0094$, Top-1 $= 96.62\%$, Top-5 $= 100.0\%$) while accelerating decode from $37.8 \to 40.1$\,tok/s and cutting KL by $-32.6\%$ overall ($-52\%$ on CJK) versus Static $k=9$.
+\end{abstract}
+
+\section{Introduction}
+In our companion works on \emph{Fermi--Dirac Occupancy Calibration}~\cite{benelli2026fd} and \emph{Dynamic On-GPU Eviction Requantization}~\cite{benelli2026evict}, we showed that Top-$K$ MoE prefetching obeys Pauli exclusion and that asynchronous warp-register \texttt{2D-Abs8} eviction quantization fits a $95.2$\,B-parameter model inside $16$\,GB VRAM at $37\text{--}53$\,tok/s. Yet two routing-layer bottlenecks remained:
+\begin{enumerate}
+  \item \textbf{Canonical Fixed-$k$ Over-Fetching vs.\ Double-Pruning Cliffs.} Enforcing a fixed active expert count ($k_{\max}=10$) on every token wastes NVMe/OCuLink bandwidth and causes low-weight padding experts to evict hot VRAM residents. Conversely, naive static truncation (\texttt{moe\_active\_k=9}) increases 4-domain KL divergence by $+52\%$ ($0.0093 \to 0.0141$~nats) and CJK KL by $+81\%$ ($0.0108 \to 0.0196$), while combining bosonic Grand Canonical sharpening ($\alpha < 0$) with a global ratio cutoff double-prunes $\bar{k}$ down to $4.4\text{--}5.8$ ($\mathrm{KL} = 0.039\text{--}0.072$).
+  \item \textbf{Kramers-Escape Repetition Latching.} Cache-biased tail substitution (Predictive Speculative Routing, PSR, or ``expert nudging'') improves short-context hit rates, but gating substitution aggressiveness on Multi-Token Prediction (MTP) certainty creates an undamped positive-feedback loop ($G(q) \ge 1$): repeating phrases push MTP confidence to $1.0$, maximizing substitution toward the exact VRAM-resident experts sustaining the cycle and latching into $16,384$-token infinite loops at $90\text{K}+$ context (\texttt{PSR-Sub} jumping $3\times$ from $22\% \to 63.4\%$).
+\end{enumerate}
+
+\section{Weight Spectroscopy and Inverted 28-Layer Sensitivity}
+Inspecting \texttt{trunk\_mxfp8.bin} across all $L=28$ routed MoE layers (\texttt{scripts/probe\_physics\_768.py}) exposes two structural properties of Shortcut LatentMoE:
+\begin{itemize}
+  \item \textbf{Isotropic Marchenko--Pastur $O(768)$ Bottleneck.} Both \texttt{down\_proj} ($768\times 3072$) and \texttt{up\_proj} ($3072\times 768$) exhibit bulk singular-value ratios $s_{\max}/s_{\min} \approx 3.4\text{--}4.0\times$ (close to the theoretical Marchenko--Pastur ratio $(1+\sqrt{0.25})/(1-\sqrt{0.25})=3.0\times$), effective rank $750\text{--}756/768$ at $99\%$ energy, channel-gain CV $= 1\text{--}3\%$, and $\operatorname{Tr}(W_{\mathrm{down}}W_{\mathrm{up}}) \approx 0$. Routed experts act in nearly orthogonal subspaces, so dropped-expert residual drift obeys a squared-variance sum $\sum_{i>k} p_i^2 \bar{\eta}_{L,i}^2$.
+  \item \textbf{3-Band Track Inversion and $2.5\times$ Gain Phase Jump at L45.} Across Regime~I (L5--L41), routed experts read Band~0, the shared expert reads Band~1, Band~2 acts as an express memory bus, and \texttt{routed\_expert\_norm} (\texttt{exp\_norm}) grows slowly ($1.88\times \to 4.16\times$). At \textbf{L45} (\texttt{moe[18]}), both branches snap $100\%$ onto Band~2 and \texttt{exp\_norm} jumps $2.5\times$ ($4.97\times \to 12.33\times$), peaking at $13.58\times$ in L66 (\texttt{moe[27]}).
+\end{itemize}
+
+To test whether this gain ramp governs true logit sensitivity, we implemented a 1-prefill, 28-checkpoint rewind probe (\texttt{--probe-layer-kl}, Pure 4-bit exact, \texttt{--no-psr}) that drops only the 2 lowest-weight experts ($k=10 \to 8$) in layer $L$ alone. Contrary to textbook descending schedules (ReMoE/AdaMoE), sensitivity \textbf{inverts} on NemoChonk: on CJK, the Regime~I valley troughs at \texttt{moe[5]} (L16, $0.746\times$, $0.00104$~nats) and \texttt{moe[9]} (L25, $0.821\times$), whereas sensitivity peaks right at the L45 phase jump (\texttt{moe[18]}, $1.316\times$, $0.00184$~nats) and final layer L66 (\texttt{moe[27]}, $1.435\times$, $0.00200$~nats---nearly $2\times$ L16). Code displays the same upward ramp (\texttt{moe[0]}/\texttt{moe[6]} $= 0.75\times/0.67\times \to$ \texttt{moe[26]}/\texttt{moe[27]} $= 1.23\times/1.22\times$).
+
+\section{Unified Spherical Water-Filling, IPR, Barostat, and PI Damping}
+
+\begin{proposition}[Spherical Angular Variance on $S^{767}$]
+\label{prop:s767}
+Let routed experts $E_{L,i}(x) \in \mathbb{R}^{768}$ be approximately orthogonal with mean norm $\bar{\eta}_L$, and let \texttt{routed\_expert\_norm} project $y_L = \sum_{j=1}^{k_{\max}} p_j E_{L,j}(x)$ onto the unit hypersphere $S^{767}$ before scaling by \texttt{exp\_norm}$_L$. Then
+\begin{equation}
+  \mathbb{E}\!\left[\|y_L\|_2^2\right] \approx \bar{\eta}_L^2 \sum_{j=1}^{k_{\max}} p_j^2 = \frac{\bar{\eta}_L^2}{k_{\mathrm{IPR}}(x)},
+  \qquad
+  k_{\mathrm{IPR}}(x) \triangleq \frac{1}{\sum_{j=1}^{k_{\max}} p_j^2},
+\end{equation}
+where $k_{\mathrm{IPR}}(x) \in [1, k_{\max}]$ is the Anderson Localization Inverse Participation Ratio (R\'enyi-2 perplexity). Consequently, the expected squared angular drift on $S^{767}$ from dropping expert $i$ is
+\begin{equation}
+  \Delta\theta_L^2(i) \approx \frac{p_i^2 \bar{\eta}_L^2}{\mathbb{E}[\|y_L\|_2^2]} = p_i^2 \cdot k_{\mathrm{IPR}}(x).
+\end{equation}
+\end{proposition}
+
+\subsection{Zero-Calibration Spherical Water-Filling}
+Combining Proposition~\ref{prop:s767} with the weight-derived sensitivity profile $w_L \propto (\mathrm{rms}(\texttt{exp\_norm}_L) / \mathrm{median})^{0.35}$ (normalized to mean $1.0$, computed in $<0.1$\,ms at startup with zero offline calibration) yields the KKT optimal dynamic-$k$ drop rule under global multiplier $\lambda_t$:
+\begin{equation}
+  \text{Drop expert } i \text{ at layer } L \iff w_L \cdot p_i^2 \cdot k_{\mathrm{IPR}}(x) < \lambda_t, \qquad k_L(x) \ge k_{\min} = 4.
+\end{equation}
+This rule fuses Rate-Distortion squared-variance water-filling and Anderson IPR using only 10 FMAs ($\sim 2$\,ns/layer, zero \texttt{powf}/\texttt{exp}/\texttt{log}). On maximally flat/ambiguous tokens ($p_i = 0.1$ for all $i$), $p_i^2 k_{\mathrm{IPR}} = 0.10 \gg \lambda_t \approx 0.015$, automatically preserving all $10$ experts with a $6.7\times$ safety margin. Surviving weights apply soft renormalization $s = 3.16 / \big(\sum_{\mathrm{all}} \cdot (S_{\mathrm{kept}}/S_{\mathrm{all}})^{0.5}\big)$, and dropped experts ($w_i = 0$) skip both NVMe/RAM fetches and GPU launches.
+
+\subsection{PI-Frozen Online Dual-Ascent Barostat and Loop Stabilization}
+To prevent domain entropy shifts (Code vs.\ Math vs.\ Multilingual vs.\ CJK) from drifting $\langle k \rangle$, an online dual-ascent barostat updates $\log\lambda_t$ once per full 28-layer token:
+\begin{equation}
+  \log\lambda_{t+1} = \operatorname{clip}\!\Big(\log\lambda_t + \eta\,(k_t - k^*),\; -7.0,\; 0.5\Big), \qquad (\eta = 0.04,\; \lambda_0 = 0.015,\; k^* = 8.8).
+\end{equation}
+Simultaneously, to drive Kramers-escape loop gain $G(q) = \rho + \gamma\alpha f'(q) < 1$ everywhere across $1\text{M}$-token contexts, each MoE layer tracks a 512-bit POPCNT Jaccard EMA $J_t$ of consecutive true Top-10 sets ($\beta_J = 0.15, J_0 = 0.35$) and leaky substitution debt $D_t = 0.94 D_{t-1} + \Delta m_t$, scaling PSR substitution by $\alpha_t = \exp\!\big(-6(J_t - J_0)_+ - 2.5 D_t\big)$ with three structural guardrails: (A) Drop-only mode below $\alpha = 0.35$, (B) 16-step per-expert refractory ban after 6 substitute uses in 32 steps, and (C) Exact-fetch ($k=10$) escape below $\alpha = 0.15$. \textbf{Mandatory Barostat Decoupling:} $\log\lambda_t$ updates freeze whenever $\bar{\alpha}_t < 0.5$ or our $O(1)$ \texttt{LoopGuard} watchdog activates, ensuring the barostat never tightens $\lambda_t$ against loop recovery.
+
+\section{Experimental Results}
+All evaluations run on a single RTX~5060~Ti 16\,GB (SM~12.0, OCuLink PCIe~4.0~x4) with 16\,GB DDR5 RAM in realistic 4-token MTP-verify batches (\texttt{eval-kl-ref}, 96 teacher-forced steps per domain against Pure-4b exact \texttt{--no-psr} references) across Code ($6.5$\,K), Math ($5.2$\,K), 8-language Multilingual ($3.8$\,K), and CJK ($3.8$\,K).
+
+\begin{table}[t]
+\centering
+\scriptsize
+\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+\textbf{Method / Config (\texttt{2D-Abs8 r=0.45} unless noted)} & \textbf{Avg $k$} & \textbf{$\Delta\bar{k}$} & \textbf{4-Dom KL} & \textbf{Code} & \textbf{Math} & \textbf{Multi} & \textbf{CJK} & \textbf{Top-1} & \textbf{Top-5} & \textbf{EvalTPS} \\
+\midrule
+\textbf{$S^{767}$ Spherical Waterfill + Barostat ($k^*=8.8$, \texttt{expnorm})} & $\mathbf{8.79}$ & $\mathbf{0.05}$ & $\mathbf{0.0095}$ & $0.0108$ & $0.0029$ & $0.0149$ & $\mathbf{0.0094}$ & $\mathbf{96.62\%}$ & $\mathbf{100.0\%}$ & $\mathbf{40.1}$ \\
+Hybrid WF + IPR Floor ($c=0.85$) + Barostat ($k^*=8.8$) & $8.79$ & $0.05$ & $0.0097$ & $0.0103$ & $0.0032$ & $0.0142$ & $0.0109$ & $96.62\%$ & $100.0\%$ & $39.9$ \\
+Pure Anderson IPR + Barostat ($k^*=8.8$, \texttt{expnorm}) & $8.79$ & $0.03$ & $0.0100$ & $0.0107$ & $0.0027$ & $0.0145$ & $0.0120$ & $96.10\%$ & $100.0\%$ & $40.1$ \\
+Pure Anderson IPR + Barostat ($k^*=8.8$, empirical $w_L$) & $8.79$ & $0.03$ & $0.0094$ & $0.0115$ & $0.0028$ & $0.0132$ & $0.0102$ & $96.62\%$ & $100.0\%$ & $40.0$ \\
+Pure Anderson IPR ($c=1.02$, uniform, no Barostat) & $8.46$ & $0.23$ & $0.0103$ & $0.0102$ & $0.0038$ & $0.0153$ & $0.0121$ & $95.05\%$ & $100.0\%$ & $40.4$ \\
+Hybrid WF + IPR + Barostat ($k^*=8.5$, empirical $w_L$) & $8.16$ & $0.06$ & $0.0131$ & $0.0145$ & $0.0058$ & $0.0196$ & $0.0126$ & $95.58\%$ & $100.0\%$ & $41.3$ \\
+GC $\alpha$-Statistics ($g=0.12, \alpha=-0.25, \beta=1.0$) & $9.23$ & $0.19$ & $0.0099$ & $0.0107$ & $0.0027$ & $0.0148$ & $0.0113$ & $96.10\%$ & $100.0\%$ & $38.7$ \\
+GC $\alpha$-Statistics Aggressive ($g=0.20, \alpha=-0.50$) & $5.78$ & $0.19$ & $0.0391$ & $0.0425$ & $0.0123$ & $0.0521$ & $0.0496$ & $90.62\%$ & $99.8\%$ & $43.5$ \\
+\midrule
+Fixed $k=10$ (Clamped PSR $d_{\max}=0.16$ + PI) & $10.00$ & --- & $0.0093$ & $0.0088$ & $0.0026$ & $0.0149$ & $0.0108$ & $96.10\%$ & $100.0\%$ & $37.8$ \\
+Legacy Undamped PSR ($d_{\max}=0.20$, no PI) & $10.00$ & --- & $0.0095$ & $0.0095$ & $0.0024$ & $0.0157$ & $0.0103$ & $95.83\%$ & $100.0\%$ & $42.3$ \\
+Static \texttt{moe\_active\_k=9} (Clamped PSR + PI) & $9.00$ & --- & $0.0141$ & $0.0122$ & $0.0041$ & $0.0206$ & $0.0196$ & $94.80\%$ & $100.0\%$ & $39.5$ \\
+\midrule
+HYPREX Early-Layer Pin-3 + \texttt{2D-Abs8} ($k=10$) & $10.00$ & --- & $0.0090$ & $0.0110$ & $0.0031$ & $0.0123$ & $0.0097$ & $95.58\%$ & $100.0\%$ & $37.0$ \\
+HYPREX Pure-4b Pin-3 (0-ULP, no eviction quant) & $10.00$ & --- & $0.0024$ & $0.0024$ & $0.0008$ & $0.0041$ & $0.0023$ & $97.40\%$ & $100.0\%$ & $30.2$ \\
+Our Pure-4b Unweighted \texttt{RS-LRFU} (0-ULP) & $10.00$ & --- & $0.0026$ & $0.0020$ & $0.0011$ & $0.0044$ & $0.0027$ & $97.95\%$ & $100.0\%$ & $29.8$ \\
+\bottomrule
+\end{tabular}
+\caption{4-domain routing and caching Pareto comparison on RTX~5060~Ti 16\,GB ($96$ decode steps per domain against exact Pure-4b references).}
+\label{tab:pareto}
+\end{table}
+
+\paragraph{Key Takeaways.}
+(1) At matched $\bar{k}=8.79$ and zero-calibration \texttt{expnorm} weights, \textbf{$S^{767}$ Spherical Water-Filling + Barostat} strictly outperforms Pure IPR ($\mathrm{KL}=0.0095$ vs.\ $0.0100$; CJK $0.0094$ vs.\ $0.0120$, $-22\%$; Top-1 $96.62\%$ vs.\ $96.10\%$) at $40.1$\,tok/s by holding L45 at $9.7\text{--}9.9$ experts and L66 at $9.9\text{--}10.0$ while pruning localized middle layers (L16: $6.0\text{--}6.9$, L21: $4.3\text{--}4.7$, L25: $5.4\text{--}6.4$).
+(2) Compared to Static $k=9$, Spherical Water-Filling uses \emph{fewer} experts ($8.79 < 9.00$), runs faster ($40.1$ vs.\ $39.5$\,tok/s), and cuts KL by $-32.6\%$ overall ($-52\%$ on CJK).
+(3) OXIL/HYPREX-style early-layer pinning (\texttt{--pin-early-layers 3}) hurts Top-1 ($96.62\% \to 95.58\%$) and speed ($40.1 \to 37.0$\,tok/s) in \texttt{2D-Abs8}, and dropping eviction requantization (0-ULP Pure-4b) sacrifices $-9.9$\,tok/s ($-24.7\%$).
+(4) On the 100-token repetitive JSON $\to$ topic-shift stress test ($T=0$), Clamped PSR + Jaccard PI reduced \texttt{PSR-Sub} from $15.3\% \to 9.9\%$ (\texttt{PI-esc}$=2$) while raising MTP acceptance from $54.3\% \to 59.1\%$ and 1-Fork Tree rescue rate from $4\% \to 20\%$.
+
+\section{Reproducibility}
+All raw results and scripts are checked into the repository: \texttt{results/spherical\_dynamic\_k\_results.json}, \texttt{scripts/probe\_physics\_768.py}, \texttt{scripts/eval\_spherical\_dynamic\_k.py}, and \texttt{scripts/render\_spherical\_dynamic\_k\_paper.py}.
+
+\begin{thebibliography}{9}
+\bibitem{benelli2026fd}
+J.~Benelli, ``Fermi--Dirac Occupancy Calibration for Cross-Layer Mixture-of-Experts Prefetching,'' \texttt{paper/main.pdf}, 2026.
+\bibitem{benelli2026evict}
+J.~Benelli, ``Dynamic On-GPU Eviction Requantization for Consumer-GPU Offloaded Mixture-of-Experts Inference,'' \texttt{paper/eviction\_requant.pdf}, 2026.
+\end{thebibliography}
+
+\end{document}

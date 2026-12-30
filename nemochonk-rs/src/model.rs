@@ -2,7 +2,7 @@
 
 use crate::control_vector::{parse_layer_range, RuntimeControlVector, SteerMode};
 use crate::cuda::{CUdeviceptr, CudaContext, CudaGraphExec, DeviceBuf, PinnedBuf};
-use crate::expert_cache::{E8pPolicy, TieredExpertCache};
+use crate::expert_cache::{E8pPolicy, GcMode, TieredExpertCache};
 use crate::kv_backup::{
     write_bytes, write_u32, write_u64, write_u8, KvBackupStore, SessionHeader, StashSlotInfo,
 };
@@ -65,10 +65,16 @@ pub struct EngineConfig {
     pub psr_delta_max: f32,
     pub pi_dampener_enabled: bool,
     pub gc_routing: bool,
+    pub gc_mode: GcMode,
     pub gc_gamma: f32,
     pub gc_alpha: f32,
     pub gc_beta: f32,
     pub gc_renorm_exp: f32,
+    pub gc_lambda: f32,
+    pub gc_ipr_c: f32,
+    pub gc_target_k: f32,
+    pub gc_barostat_eta: f32,
+    pub gc_layer_weights: String,
     pub pin_early_layers: usize,
     pub lookahead: usize, // 0 = off, 1 = L+1, 2 = L+1 & L+2
     pub mtp_draft_k: usize, // 0 = off, 1..=4 = MTP speculative decoding depth (default 3; 4 = opt-in)
@@ -115,10 +121,16 @@ impl Default for EngineConfig {
             psr_delta_max: 0.16,
             pi_dampener_enabled: true,
             gc_routing: true,
+            gc_mode: GcMode::Waterfill,
             gc_gamma: 0.12,
             gc_alpha: -0.25,
             gc_beta: 1.0,
             gc_renorm_exp: 0.5,
+            gc_lambda: 0.015,
+            gc_ipr_c: 0.0,
+            gc_target_k: 8.8,
+            gc_barostat_eta: 0.04,
+            gc_layer_weights: "expnorm".to_string(),
             pin_early_layers: 0,
             lookahead: 2,
             mtp_draft_k: 3,
@@ -1388,6 +1400,8 @@ pub struct NemoChonkEngine {
     pub last_kv_backup_unix: u64,
     pub active_preset: String,
     pub default_thinking: bool,
+    pub exp_norm_rms: [f32; 28],
+    pub gc_layer_w: [f32; 28],
     graphs: GraphCache,
     cur_pos: usize,
     kv_tokens: Vec<u32>,
@@ -1488,6 +1502,8 @@ impl NemoChonkEngine {
         layer_ids.dedup();
 
         let mut blocks = Vec::with_capacity(layer_ids.len());
+        let mut exp_norm_rms = [1.0f32; 28];
+        let mut moe_ord = 0usize;
         for lid in layer_ids {
             let p = format!("layers.{}", lid);
             let has_gdp = raw_trunk.contains_key(&format!("{}.attention.wo_gate.weight", p));
@@ -1619,7 +1635,22 @@ impl NemoChonkEngine {
                 let (rd, cd, dd, sd) = take_mx(&mut raw_trunk, &format!("{}.routed_expert_down_proj.weight", p))?;
                 let (w_gate_down, _) = GpuMxFp8::upload_concat(&ctx, &[(&dg, &sg, rg, cg), (&dd, &sd, rd, cd)], false)?;
                 let router_bias = upload_raw(&ctx, &mut raw_trunk, &format!("{}.router_biases", p))?;
-                let exp_norm = upload_raw(&ctx, &mut raw_trunk, &format!("{}.routed_expert_norm.weight", p))?;
+                let en_key = format!("{}.routed_expert_norm.weight", p);
+                if let Some(DecodedTrunkTensor::Raw { bytes: en_raw, .. }) = raw_trunk.get(&en_key) {
+                    let mut sq = 0.0f64;
+                    let mut cnt = 0usize;
+                    for ch in en_raw.chunks_exact(2) {
+                        let bits = u16::from_le_bytes([ch[0], ch[1]]);
+                        let v = f32::from_bits((bits as u32) << 16) as f64;
+                        sq += v * v;
+                        cnt += 1;
+                    }
+                    if cnt > 0 && moe_ord < 28 {
+                        exp_norm_rms[moe_ord] = (sq / cnt as f64).sqrt() as f32;
+                    }
+                }
+                moe_ord += 1;
+                let exp_norm = upload_raw(&ctx, &mut raw_trunk, &en_key)?;
                 let (ru, cu, du, su) = take_mx(&mut raw_trunk, &format!("{}.routed_expert_up_proj.weight", p))?;
                 let (up_proj, _) = GpuMxFp8::upload(&ctx, ru, cu, &du, &su, false)?;
                 let (rs1, cs1, ds1, ss1) = take_mx(&mut raw_trunk, &format!("{}.shared_experts.w1.weight", p))?;
@@ -1716,13 +1747,21 @@ impl NemoChonkEngine {
             cfg.evict_w2_mode,
             cfg.rs_lrfu,
         )?;
+        let gc_layer_w = Self::build_gc_layer_weights(&cfg.gc_layer_weights, &exp_norm_rms);
         expert_cache.pi_dampener_enabled = cfg.pi_dampener_enabled;
         expert_cache.gc_routing = cfg.gc_routing;
+        expert_cache.gc_mode = cfg.gc_mode;
         expert_cache.gc_gamma = cfg.gc_gamma;
         expert_cache.gc_alpha = cfg.gc_alpha;
         expert_cache.gc_beta = cfg.gc_beta;
         expert_cache.gc_renorm_exp = cfg.gc_renorm_exp;
+        expert_cache.gc_lambda = cfg.gc_lambda;
+        expert_cache.gc_ipr_c = cfg.gc_ipr_c;
+        expert_cache.gc_target_k = cfg.gc_target_k;
+        expert_cache.gc_barostat_eta = cfg.gc_barostat_eta;
+        expert_cache.gc_layer_w = gc_layer_w;
         expert_cache.pin_early_layers = cfg.pin_early_layers;
+        expert_cache.reset_pi_state();
 
         ctx.sync_compute()?;
         let (free_b, tot_b) = ctx.mem_get_info()?;
@@ -1895,6 +1934,8 @@ impl NemoChonkEngine {
             last_kv_backup_unix: 0,
             active_preset,
             default_thinking: true,
+            exp_norm_rms,
+            gc_layer_w,
             graphs: GraphCache::default(),
             cur_pos: 0,
             kv_tokens: Vec::new(),
@@ -2157,6 +2198,7 @@ impl NemoChonkEngine {
                     self.cfg.psr_delta_min = 0.03;
                     self.cfg.psr_delta_max = 0.16;
                     self.cfg.gc_routing = true;
+                    self.cfg.gc_target_k = 8.8;
                     self.cfg.e8p_psr_scale = 0.85;
                     self.cfg.lookahead = 2;
                     self.cfg.mtp_draft_k = if self.mtp.is_some() { 3 } else { 0 };
@@ -2177,6 +2219,7 @@ impl NemoChonkEngine {
                     self.cfg.psr_delta_min = 0.06;
                     self.cfg.psr_delta_max = 0.16;
                     self.cfg.gc_routing = true;
+                    self.cfg.gc_target_k = 8.3;
                     self.cfg.e8p_psr_scale = 0.95;
                     self.cfg.lookahead = 2;
                     self.cfg.mtp_draft_k = if self.mtp.is_some() { 3 } else { 0 };
@@ -2320,6 +2363,7 @@ impl NemoChonkEngine {
         self.expert_cache.psr_delta_min = self.cfg.psr_delta_min;
         self.expert_cache.psr_delta_max = self.cfg.psr_delta_max;
         self.expert_cache.gc_routing = self.cfg.gc_routing;
+        self.expert_cache.gc_target_k = self.cfg.gc_target_k;
         self.expert_cache.e8p_psr_scale = self.cfg.e8p_psr_scale;
 
         let need_slab_rebuild = (target_q3 - self.cfg.evict_q3_ratio).abs() > 1e-4
@@ -2357,11 +2401,18 @@ impl NemoChonkEngine {
             )?;
             self.expert_cache.pi_dampener_enabled = self.cfg.pi_dampener_enabled;
             self.expert_cache.gc_routing = self.cfg.gc_routing;
+            self.expert_cache.gc_mode = self.cfg.gc_mode;
             self.expert_cache.gc_gamma = self.cfg.gc_gamma;
             self.expert_cache.gc_alpha = self.cfg.gc_alpha;
             self.expert_cache.gc_beta = self.cfg.gc_beta;
             self.expert_cache.gc_renorm_exp = self.cfg.gc_renorm_exp;
+            self.expert_cache.gc_lambda = self.cfg.gc_lambda;
+            self.expert_cache.gc_ipr_c = self.cfg.gc_ipr_c;
+            self.expert_cache.gc_target_k = self.cfg.gc_target_k;
+            self.expert_cache.gc_barostat_eta = self.cfg.gc_barostat_eta;
+            self.expert_cache.gc_layer_w = self.gc_layer_w;
             self.expert_cache.pin_early_layers = self.cfg.pin_early_layers;
+            self.expert_cache.reset_pi_state();
             self.graphs = GraphCache::default();
             println!(
                 "[Policy] Rebuilt expert cache slabs in {:.0}ms (ratio={:.2}, w2={}, 4b={} + warm={} slots, KV preserved at {} tok)",
@@ -2656,11 +2707,18 @@ impl NemoChonkEngine {
             self.expert_cache = rebuild_res?;
             self.expert_cache.pi_dampener_enabled = self.cfg.pi_dampener_enabled;
             self.expert_cache.gc_routing = self.cfg.gc_routing;
+            self.expert_cache.gc_mode = self.cfg.gc_mode;
             self.expert_cache.gc_gamma = self.cfg.gc_gamma;
             self.expert_cache.gc_alpha = self.cfg.gc_alpha;
             self.expert_cache.gc_beta = self.cfg.gc_beta;
             self.expert_cache.gc_renorm_exp = self.cfg.gc_renorm_exp;
+            self.expert_cache.gc_lambda = self.cfg.gc_lambda;
+            self.expert_cache.gc_ipr_c = self.cfg.gc_ipr_c;
+            self.expert_cache.gc_target_k = self.cfg.gc_target_k;
+            self.expert_cache.gc_barostat_eta = self.cfg.gc_barostat_eta;
+            self.expert_cache.gc_layer_w = self.gc_layer_w;
             self.expert_cache.pin_early_layers = self.cfg.pin_early_layers;
+            self.expert_cache.reset_pi_state();
             self.graphs = GraphCache::default();
             println!(
                 "[Vision] Transiently released & restored expert slabs around vision encode ({:.0}ms total)",
@@ -7854,6 +7912,155 @@ impl NemoChonkEngine {
             eval_tps,
             self.expert_cache.stats.summary(),
         ))
+    }
+
+    /// Build normalized 28-layer sensitivity weights `w_L` (mean = 1.0) from policy name or CSV.
+    pub fn build_gc_layer_weights(spec: &str, exp_norm_rms: &[f32; 28]) -> [f32; 28] {
+        let mut w = [1.0f32; 28];
+        let s = spec.trim();
+        let lower = s.to_ascii_lowercase();
+        if lower == "uniform" || lower == "flat" {
+            return w;
+        } else if lower == "descending" {
+            for l in 0..28 {
+                w[l] = 1.5 - (l as f32 / 27.0);
+            }
+        } else if lower == "expnorm" || lower == "u_expnorm" || lower.is_empty() {
+            // Automatic zero-calibration physics sensitivity derived from `routed_expert_norm.weight` RMS:
+            // Empirical 28-layer KL probe proved NemoChonk sensitivity climbs monotonically with `exp_norm`
+            // (forgiving Regime I valley L16 = 0.75x -> L45 phase jump = 1.32x -> L66 peak = 1.44x).
+            let mut sorted = *exp_norm_rms;
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let med = sorted[14].max(1e-4);
+            for l in 0..28 {
+                w[l] = (exp_norm_rms[l] / med).max(0.25).powf(0.35);
+            }
+        } else if s.contains(',') {
+            let parsed: Vec<f32> = s
+                .split(',')
+                .filter_map(|p| p.trim().parse::<f32>().ok())
+                .collect();
+            if parsed.len() == 28 {
+                for l in 0..28 {
+                    w[l] = parsed[l].max(0.05);
+                }
+            }
+        }
+        let mean = w.iter().sum::<f32>() / 28.0;
+        if mean > 1e-6 {
+            for x in &mut w {
+                *x /= mean;
+            }
+        }
+        w
+    }
+
+    /// Measure exact empirical per-layer KL sensitivity `w_L = Delta KL_final(L)` across all 28 MoE layers
+    /// by dropping the 2 lowest-weight experts (`k=10 -> 8`) in one layer at a time while reusing ONE prefill!
+    pub fn probe_layer_sensitivity(&mut self, prompt_ids: &[u32], path: &Path) -> Result<Vec<(usize, f64, f32)>> {
+        let mut r = BufReader::new(File::open(path)?);
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != b"NKLR" {
+            return Err(anyhow!("Invalid KL reference magic"));
+        }
+        let mut b4 = [0u8; 4];
+        r.read_exact(&mut b4)?;
+        let n_steps = (u32::from_le_bytes(b4) as usize).min(64);
+        const TOPK: usize = 128;
+
+        struct RefStep {
+            in_tok: u32,
+            margin: f32,
+            lse: f32,
+            top_ids: [u32; TOPK],
+            top_logits: [f32; TOPK],
+        }
+        let mut steps = Vec::with_capacity(n_steps);
+        for _ in 0..n_steps {
+            r.read_exact(&mut b4)?;
+            let in_tok = u32::from_le_bytes(b4);
+            r.read_exact(&mut b4)?;
+            let margin = f32::from_le_bytes(b4);
+            r.read_exact(&mut b4)?;
+            let lse = f32::from_le_bytes(b4);
+            let mut top_ids = [0u32; TOPK];
+            let mut top_logits = [0.0f32; TOPK];
+            for k in 0..TOPK {
+                r.read_exact(&mut b4)?;
+                top_ids[k] = u32::from_le_bytes(b4);
+                r.read_exact(&mut b4)?;
+                top_logits[k] = f32::from_le_bytes(b4);
+            }
+            steps.push(RefStep { in_tok, margin, lse, top_ids, top_logits });
+        }
+
+        // Prefill ONCE and snapshot checkpoint 0!
+        self.reset_state()?;
+        self.expert_cache.psr_suppressed = true;
+        self.prefill_prompt(prompt_ids, false)?;
+        self.kv_tokens.extend_from_slice(prompt_ids);
+        self.ctx.sync_compute()?;
+        self.save_prefix_checkpoint()?;
+
+        let mut out = Vec::with_capacity(28);
+        for li in 0..28usize {
+            self.restore_prefix_checkpoint(0)?;
+            self.expert_cache.psr_suppressed = true;
+            self.expert_cache.gc_probe_drop_layer = Some(li);
+
+            let mut kl_sum = 0.0f64;
+            let mut idx = 0usize;
+            while idx < n_steps {
+                let b = (n_steps - idx).min(4);
+                let toks: Vec<u32> = (0..b).map(|j| steps[idx + j].in_tok).collect();
+                let margins: Vec<f32> = (0..b).map(|j| steps[idx + j].margin).collect();
+                self.forward_verify(&toks, &margins, -1)?;
+                self.ctx.sync_compute()?;
+                self.ws.logits_bf16.copy_to_host(unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.host_logits_bf16.as_mut_ptr() as *mut u8,
+                        b * VOCAB_SIZE * 2,
+                    )
+                })?;
+                for j in 0..b {
+                    let rs = &steps[idx + j];
+                    let row = &self.host_logits_bf16[j * VOCAB_SIZE..(j + 1) * VOCAB_SIZE];
+                    let mut max_q = f32::NEG_INFINITY;
+                    for &h in row {
+                        let v = f32::from_bits((h as u32) << 16);
+                        if v > max_q {
+                            max_q = v;
+                        }
+                    }
+                    let mut sum_exp_q = 0.0f64;
+                    for &h in row {
+                        let v = f32::from_bits((h as u32) << 16);
+                        sum_exp_q += ((v - max_q) as f64).exp();
+                    }
+                    let lse_q = max_q as f64 + sum_exp_q.ln();
+                    let mut kl = 0.0f64;
+                    for k in 0..TOPK {
+                        let id = rs.top_ids[k];
+                        let log_p = (rs.top_logits[k] - rs.lse) as f64;
+                        let p = log_p.exp();
+                        let lq = f32::from_bits((row[id as usize] as u32) << 16) as f64;
+                        kl += p * (log_p - (lq - lse_q));
+                    }
+                    kl_sum += kl.max(0.0);
+                }
+                idx += b;
+            }
+            let mean_kl = kl_sum / n_steps.max(1) as f64;
+            println!(
+                "[LayerProbe] moe[{:2}] | drop-2 KL={:.6} nats | exp_norm_rms={:.3}",
+                li, mean_kl, self.exp_norm_rms[li]
+            );
+            out.push((li, mean_kl, self.exp_norm_rms[li]));
+        }
+        self.expert_cache.gc_probe_drop_layer = None;
+        self.expert_cache.psr_suppressed = false;
+        Ok(out)
     }
 
     /// 4K -> 1,048,576 (1M) Context Scaling Benchmark!

@@ -189,21 +189,26 @@ Across **118 long-context GPU runs** (70 initial hybrid/pure-4b runs + 48 Option
 
 Comparing **Legacy PSR**, **Clamped PSR + Jaccard PI Dampener**, **Grand Canonical $\alpha$-Statistics Dynamic-$k$**, **Static $k=9$**, and **OXIL/HYPREX-style Early-Layer Pinning (`--pin-early-layers 3`)** against the exact Pure-4b Bit-Exact baseline on RTX 5060 Ti 16 GB:
 
-| Method / Config | Avg $k$ | **4-Dom Avg KL** | Code KL | Math KL | Multi KL | **CJK KL** | Top-1 | Top-5 | EvalTPS | VRAM % |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **New Default: GC Dynamic-$k$ (`g=0.12, a=-0.25`) + PI PSR** | **`9.25`** | **`0.0084`** | `0.0092` | **`0.0025`** | **`0.0129`** | **`0.0090`** | `96.10%` | **`100.0%`** | **`38.9`** | `79.0%` |
-| Clamped PSR (`dmax=0.12`) + Jaccard PI (`k=10`) | `10.00` | `0.0087` | `0.0094` | `0.0029` | `0.0136` | `0.0088` | **`96.62%`** | `100.0%` | `37.2` | `79.4%` |
-| Clamped PSR (`dmax=0.16`) + Jaccard PI (`k=10`) | `10.00` | `0.0093` | `0.0088` | `0.0026` | `0.0149` | `0.0108` | `96.10%` | `100.0%` | `37.8` | `79.7%` |
-| Legacy Undamped PSR (`dmax=0.20`, no PI) | `10.00` | `0.0095` | `0.0095` | `0.0024` | `0.0157` | `0.0103` | `95.83%` | `100.0%` | `42.3` | `82.2%` |
-| Static `moe_active_k = 9` (PI + `dmax=0.16`) | `9.00` | `0.0141` | `0.0122` | `0.0041` | `0.0206` | `0.0196` | `94.80%` | `100.0%` | `39.5` | `79.2%` |
-| Aggressive GC Dynamic-$k$ (`g=0.20, a=-0.50`) | `5.78` | `0.0391` | `0.0425` | `0.0123` | `0.0521` | `0.0496` | `90.62%` | `99.8%` | `43.5` | `75.3%` |
-| **HYPREX Early-Layer Pin-3** + `2D-Abs8` (`k=10`) | `10.00` | `0.0090` | `0.0110` | `0.0031` | `0.0123` | `0.0097` | `95.58%` | `100.0%` | `37.0` | `79.3%` |
-| **HYPREX Pure-4b Pin-3** (0-ULP slab, no eviction quant) | `10.00` | `0.0024` | `0.0024` | `0.0008` | `0.0041` | `0.0023` | `97.40%` | `100.0%` | `30.2` | `73.5%` |
-| **Our Pure-4b Unweighted `RS-LRFU`** (0-ULP, no pinning) | `10.00` | `0.0026` | `0.0020` | `0.0011` | `0.0044` | `0.0027` | **`97.95%`** | `100.0%` | `29.8` | `73.5%` |
+| Method / Config | Avg $k$ | Spread $\Delta\bar{k}$ | **4-Dom Avg KL** | Code KL | Math KL | Multi KL | **CJK KL** | Top-1 | Top-5 | EvalTPS | VRAM % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **🏆 New Default: $S^{767}$ Spherical Waterfill ($w_L p_i^2 k_{\text{IPR}} \ge \lambda_t$) + Barostat (`k*=8.8`, zero-calib `expnorm`)** | **`8.79`** | **`0.05`** | **`0.0095`** | `0.0108` | `0.0029` | `0.0149` | **`0.0094`** | **`96.62%`** | **`100.0%`** | **`40.1`** | `78.8%` |
+| Hybrid $S^{767}$ Waterfill + IPR Floor (`c=0.85`) + Barostat (`k*=8.8`, `expnorm`) | `8.79` | `0.05` | `0.0097` | `0.0103` | `0.0032` | `0.0142` | `0.0109` | **`96.62%`** | `100.0%` | `39.9` | `78.7%` |
+| Pure Anderson IPR + Barostat (`k*=8.8`, `expnorm`) | `8.79` | **`0.03`** | `0.0100` | `0.0107` | `0.0027` | `0.0145` | `0.0120` | `96.10%` | `100.0%` | `40.1` | `78.8%` |
+| Pure Anderson IPR + Barostat (`k*=8.8`, empirical $w_L$) | `8.79` | `0.03` | `0.0094` | `0.0115` | `0.0028` | `0.0132` | `0.0102` | `96.62%` | `100.0%` | `40.0` | `78.8%` |
+| Pure Anderson IPR (`c=1.02`, zero calibration / uniform) | `8.46` | `0.23` | `0.0103` | `0.0102` | `0.0038` | `0.0153` | `0.0121` | `95.05%` | `100.0%` | `40.4` | `78.5%` |
+| Hybrid $S^{767}$ Waterfill + IPR + Barostat (`k*=8.5`) | `8.16` | `0.06` | `0.0131` | `0.0145` | `0.0058` | `0.0196` | `0.0126` | `95.58%` | `100.0%` | **`41.3`** | `78.3%` |
+| GC $\alpha$-Statistics (`g=0.12, a=-0.25, b=1.0`) + PI PSR | `9.23` | `0.19` | `0.0099` | `0.0107` | `0.0027` | `0.0148` | `0.0113` | `96.10%` | `100.0%` | `38.7` | `79.0%` |
+| Clamped PSR (`dmax=0.16`) + Jaccard PI (Fixed `k=10`) | `10.00` | — | `0.0093` | `0.0088` | `0.0026` | `0.0149` | `0.0108` | `96.10%` | `100.0%` | `37.8` | `79.7%` |
+| Legacy Undamped PSR (`dmax=0.20`, no PI, Fixed `k=10`) | `10.00` | — | `0.0095` | `0.0095` | `0.0024` | `0.0157` | `0.0103` | `95.83%` | `100.0%` | `42.3` | `82.2%` |
+| Static `moe_active_k = 9` (PI + `dmax=0.16`) | `9.00` | — | `0.0141` | `0.0122` | `0.0041` | `0.0206` | `0.0196` | `94.80%` | `100.0%` | `39.5` | `79.2%` |
+| **HYPREX Early-Layer Pin-3** + `2D-Abs8` (`k=10`) | `10.00` | — | `0.0090` | `0.0110` | `0.0031` | `0.0123` | `0.0097` | `95.58%` | `100.0%` | `37.0` | `79.3%` |
+| **HYPREX Pure-4b Pin-3** (0-ULP slab, no eviction quant) | `10.00` | — | `0.0024` | `0.0024` | `0.0008` | `0.0041` | `0.0023` | `97.40%` | `100.0%` | `30.2` | `73.5%` |
+| **Our Pure-4b Unweighted `RS-LRFU`** (0-ULP, no pinning) | `10.00` | — | `0.0026` | `0.0020` | `0.0011` | `0.0044` | `0.0027` | **`97.95%`** | `100.0%` | `29.8` | `73.5%` |
 
 - **Key Takeaways:**
-  1. **Grand Canonical Dynamic-$k$ (`avg k = 9.25`) strictly dominates both Fixed $k=10$ and Static $k=9$:** it achieved the **lowest KLD of all `2D-Abs8` runs (`0.0084`, `-9.7%` vs Fixed `k=10`, `-40.4%` vs Static `k=9`, `-54%` on CJK vs Static `k=9`)** while running **`+1.1` to `+1.7 tok/s` faster** than Fixed `k=10` PI-PSR by dropping cold tail padding experts instead of polluting VRAM!
-  2. **Unweighted `RS-LRFU` + `2D-Abs8` beats HYPREX Early-Layer Pinning:** pinning early high-entropy layers `L0–L2` in `2D-Abs8` degraded both KL (`0.0087 → 0.0090`) and Top-1 (`96.62% → 95.58%`); in 0-ULP Pure-4b, early pinning was a wash (`-0.55%` Top-1, `+0.4 tok/s`), and omitting eviction requantization sacrificed **`-8.7 tok/s` (`-22%`)** due to `~43%` fewer VRAM slots (`73.5%` vs `79.0%` VRAM hit rate).
+  1. **Anderson Localization IPR + PI-Frozen Online Barostat (`k* = 8.8`) wins the Pareto crown:** matches Fixed `k = 10` KL (`0.0094` vs `0.0093`) with **higher Top-1 (`96.62%` vs `96.10%`)** and **`+2.2 tok/s` faster decode (`40.0` vs `37.8 tok/s`)**, while beating Static `k = 9` by **`-33.3%` lower KL (`-48%` on CJK!)**, **`+1.82%` higher Top-1**, and faster speed using *fewer* active experts (`8.79` vs `9.00`) — and locks $\bar{k}$ across all 4 domains within a **`0.03`** spread (`8.78–8.81`)!
+  2. **28-Layer Empirical KL Probe (`--probe-layer-kl`) reveals Inverted Sensitivity:** On NemoChonk-95B, dropping 2 tail experts hurts **`moe[18]` (`L45` phase jump, `1.32×`)** and **`moe[27]` (`L66`, `1.44×`)** nearly `2×` more than the Regime I valley (`moe[5]` `L16 = 0.75×`). IPR automatically allocates `9.4–10.0` experts to early (`L5–L14`) & loud deep (`L45–L66`) layers while dropping localized middle layers (`L16, L21, L25, L36`) to `4.5–7.2` experts!
+  3. **Unweighted `RS-LRFU` + `2D-Abs8` beats HYPREX Early-Layer Pinning:** pinning early high-entropy layers `L0–L2` in `2D-Abs8` degraded Top-1 (`96.62% → 95.58%`) and speed (`40.0 → 37.0 tok/s`), while omitting eviction requantization (0-ULP Pure-4b) cost **`-9.8 tok/s` (`-24.5%`)**.
 
 ---
 

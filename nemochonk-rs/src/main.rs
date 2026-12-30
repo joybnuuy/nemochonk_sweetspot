@@ -15,7 +15,7 @@ mod vision;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use expert_cache::E8pPolicy;
+use expert_cache::{E8pPolicy, GcMode};
 use loader::SweetSpotPack;
 use model::{EngineConfig, NemoChonkEngine, PrefixMode, SamplingParams};
 use std::collections::HashMap;
@@ -84,6 +84,9 @@ struct CommonArgs {
     /// Explicitly enable Grand Canonical alpha-statistics dynamic-k routing (default ON; kept for backwards compatibility)
     #[arg(long)]
     gc_routing: bool,
+    /// Dynamic-k routing mode: "waterfill" (default S^767 spherical water-filling w_L*p_i^2*k_IPR >= lam), "ipr" (Anderson IPR), or "alpha" (log-energy alpha-stats)
+    #[arg(long, default_value = "waterfill")]
+    gc_mode: String,
     /// Grand Canonical relative occupancy cutoff gamma (default 0.12 -> avg k~9.25, beats fixed k=10 on both KL & speed!)
     #[arg(long, default_value_t = 0.12)]
     gc_gamma: f32,
@@ -96,6 +99,21 @@ struct CommonArgs {
     /// Grand Canonical surviving-weight renormalization exponent (0.0=unnormalized, 0.5=soft blend, 1.0=full renorm)
     #[arg(long, default_value_t = 0.5)]
     gc_renorm_exp: f32,
+    /// Rate-Distortion Water-Filling floor lambda (drop expert iff w_L * p_i^2 * k_IPR < lambda; default 0.015 equilibrium at k*=8.8)
+    #[arg(long, default_value_t = 0.015)]
+    gc_lambda: f32,
+    /// IPR safety factor c (for --gc-mode ipr: scale on k_IPR; for --gc-mode waterfill: optional IPR floor factor, default 0.0)
+    #[arg(long, default_value_t = 0.0)]
+    gc_ipr_c: f32,
+    /// Online Dual-Ascent Barostat target average k (0.0=off; default 8.8 locks <k> across Code/Math/Multi/CJK with 0.05 spread!)
+    #[arg(long, default_value_t = 8.8)]
+    gc_target_k: f32,
+    /// Online Barostat dual-ascent step size eta (default 0.04; frozen automatically during Jaccard PI dampener events)
+    #[arg(long, default_value_t = 0.04)]
+    gc_barostat_eta: f32,
+    /// Per-layer sensitivity weights w_L: "expnorm" (automatic from exp_norm^0.35), "uniform", "descending", or 28-float CSV
+    #[arg(long, default_value = "expnorm")]
+    gc_layer_weights: String,
     /// Experimental HYPREX comparison: pin early MoE layers `0..N` in 4-bit VRAM (0 = off / unweighted RS-LRFU)
     #[arg(long, default_value_t = 0)]
     pin_early_layers: usize,
@@ -177,10 +195,16 @@ impl CommonArgs {
             psr_delta_max: self.psr_delta_max,
             pi_dampener_enabled: !self.no_pi_dampener,
             gc_routing: if self.no_gc_routing { false } else { true || self.gc_routing },
+            gc_mode: GcMode::from_str(&self.gc_mode),
             gc_gamma: self.gc_gamma,
             gc_alpha: self.gc_alpha,
             gc_beta: self.gc_beta,
             gc_renorm_exp: self.gc_renorm_exp,
+            gc_lambda: self.gc_lambda,
+            gc_ipr_c: self.gc_ipr_c,
+            gc_target_k: self.gc_target_k,
+            gc_barostat_eta: self.gc_barostat_eta,
+            gc_layer_weights: self.gc_layer_weights.clone(),
             pin_early_layers: self.pin_early_layers,
             lookahead: self.lookahead,
             mtp_draft_k: self.mtp_k,
@@ -298,6 +322,9 @@ enum Command {
         save_kl_ref: Option<PathBuf>,
         #[arg(long)]
         eval_kl_ref: Option<PathBuf>,
+        /// Run 28-layer empirical sensitivity probe (drops 2 tail experts per layer individually against --eval-kl-ref)
+        #[arg(long)]
+        probe_layer_kl: bool,
         #[arg(long, default_value_t = 96)]
         kl_steps: usize,
         #[arg(long)]
@@ -661,6 +688,7 @@ fn main() -> Result<()> {
             trace_out,
             save_kl_ref,
             eval_kl_ref,
+            probe_layer_kl,
             kl_steps,
             skip_turns,
         } => {
@@ -677,10 +705,29 @@ fn main() -> Result<()> {
                 engine.save_kl_reference(&prompt_ids, kl_steps, p)?;
                 println!("[BenchLong] Saved {} exact KL reference steps to {} in {:.2}s", kl_steps, p.display(), t0.elapsed().as_secs_f64());
             }
+            if probe_layer_kl {
+                let ref_p = eval_kl_ref
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("--probe-layer-kl requires --eval-kl-ref <path>"))?;
+                let t0 = std::time::Instant::now();
+                let sens = engine.probe_layer_sensitivity(&prompt_ids, ref_p)?;
+                let mean_kl = sens.iter().map(|x| x.1).sum::<f64>() / sens.len().max(1) as f64;
+                let csv: Vec<String> = sens
+                    .iter()
+                    .map(|x| format!("{:.4}", (x.1 / mean_kl.max(1e-9)).max(0.05)))
+                    .collect();
+                println!("[LayerProbe] Done in {:.1}s | Normalized w_L CSV: {}", t0.elapsed().as_secs_f64(), csv.join(","));
+                if skip_turns {
+                    return Ok(());
+                }
+            }
             if let Some(ref p) = eval_kl_ref {
                 let t0 = std::time::Instant::now();
                 let res = engine.eval_kl_reference(&prompt_ids, p)?;
                 println!("[BenchLong] KL-EVAL ({:.2}s): {}", t0.elapsed().as_secs_f64(), res);
+                let per_l = engine.expert_cache.per_layer_avg_k();
+                let l_str: Vec<String> = per_l.iter().map(|v| format!("{:.1}", v)).collect();
+                println!("[BenchLong] Per-Layer avg k: [{}]", l_str.join(","));
             }
             if skip_turns {
                 return Ok(());
