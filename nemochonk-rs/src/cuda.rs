@@ -373,6 +373,11 @@ pub struct Kernels {
     pub e3flip_decomp_strip: CUfunction,
     pub mxfp8_gemm_tc32_strip: CUfunction,
     pub mxfp8_gemm_prefill_strip: CUfunction,
+    pub wide_read_f32: CUfunction,
+    pub wide_read_rmsnorm_caet: CUfunction,
+    pub caet_router_bias: CUfunction,
+    pub router_topk10_batch_caet: CUfunction,
+    pub router_topk32_batch_caet: CUfunction,
 }
 
 unsafe impl Send for CudaContext {}
@@ -551,6 +556,11 @@ impl CudaContext {
                 "e3flip_decomp_strip_sm120",
                 "mxfp8_gemm_tc32_strip_sm120",
                 "mxfp8_gemm_prefill_strip_sm120",
+                "wide_read_f32_sm120",
+                "wide_read_rmsnorm_caet_sm120",
+                "caet_router_bias_sm120",
+                "router_topk10_batch_caet_sm120",
+                "router_topk32_batch_caet_sm120",
             ];
 
             let mut funcs = HashMap::new();
@@ -678,6 +688,11 @@ impl CudaContext {
                 e3flip_decomp_strip: funcs["e3flip_decomp_strip_sm120"],
                 mxfp8_gemm_tc32_strip: funcs["mxfp8_gemm_tc32_strip_sm120"],
                 mxfp8_gemm_prefill_strip: funcs["mxfp8_gemm_prefill_strip_sm120"],
+                wide_read_f32: funcs["wide_read_f32_sm120"],
+                wide_read_rmsnorm_caet: funcs["wide_read_rmsnorm_caet_sm120"],
+                caet_router_bias: funcs["caet_router_bias_sm120"],
+                router_topk10_batch_caet: funcs["router_topk10_batch_caet_sm120"],
+                router_topk32_batch_caet: funcs["router_topk32_batch_caet_sm120"],
             };
 
             Ok(Arc::new(Self {

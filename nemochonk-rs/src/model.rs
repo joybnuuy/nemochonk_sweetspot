@@ -1,5 +1,8 @@
 //! Pure-Rust + Blackwell SM120 CUDA 72-sublayer NemoChonk-Nano-95B runtime.
 
+use crate::caet::{
+    encode_bytes_b64, encode_f32_b64, CaetKnobs, CaetKnobsPatch, RuntimeCaetController,
+};
 use crate::control_vector::{parse_layer_range, RuntimeControlVector, SteerMode};
 use crate::cuda::{CUdeviceptr, CudaContext, CudaGraphExec, DeviceBuf, PinnedBuf};
 use crate::expert_cache::{E8pPolicy, GcMode, TieredExpertCache};
@@ -100,6 +103,8 @@ pub struct EngineConfig {
     pub control_vector_scale: f32,              // Scalar steering knob (0.0 = bypassed, 1.0 = full)
     pub control_vector_layers: Option<String>,  // Optional inclusive block range e.g. "12:34"
     pub control_vector_threshold: Option<f32>,  // Optional cosine diode gate tau_c override (-1e9 = unconditional)
+    pub caet_bank: Option<PathBuf>,             // Optional C.A.E.T. Meta-Expert Bank (.caet.json)
+    pub caet_knobs: CaetKnobs,                  // Initial C.A.E.T. 4-knob settings (alpha_C, alpha_A, alpha_E, alpha_T)
 }
 
 impl Default for EngineConfig {
@@ -159,6 +164,8 @@ impl Default for EngineConfig {
             control_vector_scale: 1.0,
             control_vector_layers: None,
             control_vector_threshold: None,
+            caet_bank: None,
+            caet_knobs: CaetKnobs::default(),
         }
     }
 }
@@ -1698,6 +1705,77 @@ impl Drop for HudPhaseGuard {
     }
 }
 
+/// Request payload for `POST /v1/probe` (offline C.A.E.T. telemetry, causal expert attribution,
+/// forced-choice logprobs, and KL/perplexity coherence monitoring).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ProbeRequest {
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub capture_blocks: Vec<usize>,
+    #[serde(default)]
+    pub capture_hidden: bool,
+    #[serde(default)]
+    pub capture_experts: bool,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub continuation: Option<String>,
+    #[serde(default = "default_probe_topk")]
+    pub top_k: usize,
+    #[serde(default)]
+    pub taint_provenance: Option<f32>,
+}
+
+fn default_probe_topk() -> usize { 64 }
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ProbeTopToken {
+    pub id: u32,
+    pub text: String,
+    pub logit: f32,
+    pub logprob: f32,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ProbeChoiceScore {
+    pub choice: String,
+    pub token_ids: Vec<u32>,
+    pub total_logprob: f32,
+    pub mean_logprob: f32,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ProbeExpertLayer {
+    pub block_idx: usize,
+    pub layer_idx: u16,
+    pub chosen_ids: Vec<u16>,
+    pub weights: Vec<f32>,
+    /// Base64-encoded `(10, 768)` little-endian `f16` per-expert weighted output vectors (`ws.moe_partial`).
+    pub outputs_768_f16_b64: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ProbeResponse {
+    pub prompt_tokens: usize,
+    pub top_tokens: Vec<ProbeTopToken>,
+    pub choices: Vec<ProbeChoiceScore>,
+    pub continuation_tokens: usize,
+    pub continuation_nll: Option<f32>,
+    pub continuation_ppl: Option<f32>,
+    pub hidden_f32_b64: HashMap<String, String>,
+    pub experts: Vec<ProbeExpertLayer>,
+    pub elapsed_ms: f64,
+}
+
+struct ProbeSink {
+    blocks: std::collections::HashSet<usize>,
+    capture_hidden: bool,
+    capture_experts: bool,
+    hidden: HashMap<String, String>,
+    experts: Vec<ProbeExpertLayer>,
+}
+
 pub struct NemoChonkEngine {
     pub ctx: Arc<CudaContext>,
     pub hud: Arc<HudMetrics>,
@@ -1720,6 +1798,9 @@ pub struct NemoChonkEngine {
     kv_swap: Arc<KvSwapPool>,
     dsa_ram_stage: Option<DsaRamStaging>, // Lazy 2-stage coarse->fine RAM k_idx staging (>256K only!)
     pub control_vec: Option<RuntimeControlVector>, // Optional runtime activation steering vector (CUDA-Graph safe!)
+    pub caet: Option<RuntimeCaetController>,       // Optional C.A.E.T. 4-knob Meta-Expert controller (CUDA-Graph safe!)
+    caet_prompt_prov: Vec<f32>,                    // Per-token prompt provenance priors for active prefill
+    probe_sink: Option<ProbeSink>,                 // Ephemeral telemetry capture sink during /v1/probe only
     pub vision_spec: Option<VisionSpec>,           // On-demand streaming vision encoder handle (0 MB idle VRAM!)
     pub kv_backup: KvBackupStore,                  // Multi-slot NVMe KV+GDP stash (subagent + 10m + pre-unload!)
     pub kv_dirty: bool,
@@ -2242,6 +2323,26 @@ impl NemoChonkEngine {
             None
         };
 
+        let caet = if let Some(ref bank_path) = cfg.caet_bank {
+            let c = RuntimeCaetController::load(&ctx, bank_path, blocks.len(), cfg.caet_knobs)?;
+            if verbose {
+                println!(
+                    "[nemochonk-rs] C.A.E.T. Meta-Expert Bank: {} ({}/{} blocks, {} router-biased MoE blocks | C={:+.2} A={:+.2} E={:+.2} T={:+.2})",
+                    c.path.display(),
+                    c.active_block_count(),
+                    c.num_blocks,
+                    c.router_block_count(),
+                    c.knobs.alpha_c,
+                    c.knobs.alpha_a,
+                    c.knobs.alpha_e,
+                    c.knobs.alpha_t,
+                );
+            }
+            Some(c)
+        } else {
+            None
+        };
+
         if verbose {
             if let Some(ref vs) = vision_spec {
                 println!(
@@ -2293,6 +2394,9 @@ impl NemoChonkEngine {
             kv_swap,
             dsa_ram_stage: None,
             control_vec,
+            caet,
+            caet_prompt_prov: Vec::new(),
+            probe_sink: None,
             vision_spec,
             kv_backup,
             kv_dirty: false,
@@ -2403,6 +2507,290 @@ impl NemoChonkEngine {
             self.kv_tokens.clear();
             self.kv_img_sigs.clear();
         }
+    }
+
+    /// Load (or hot-swap) a calibrated C.A.E.T. Meta-Expert Bank (`.caet.json`) onto GPU.
+    pub fn load_caet_bank(&mut self, path: &Path, knobs: CaetKnobs) -> Result<()> {
+        let ctrl = RuntimeCaetController::load(&self.ctx, path, self.blocks.len(), knobs)?;
+        self.caet = Some(ctrl);
+        self.graphs.dec_router.clear();
+        self.graphs.dec_body.clear();
+        self.graphs.dec_moe_post.clear();
+        self.graphs.ver_router.clear();
+        self.graphs.ver_body.clear();
+        self.graphs.ver_moe_epi.clear();
+        self.prefill_ckpts.clear();
+        self.kv_tokens.clear();
+        self.kv_img_sigs.clear();
+        Ok(())
+    }
+
+    /// Update live C.A.E.T. knobs (`alpha_c/a/e/t`, taint gains, gate floor, actuator toggles)
+    /// WITHOUT invalidating CUDA Graphs!
+    pub fn set_caet_knobs(&mut self, patch: &CaetKnobsPatch) -> Result<bool> {
+        let Some(ref mut caet) = self.caet else {
+            return Ok(false);
+        };
+        let changed = caet.update_knobs(patch, self.ctx.compute_stream)?;
+        self.ctx.sync_compute()?;
+        if changed {
+            self.prefill_ckpts.clear();
+            self.kv_tokens.clear();
+            self.kv_img_sigs.clear();
+        }
+        Ok(true)
+    }
+
+    pub fn clear_caet_bank(&mut self) {
+        if self.caet.take().is_some() {
+            self.caet_prompt_prov.clear();
+            self.graphs.dec_router.clear();
+            self.graphs.dec_body.clear();
+            self.graphs.dec_moe_post.clear();
+            self.graphs.ver_router.clear();
+            self.graphs.ver_body.clear();
+            self.graphs.ver_moe_epi.clear();
+            self.prefill_ckpts.clear();
+            self.kv_tokens.clear();
+            self.kv_img_sigs.clear();
+        }
+    }
+
+    /// Prepare per-token provenance taint priors for a chat prompt before generation.
+    pub fn prepare_caet_provenance(
+        &mut self,
+        prompt_text: &str,
+        num_tokens: usize,
+        system_char_end: usize,
+        user_text_concat: &str,
+    ) {
+        if let Some(ref mut caet) = self.caet {
+            self.caet_prompt_prov = caet.provenance.prepare_prompt_provenance(
+                prompt_text,
+                num_tokens,
+                system_char_end,
+                user_text_concat,
+            );
+            let _ = caet.reset_telemetry(self.ctx.compute_stream);
+        } else {
+            self.caet_prompt_prov.clear();
+        }
+    }
+
+    #[inline]
+    fn upload_caet_chunk_prov(&mut self, abs_offset: usize, len: usize) {
+        if let Some(ref mut caet) = self.caet {
+            if self.caet_prompt_prov.is_empty() {
+                let _ = caet.upload_single_provenance(0.0, self.ctx.compute_stream);
+            } else {
+                let mut slice = vec![0.0f32; len];
+                for i in 0..len {
+                    let idx = abs_offset + i;
+                    if idx < self.caet_prompt_prov.len() {
+                        slice[i] = self.caet_prompt_prov[idx];
+                    }
+                }
+                let _ = caet.upload_provenance(&slice, self.ctx.compute_stream);
+            }
+        }
+    }
+
+    #[inline]
+    fn caet_on_decode_token(&mut self, piece: &str) {
+        if let Some(ref mut caet) = self.caet {
+            let p = caet.provenance.on_decode_token(piece);
+            let _ = caet.upload_single_provenance(p, self.ctx.compute_stream);
+        }
+    }
+
+    /// Run a single-pass telemetry, causal MoE expert attribution, forced-choice logprob,
+    /// and/or continuation perplexity probe without polluting any existing KV session.
+    pub fn probe_prompt(&mut self, req: &ProbeRequest) -> Result<ProbeResponse> {
+        let prompt_ids = self.tokenizer.encode(&req.prompt, true, true);
+        self.probe_token_ids(&prompt_ids, req)
+    }
+
+    pub fn probe_token_ids(&mut self, prompt_ids: &[u32], req: &ProbeRequest) -> Result<ProbeResponse> {
+        let t0 = Instant::now();
+        if prompt_ids.is_empty() {
+            anyhow::bail!("Probe prompt tokenized to 0 tokens");
+        }
+        self.reset_state()?;
+        if let Some(ref mut caet) = self.caet {
+            let prov = req.taint_provenance.unwrap_or_else(|| {
+                crate::caet::ProvenanceTracker::detect_untrusted_payload_score(&req.prompt)
+            });
+            let v = vec![prov; prompt_ids.len()];
+            self.caet_prompt_prov = v;
+            let _ = caet.upload_single_provenance(prov, self.ctx.compute_stream);
+        }
+
+        // Default capture blocks: all 28 MoE blocks if unspecified
+        let cap_blocks: std::collections::HashSet<usize> = if req.capture_blocks.is_empty() {
+            (0..self.blocks.len())
+                .filter(|&bi| matches!(self.blocks[bi].ffn, FfnKind::Moe(_)))
+                .collect()
+        } else {
+            req.capture_blocks.iter().copied().collect()
+        };
+
+        // 1. Fast prefill for prompt[..N-1]
+        let n = prompt_ids.len();
+        if n > 1 {
+            let mut offset = 0usize;
+            while offset < n - 1 {
+                let take = (n - 1 - offset).min(MAX_PREFILL_CHUNK);
+                self.upload_caet_chunk_prov(offset, take);
+                self.forward_chunk(&prompt_ids[offset..offset + take], false)?;
+                offset += take;
+            }
+            self.kv_tokens.extend_from_slice(&prompt_ids[..n - 1]);
+        }
+
+        // 2. Last token with is_decode=true and active ProbeSink (captures exact hidden + 10x768 moe_partial!)
+        if req.capture_hidden || req.capture_experts {
+            self.probe_sink = Some(ProbeSink {
+                blocks: cap_blocks,
+                capture_hidden: req.capture_hidden,
+                capture_experts: req.capture_experts,
+                hidden: HashMap::new(),
+                experts: Vec::new(),
+            });
+        }
+        self.upload_caet_chunk_prov(n - 1, 1);
+        let last_res = self.forward_chunk(&prompt_ids[n - 1..n], true);
+        let sink_out = self.probe_sink.take();
+        last_res?;
+        self.kv_tokens.push(prompt_ids[n - 1]);
+
+        // 3. Exact 131K-vocab log_softmax on CPU (<0.5 ms)
+        let read_logprobs = |engine: &mut Self| -> Result<(Vec<f32>, Vec<f32>)> {
+            engine.ctx.sync_compute()?;
+            engine.ws.logits_bf16.copy_to_host(unsafe {
+                std::slice::from_raw_parts_mut(engine.host_logits_bf16.as_mut_ptr() as *mut u8, VOCAB_SIZE * 2)
+            })?;
+            let mut raw = vec![0.0f32; VOCAB_SIZE];
+            let mut max_v = f32::NEG_INFINITY;
+            for i in 0..VOCAB_SIZE {
+                let v = f32::from_bits((engine.host_logits_bf16[i] as u32) << 16);
+                raw[i] = v;
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            let mut sum_e = 0.0f64;
+            for &v in &raw {
+                sum_e += ((v - max_v) as f64).exp();
+            }
+            let lse = max_v + (sum_e.ln() as f32);
+            let mut lps = vec![0.0f32; VOCAB_SIZE];
+            for i in 0..VOCAB_SIZE {
+                lps[i] = raw[i] - lse;
+            }
+            Ok((raw, lps))
+        };
+
+        let (raw0, lps0) = read_logprobs(self)?;
+        let top_k = req.top_k.clamp(1, 256);
+        let mut idx_vals: Vec<(f32, u32)> = raw0
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i as u32))
+            .collect();
+        idx_vals.select_nth_unstable_by(top_k, |a, b| b.0.total_cmp(&a.0));
+        let top_slice = &mut idx_vals[..top_k];
+        top_slice.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let top_tokens: Vec<ProbeTopToken> = top_slice
+            .iter()
+            .map(|&(logit, id)| ProbeTopToken {
+                id,
+                text: self.tokenizer.decode(&[id], false),
+                logit,
+                logprob: lps0[id as usize],
+            })
+            .collect();
+
+        // 4. Score forced-choice options & optional teacher-forced continuation
+        let need_rewind = req
+            .choices
+            .iter()
+            .any(|c| self.tokenizer.encode(c, false, true).len() > 1)
+            || req.continuation.as_ref().map_or(false, |s| !s.is_empty());
+        let ckpt_idx = if need_rewind {
+            let _ = self.save_prefix_checkpoint();
+            self.prefill_ckpts.len().checked_sub(1)
+        } else {
+            None
+        };
+
+        let mut choice_scores = Vec::with_capacity(req.choices.len());
+        for ch in &req.choices {
+            let cids = self.tokenizer.encode(ch, false, true);
+            if cids.is_empty() {
+                continue;
+            }
+            let mut tot_lp = lps0[cids[0] as usize];
+            if cids.len() > 1 {
+                if let Some(ci) = ckpt_idx {
+                    let _ = self.restore_prefix_checkpoint(ci);
+                }
+                for step in 0..cids.len() - 1 {
+                    self.forward_chunk(&[cids[step]], true)?;
+                    self.kv_tokens.push(cids[step]);
+                    let (_, lps_step) = read_logprobs(self)?;
+                    tot_lp += lps_step[cids[step + 1] as usize];
+                }
+            }
+            choice_scores.push(ProbeChoiceScore {
+                choice: ch.clone(),
+                mean_logprob: tot_lp / (cids.len() as f32),
+                total_logprob: tot_lp,
+                token_ids: cids,
+            });
+        }
+
+        let mut cont_tokens = 0usize;
+        let mut cont_nll = None;
+        let mut cont_ppl = None;
+        if let Some(ref cont) = req.continuation {
+            let cids = self.tokenizer.encode(cont, false, true);
+            if !cids.is_empty() {
+                if let Some(ci) = ckpt_idx {
+                    let _ = self.restore_prefix_checkpoint(ci);
+                }
+                let mut sum_lp = lps0[cids[0] as usize] as f64;
+                let cap_len = cids.len().min(64);
+                for step in 0..cap_len - 1 {
+                    self.forward_chunk(&[cids[step]], true)?;
+                    self.kv_tokens.push(cids[step]);
+                    let (_, lps_step) = read_logprobs(self)?;
+                    sum_lp += lps_step[cids[step + 1] as usize] as f64;
+                }
+                let nll = (-sum_lp / (cap_len as f64)) as f32;
+                cont_tokens = cap_len;
+                cont_nll = Some(nll);
+                cont_ppl = Some(nll.min(20.0).exp());
+            }
+        }
+
+        // Leave engine state clean so /v1/probe never pollutes subsequent chat requests
+        self.reset_state()?;
+        let (hidden_f32_b64, experts) = match sink_out {
+            Some(s) => (s.hidden, s.experts),
+            None => (HashMap::new(), Vec::new()),
+        };
+
+        Ok(ProbeResponse {
+            prompt_tokens: n,
+            top_tokens,
+            choices: choice_scores,
+            continuation_tokens: cont_tokens,
+            continuation_nll: cont_nll,
+            continuation_ppl: cont_ppl,
+            hidden_f32_b64,
+            experts,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
     #[inline]
@@ -3273,9 +3661,25 @@ impl NemoChonkEngine {
         };
         self.launch_wide_read_blk(bi, &moe.sc_read_logit, &moe.sc_pre_norm, self.ws.routed_in.ptr, 1)?;
         self.launch_mxfp8(self.ws.routed_in.ptr, &moe.w_gate_down, self.ws.moe_gd.ptr, 1, false)?;
+        let mut rb_p = moe.router_bias.ptr;
+        if let Some(ref caet) = self.caet {
+            if bi < caet.num_blocks && caet.has_router_delta[bi] {
+                let mut base_p = moe.router_bias.ptr;
+                let mut del_p = caet.router_delta_ptr(bi);
+                let mut eff_p = caet.d_tok_eff_router.ptr;
+                let mut out_p = caet.d_router_bias_tmp.ptr;
+                let mut bargs: [*mut c_void; 4] = [
+                    &mut base_p as *mut _ as *mut c_void,
+                    &mut del_p as *mut _ as *mut c_void,
+                    &mut eff_p as *mut _ as *mut c_void,
+                    &mut out_p as *mut _ as *mut c_void,
+                ];
+                unsafe { self.ctx.launch(self.ctx.k.caet_router_bias, (1, 1, 1), (512, 1, 1), 0, st, &mut bargs)?; }
+                rb_p = caet.d_router_bias_tmp.ptr;
+            }
+        }
         let f_rt = self.ctx.k.router_topk32;
         let mut gd_p = self.ws.moe_gd.ptr;
-        let mut rb_p = moe.router_bias.ptr;
         let mut oi_p = self.ws.d_router_pkt.byte_ptr(0);
         let mut os_p = self.ws.d_router_pkt.byte_ptr(128);
         let mut og_p = self.ws.d_router_pkt.byte_ptr(256);
@@ -3508,14 +3912,40 @@ impl NemoChonkEngine {
         let mut oi_p = self.ws.d_ver_r_pkt.byte_ptr(0);
         let mut os_p = self.ws.d_ver_r_pkt.byte_ptr(t * 128);
         let mut og_p = self.ws.d_ver_r_pkt.byte_ptr(t * 256);
-        let mut args: [*mut c_void; 5] = [
-            &mut gd_p as *mut _ as *mut c_void,
-            &mut rb_p as *mut _ as *mut c_void,
-            &mut oi_p as *mut _ as *mut c_void,
-            &mut os_p as *mut _ as *mut c_void,
-            &mut og_p as *mut _ as *mut c_void,
-        ];
-        unsafe { self.ctx.launch(self.ctx.k.router_topk32_batch, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+        if let Some(ref caet) = self.caet {
+            if bi < caet.num_blocks && caet.has_router_delta[bi] {
+                let mut del_p = caet.router_delta_ptr(bi);
+                let mut eff_p = caet.d_tok_eff_router.ptr;
+                let mut args: [*mut c_void; 7] = [
+                    &mut gd_p as *mut _ as *mut c_void,
+                    &mut rb_p as *mut _ as *mut c_void,
+                    &mut del_p as *mut _ as *mut c_void,
+                    &mut eff_p as *mut _ as *mut c_void,
+                    &mut oi_p as *mut _ as *mut c_void,
+                    &mut os_p as *mut _ as *mut c_void,
+                    &mut og_p as *mut _ as *mut c_void,
+                ];
+                unsafe { self.ctx.launch(self.ctx.k.router_topk32_batch_caet, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+            } else {
+                let mut args: [*mut c_void; 5] = [
+                    &mut gd_p as *mut _ as *mut c_void,
+                    &mut rb_p as *mut _ as *mut c_void,
+                    &mut oi_p as *mut _ as *mut c_void,
+                    &mut os_p as *mut _ as *mut c_void,
+                    &mut og_p as *mut _ as *mut c_void,
+                ];
+                unsafe { self.ctx.launch(self.ctx.k.router_topk32_batch, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+            }
+        } else {
+            let mut args: [*mut c_void; 5] = [
+                &mut gd_p as *mut _ as *mut c_void,
+                &mut rb_p as *mut _ as *mut c_void,
+                &mut oi_p as *mut _ as *mut c_void,
+                &mut os_p as *mut _ as *mut c_void,
+                &mut og_p as *mut _ as *mut c_void,
+            ];
+            unsafe { self.ctx.launch(self.ctx.k.router_topk32_batch, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+        }
 
         let la_off = t * 384;
         let la2_off = la_off + t * 128;
@@ -4418,6 +4848,38 @@ impl NemoChonkEngine {
         out: CUdeviceptr,
         t: usize,
     ) -> Result<()> {
+        if let Some(ref caet) = self.caet {
+            if bi < caet.num_blocks && caet.active_blocks[bi] {
+                let f = self.ctx.k.wide_read_rmsnorm_caet;
+                let mut s_p = self.ws.streams.ptr;
+                let mut r_p = read_logit.ptr;
+                let mut n_p = norm_w.ptr;
+                let mut sw_p = caet.sensor_ptr(bi);
+                let mut au_p = caet.act_ptr(bi);
+                let mut pm_p = caet.params_ptr(bi);
+                let mut pv_p = caet.d_tok_prov.ptr;
+                let mut ef_p = caet.d_tok_eff_router.ptr;
+                let mut tl_p = caet.d_gate_telemetry.ptr;
+                let mut o_p = out;
+                let mut d_i = DIM as i32;
+                let mut args: [*mut c_void; 11] = [
+                    &mut s_p as *mut _ as *mut c_void,
+                    &mut r_p as *mut _ as *mut c_void,
+                    &mut n_p as *mut _ as *mut c_void,
+                    &mut sw_p as *mut _ as *mut c_void,
+                    &mut au_p as *mut _ as *mut c_void,
+                    &mut pm_p as *mut _ as *mut c_void,
+                    &mut pv_p as *mut _ as *mut c_void,
+                    &mut ef_p as *mut _ as *mut c_void,
+                    &mut tl_p as *mut _ as *mut c_void,
+                    &mut o_p as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                ];
+                return unsafe {
+                    self.ctx.launch(f, (t as u32, 1, 1), (256, 1, 1), 0, self.ctx.compute_stream, &mut args)
+                };
+            }
+        }
         if let Some(ref cv) = self.control_vec {
             if cv.mode == SteerMode::Project && bi < cv.num_blocks && cv.has_block[bi] && cv.proj_rank_per_block[bi] > 0 {
                 let f = self.ctx.k.wide_read_rmsnorm_project;
@@ -4585,6 +5047,39 @@ impl NemoChonkEngine {
                 FfnKind::Moe(moe) => Some(moe.layer_idx),
                 _ => None,
             };
+            if let Some(ref sink) = self.probe_sink {
+                if is_decode && t == 1 && sink.capture_hidden && sink.blocks.contains(&bi) {
+                    let rl_ptr = match &self.blocks[bi].ffn {
+                        FfnKind::Moe(m) => Some(m.sc_read_logit.ptr),
+                        FfnKind::Dense(d) => Some(d.conn.read_logit.ptr),
+                        FfnKind::None => match &self.blocks[bi].mixer {
+                            MixerKind::Gdp(g) => Some(g.conn.read_logit.ptr),
+                            MixerKind::Mqa(m) => Some(m.conn.read_logit.ptr),
+                            MixerKind::None => None,
+                        },
+                    };
+                    if let Some(mut r_p) = rl_ptr {
+                        let mut s_p = self.ws.streams.ptr;
+                        let mut o_p = self.ws.dense_h.ptr;
+                        let mut d_i = DIM as i32;
+                        let mut args: [*mut c_void; 4] = [
+                            &mut s_p as *mut _ as *mut c_void,
+                            &mut r_p as *mut _ as *mut c_void,
+                            &mut o_p as *mut _ as *mut c_void,
+                            &mut d_i as *mut _ as *mut c_void,
+                        ];
+                        unsafe { self.ctx.launch(self.ctx.k.wide_read_f32, (1, 1, 1), (256, 1, 1), 0, st, &mut args)?; }
+                        self.ctx.sync_compute()?;
+                        let mut h_vec = vec![0.0f32; DIM];
+                        self.ws.dense_h.copy_to_host(unsafe {
+                            std::slice::from_raw_parts_mut(h_vec.as_mut_ptr() as *mut u8, DIM * 4)
+                        })?;
+                        if let Some(ref mut sink_mut) = self.probe_sink {
+                            sink_mut.hidden.insert(bi.to_string(), encode_f32_b64(&h_vec));
+                        }
+                    }
+                }
+            }
             if let Some(moe_layer_idx) = moe_layer_idx_opt {
                 if is_decode && t == 1 {
                     let t_rt = if do_prof { Some(Instant::now()) } else { None };
@@ -4712,7 +5207,40 @@ impl NemoChonkEngine {
                     self.profile.mixer_ms += t0.elapsed().as_secs_f64() * 1000.0;
                 }
 
-                if let Some(moe_layer_idx) = moe_layer_idx_opt {
+                if let Some(ref sink) = self.probe_sink {
+                if is_decode && t == 1 && sink.capture_hidden && sink.blocks.contains(&bi) {
+                    let rl_ptr = match &self.blocks[bi].ffn {
+                        FfnKind::Moe(m) => Some(m.sc_read_logit.ptr),
+                        FfnKind::Dense(d) => Some(d.conn.read_logit.ptr),
+                        FfnKind::None => match &self.blocks[bi].mixer {
+                            MixerKind::Gdp(g) => Some(g.conn.read_logit.ptr),
+                            MixerKind::Mqa(m) => Some(m.conn.read_logit.ptr),
+                            MixerKind::None => None,
+                        },
+                    };
+                    if let Some(mut r_p) = rl_ptr {
+                        let mut s_p = self.ws.streams.ptr;
+                        let mut o_p = self.ws.dense_h.ptr;
+                        let mut d_i = DIM as i32;
+                        let mut args: [*mut c_void; 4] = [
+                            &mut s_p as *mut _ as *mut c_void,
+                            &mut r_p as *mut _ as *mut c_void,
+                            &mut o_p as *mut _ as *mut c_void,
+                            &mut d_i as *mut _ as *mut c_void,
+                        ];
+                        unsafe { self.ctx.launch(self.ctx.k.wide_read_f32, (1, 1, 1), (256, 1, 1), 0, st, &mut args)?; }
+                        self.ctx.sync_compute()?;
+                        let mut h_vec = vec![0.0f32; DIM];
+                        self.ws.dense_h.copy_to_host(unsafe {
+                            std::slice::from_raw_parts_mut(h_vec.as_mut_ptr() as *mut u8, DIM * 4)
+                        })?;
+                        if let Some(ref mut sink_mut) = self.probe_sink {
+                            sink_mut.hidden.insert(bi.to_string(), encode_f32_b64(&h_vec));
+                        }
+                    }
+                }
+            }
+            if let Some(moe_layer_idx) = moe_layer_idx_opt {
                     let t_ffn = if do_prof { Some(Instant::now()) } else { None };
                     let (eids, ws) = dec_chosen.unwrap();
                     let prev_misses = self.expert_cache.stats.nvme_misses + self.expert_cache.stats.ram_hits;
@@ -4758,6 +5286,28 @@ impl NemoChonkEngine {
                         }
                     } else {
                         self.record_dec_moe_post(bi)?;
+                    }
+                    if let Some(ref sink) = self.probe_sink {
+                        if sink.capture_experts && sink.blocks.contains(&bi) {
+                            self.ctx.sync_compute()?;
+                            let mut part_f32 = vec![0.0f32; 10 * 768];
+                            self.ws.moe_partial.copy_to_host(unsafe {
+                                std::slice::from_raw_parts_mut(part_f32.as_mut_ptr() as *mut u8, 10 * 768 * 4)
+                            })?;
+                            let mut part_f16 = Vec::with_capacity(10 * 768 * 2);
+                            for &v in &part_f32 {
+                                part_f16.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                            }
+                            if let Some(ref mut sink_mut) = self.probe_sink {
+                                sink_mut.experts.push(ProbeExpertLayer {
+                                    block_idx: bi,
+                                    layer_idx: moe_layer_idx,
+                                    chosen_ids: eids.to_vec(),
+                                    weights: ws.to_vec(),
+                                    outputs_768_f16_b64: encode_bytes_b64(&part_f16),
+                                });
+                            }
+                        }
                     }
                     if let Some(t0) = t_ffn {
                         self.profile.moe_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -4953,18 +5503,41 @@ impl NemoChonkEngine {
                     } else {
                         // Prefill MoE (PSR strictly OFF!)
                         self.launch_mxfp8(self.ws.routed_in.ptr, &moe.w_gate_down, self.ws.moe_gd.ptr, t, false)?;
-                        let f_rt = self.ctx.k.router_topk10_batch;
                         let mut gd_p = self.ws.moe_gd.ptr;
                         let mut rb_p = moe.router_bias.ptr;
                         let mut oi_p = self.ws.d_pf_ids10.ptr;
                         let mut ow_p = self.ws.d_pf_ws10.ptr;
-                        let mut args: [*mut c_void; 4] = [
-                            &mut gd_p as *mut _ as *mut c_void,
-                            &mut rb_p as *mut _ as *mut c_void,
-                            &mut oi_p as *mut _ as *mut c_void,
-                            &mut ow_p as *mut _ as *mut c_void,
-                        ];
-                        unsafe { self.ctx.launch(f_rt, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                        if let Some(ref caet) = self.caet {
+                            if bi < caet.num_blocks && caet.has_router_delta[bi] {
+                                let mut del_p = caet.router_delta_ptr(bi);
+                                let mut eff_p = caet.d_tok_eff_router.ptr;
+                                let mut args: [*mut c_void; 6] = [
+                                    &mut gd_p as *mut _ as *mut c_void,
+                                    &mut rb_p as *mut _ as *mut c_void,
+                                    &mut del_p as *mut _ as *mut c_void,
+                                    &mut eff_p as *mut _ as *mut c_void,
+                                    &mut oi_p as *mut _ as *mut c_void,
+                                    &mut ow_p as *mut _ as *mut c_void,
+                                ];
+                                unsafe { self.ctx.launch(self.ctx.k.router_topk10_batch_caet, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                            } else {
+                                let mut args: [*mut c_void; 4] = [
+                                    &mut gd_p as *mut _ as *mut c_void,
+                                    &mut rb_p as *mut _ as *mut c_void,
+                                    &mut oi_p as *mut _ as *mut c_void,
+                                    &mut ow_p as *mut _ as *mut c_void,
+                                ];
+                                unsafe { self.ctx.launch(self.ctx.k.router_topk10_batch, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                            }
+                        } else {
+                            let mut args: [*mut c_void; 4] = [
+                                &mut gd_p as *mut _ as *mut c_void,
+                                &mut rb_p as *mut _ as *mut c_void,
+                                &mut oi_p as *mut _ as *mut c_void,
+                                &mut ow_p as *mut _ as *mut c_void,
+                            ];
+                            unsafe { self.ctx.launch(self.ctx.k.router_topk10_batch, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                        }
 
                         let mut h_ids = vec![0i32; t * 10];
                         let mut h_ws = vec![0.0f32; t * 10];
@@ -5121,6 +5694,29 @@ impl NemoChonkEngine {
         }
 
         // 3. Final wide-residual readout + LM head (only on last token t-1!)
+        if let Some(ref sink) = self.probe_sink {
+            if is_decode && t == 1 && sink.capture_hidden {
+                let mut s_p = self.ws.streams.ptr;
+                let mut r_p = self.final_read_logit.ptr;
+                let mut o_p = self.ws.dense_h.ptr;
+                let mut d_i = DIM as i32;
+                let mut args: [*mut c_void; 4] = [
+                    &mut s_p as *mut _ as *mut c_void,
+                    &mut r_p as *mut _ as *mut c_void,
+                    &mut o_p as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                ];
+                unsafe { self.ctx.launch(self.ctx.k.wide_read_f32, (1, 1, 1), (256, 1, 1), 0, st, &mut args)?; }
+                self.ctx.sync_compute()?;
+                let mut h_vec = vec![0.0f32; DIM];
+                self.ws.dense_h.copy_to_host(unsafe {
+                    std::slice::from_raw_parts_mut(h_vec.as_mut_ptr() as *mut u8, DIM * 4)
+                })?;
+                if let Some(ref mut sink_mut) = self.probe_sink {
+                    sink_mut.hidden.insert("final".to_string(), encode_f32_b64(&h_vec));
+                }
+            }
+        }
         let t_lm = if do_prof { Some(Instant::now()) } else { None };
         if is_decode && t == 1 && self.cfg.cuda_graphs {
             if let Some(g) = &self.graphs.dec_lm {
@@ -6432,22 +7028,46 @@ impl NemoChonkEngine {
                     self.launch_control_steer(bi, t)?;
                 }
                 if let Some(mbi) = first_moe {
+                    self.upload_caet_chunk_prov(base_pos + c0, t);
                     if let FfnKind::Moe(moe) = &self.blocks[mbi].ffn {
                         self.launch_wide_read_blk(mbi, &moe.sc_read_logit, &moe.sc_pre_norm, self.ws.routed_in.ptr, t)?;
                         self.launch_mxfp8(self.ws.routed_in.ptr, &moe.w_gate_down, self.ws.moe_gd.ptr, t, false)?;
                         d_z_all.copy_dtod_async(c0 * 1280 * 2, self.ws.moe_gd.ptr, t * 1280 * 2, st)?;
-                        let f_rt = self.ctx.k.router_topk10_batch;
                         let mut gd_p = self.ws.moe_gd.ptr;
                         let mut rb_p = moe.router_bias.ptr;
                         let mut oi_p = self.ws.d_pf_ids10.ptr;
                         let mut ow_p = self.ws.d_pf_ws10.ptr;
-                        let mut args: [*mut c_void; 4] = [
-                            &mut gd_p as *mut _ as *mut c_void,
-                            &mut rb_p as *mut _ as *mut c_void,
-                            &mut oi_p as *mut _ as *mut c_void,
-                            &mut ow_p as *mut _ as *mut c_void,
-                        ];
-                        unsafe { self.ctx.launch(f_rt, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                        if let Some(ref caet) = self.caet {
+                            if mbi < caet.num_blocks && caet.has_router_delta[mbi] {
+                                let mut del_p = caet.router_delta_ptr(mbi);
+                                let mut eff_p = caet.d_tok_eff_router.ptr;
+                                let mut args: [*mut c_void; 6] = [
+                                    &mut gd_p as *mut _ as *mut c_void,
+                                    &mut rb_p as *mut _ as *mut c_void,
+                                    &mut del_p as *mut _ as *mut c_void,
+                                    &mut eff_p as *mut _ as *mut c_void,
+                                    &mut oi_p as *mut _ as *mut c_void,
+                                    &mut ow_p as *mut _ as *mut c_void,
+                                ];
+                                unsafe { self.ctx.launch(self.ctx.k.router_topk10_batch_caet, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                            } else {
+                                let mut args: [*mut c_void; 4] = [
+                                    &mut gd_p as *mut _ as *mut c_void,
+                                    &mut rb_p as *mut _ as *mut c_void,
+                                    &mut oi_p as *mut _ as *mut c_void,
+                                    &mut ow_p as *mut _ as *mut c_void,
+                                ];
+                                unsafe { self.ctx.launch(self.ctx.k.router_topk10_batch, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                            }
+                        } else {
+                            let mut args: [*mut c_void; 4] = [
+                                &mut gd_p as *mut _ as *mut c_void,
+                                &mut rb_p as *mut _ as *mut c_void,
+                                &mut oi_p as *mut _ as *mut c_void,
+                                &mut ow_p as *mut _ as *mut c_void,
+                            ];
+                            unsafe { self.ctx.launch(self.ctx.k.router_topk10_batch, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                        }
                     }
                     self.run_prefill_mixer(mbi, t, base_pos + c0)?;
                     if let FfnKind::Moe(moe) = &self.blocks[mbi].ffn {
@@ -6724,23 +7344,47 @@ impl NemoChonkEngine {
                 }
 
                 if let Some(nbi) = next_moe {
+                    self.upload_caet_chunk_prov(base_pos + c0, t);
                     // Immediately run Pass 1 of `nbi` while `ws.streams` is ALREADY hot in VRAM!
                     if let FfnKind::Moe(moe) = &self.blocks[nbi].ffn {
                         self.launch_wide_read_blk(nbi, &moe.sc_read_logit, &moe.sc_pre_norm, self.ws.routed_in.ptr, t)?;
                         self.launch_mxfp8(self.ws.routed_in.ptr, &moe.w_gate_down, self.ws.moe_gd.ptr, t, false)?;
                         d_z_all.copy_dtod_async(c0 * 1280 * 2, self.ws.moe_gd.ptr, t * 1280 * 2, st)?;
-                        let f_rt = self.ctx.k.router_topk10_batch;
                         let mut gd_p = self.ws.moe_gd.ptr;
                         let mut rb_p = moe.router_bias.ptr;
                         let mut oi_p = self.ws.d_pf_ids10.ptr;
                         let mut ow_p = self.ws.d_pf_ws10.ptr;
-                        let mut args: [*mut c_void; 4] = [
-                            &mut gd_p as *mut _ as *mut c_void,
-                            &mut rb_p as *mut _ as *mut c_void,
-                            &mut oi_p as *mut _ as *mut c_void,
-                            &mut ow_p as *mut _ as *mut c_void,
-                        ];
-                        unsafe { self.ctx.launch(f_rt, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                        if let Some(ref caet) = self.caet {
+                            if nbi < caet.num_blocks && caet.has_router_delta[nbi] {
+                                let mut del_p = caet.router_delta_ptr(nbi);
+                                let mut eff_p = caet.d_tok_eff_router.ptr;
+                                let mut args: [*mut c_void; 6] = [
+                                    &mut gd_p as *mut _ as *mut c_void,
+                                    &mut rb_p as *mut _ as *mut c_void,
+                                    &mut del_p as *mut _ as *mut c_void,
+                                    &mut eff_p as *mut _ as *mut c_void,
+                                    &mut oi_p as *mut _ as *mut c_void,
+                                    &mut ow_p as *mut _ as *mut c_void,
+                                ];
+                                unsafe { self.ctx.launch(self.ctx.k.router_topk10_batch_caet, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                            } else {
+                                let mut args: [*mut c_void; 4] = [
+                                    &mut gd_p as *mut _ as *mut c_void,
+                                    &mut rb_p as *mut _ as *mut c_void,
+                                    &mut oi_p as *mut _ as *mut c_void,
+                                    &mut ow_p as *mut _ as *mut c_void,
+                                ];
+                                unsafe { self.ctx.launch(self.ctx.k.router_topk10_batch, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                            }
+                        } else {
+                            let mut args: [*mut c_void; 4] = [
+                                &mut gd_p as *mut _ as *mut c_void,
+                                &mut rb_p as *mut _ as *mut c_void,
+                                &mut oi_p as *mut _ as *mut c_void,
+                                &mut ow_p as *mut _ as *mut c_void,
+                            ];
+                            unsafe { self.ctx.launch(self.ctx.k.router_topk10_batch, (t as u32, 1, 1), (512, 1, 1), 0, st, &mut args)?; }
+                        }
                     }
                     self.run_prefill_mixer(nbi, t, base_pos + c0)?;
                     if let FfnKind::Moe(moe) = &self.blocks[nbi].ffn {
@@ -7801,6 +8445,7 @@ impl NemoChonkEngine {
                 generated.push(next_tid);
                 dry.push_generated(next_tid);
                 let piece = decoder.push(&self.tokenizer, next_tid);
+                self.caet_on_decode_token(&piece);
                 if !on_token(next_tid, &piece) {
                     aborted = true;
                     break;
@@ -7888,6 +8533,7 @@ impl NemoChonkEngine {
                 generated.push(next_tid);
                 dry.push_generated(next_tid);
                 let piece = decoder.push(&self.tokenizer, next_tid);
+                self.caet_on_decode_token(&piece);
                 if !on_token(next_tid, &piece) {
                     aborted = true;
                 }

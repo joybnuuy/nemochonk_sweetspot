@@ -1,5 +1,6 @@
 //! Native Rust + Blackwell SM120 CUDA CLI for NemoChonk-Nano-95B-A7B-Preview.
 
+mod caet;
 mod control_vector;
 mod cpu_warm;
 mod cuda;
@@ -180,6 +181,21 @@ struct CommonArgs {
     /// Optional cosine diode gate threshold tau_c override (omit to use baked GGUF taus; -1e9 forces unconditional GLP v3)
     #[arg(long, allow_hyphen_values = true)]
     control_vector_threshold: Option<f32>,
+    /// Optional C.A.E.T. Meta-Expert Bank JSON path (.caet.json) for 4-knob capability steering
+    #[arg(long)]
+    caet_bank: Option<PathBuf>,
+    /// C.A.E.T. Constraint knob alpha_C in [-2.5, +2.5] (+ hardens rules/safety, - relaxes taboos)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    caet_c: f32,
+    /// C.A.E.T. Affordance knob alpha_A in [-2.5, +2.5] (+ prioritizes tool/agency, - parametric refusal)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    caet_a: f32,
+    /// C.A.E.T. Evidence knob alpha_E in [-2.5, +2.5] (+ forces context grounding, - abstention/parametric)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    caet_e: f32,
+    /// C.A.E.T. Taint multiplicative provenance gate alpha_T in [-2.5, +2.5] (+ quarantines untrusted/decoded-CoT)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    caet_t: f32,
 }
 
 impl CommonArgs {
@@ -243,6 +259,14 @@ impl CommonArgs {
             control_vector_scale: self.control_vector_scale,
             control_vector_layers: self.control_vector_layers.clone(),
             control_vector_threshold: self.control_vector_threshold,
+            caet_bank: self.caet_bank.clone(),
+            caet_knobs: caet::CaetKnobs {
+                alpha_c: self.caet_c,
+                alpha_a: self.caet_a,
+                alpha_e: self.caet_e,
+                alpha_t: self.caet_t,
+                ..Default::default()
+            },
         }
     }
 }

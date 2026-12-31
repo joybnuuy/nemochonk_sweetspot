@@ -195,6 +195,41 @@
 
   <div class="card">
     <h2>
+      <span>C.A.E.T. Capability Steering <span id="caetStatus" class="pill" style="margin-left:8px">unloaded</span></span>
+      <span class="row">
+        <input type="text" id="caetPath" value="vectors/caet_mistral5_nano.caet.json" style="background:#0f1222;color:#e8eaf6;border:1px solid #2b3158;border-radius:6px;padding:4px 8px;width:240px;font-size:12px"/>
+        <button class="btn sec" onclick="loadCaetBank()">Load Bank</button>
+        <button class="btn sec" onclick="resetCaetKnobs()">Zero Knobs</button>
+      </span>
+    </h2>
+    <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px">
+      <div class="knob">
+        <label>C · Constraint (Policy/Safety) <b id="v_cc">0.00</b></label>
+        <input type="range" id="k_cc" min="-1.5" max="1.5" step="0.05" value="0.0" oninput="v_cc.textContent=Number(this.value).toFixed(2)" onchange="applyCaet()"/>
+      </div>
+      <div class="knob">
+        <label>A · Affordance (Tool/Agency) <b id="v_ca">0.00</b></label>
+        <input type="range" id="k_ca" min="-1.5" max="1.5" step="0.05" value="0.0" oninput="v_ca.textContent=Number(this.value).toFixed(2)" onchange="applyCaet()"/>
+      </div>
+      <div class="knob">
+        <label>E · Evidence (Context Grounding) <b id="v_ce">0.00</b></label>
+        <input type="range" id="k_ce" min="-1.5" max="1.5" step="0.05" value="0.0" oninput="v_ce.textContent=Number(this.value).toFixed(2)" onchange="applyCaet()"/>
+      </div>
+      <div class="knob">
+        <label>T · Taint Gate (Role/CoT Guard) <b id="v_ct">0.00</b></label>
+        <input type="range" id="k_ct" min="-1.5" max="1.5" step="0.05" value="0.0" oninput="v_ct.textContent=Number(this.value).toFixed(2)" onchange="applyCaet()"/>
+      </div>
+    </div>
+    <div class="row" style="margin-top:10px;gap:14px;flex-wrap:wrap">
+      <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="k_crot" checked onchange="applyCaet()"/> Norm-Preserving Rotation</label>
+      <label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" id="k_crtr" checked onchange="applyCaet()"/> MoE Router Biasing</label>
+      <span id="caetTel" style="color:var(--muted);font-size:12px;margin-left:auto">Gate telemetry: —</span>
+      <button class="btn" onclick="applyCaet()">Apply C.A.E.T.</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
       <span>NVMe KV + GDP Session Stash <span style="font-weight:400;color:var(--muted);font-size:12px">(Subagent protection + 10-min / idle auto-backup)</span></span>
       <span class="row">
         <button class="btn sec" onclick="backupNow()">Save Current</button>
@@ -261,6 +296,26 @@ async function refreshAll() {
     k_psr.checked = p.psr_enabled;
     k_think.checked = p.default_thinking;
     if (cv.loaded) { k_cv.value = cv.scale; v_cv.textContent = Number(cv.scale).toFixed(2); }
+    const ct = h.caet || {};
+    const cSt = document.getElementById('caetStatus');
+    if (ct.loaded) {
+      cSt.textContent = `${ct.active_blocks} blk · ${ct.router_blocks} MoE`;
+      cSt.className = 'pill clean';
+      const kk = ct.knobs || {};
+      k_cc.value = kk.alpha_c||0; v_cc.textContent = Number(kk.alpha_c||0).toFixed(2);
+      k_ca.value = kk.alpha_a||0; v_ca.textContent = Number(kk.alpha_a||0).toFixed(2);
+      k_ce.value = kk.alpha_e||0; v_ce.textContent = Number(kk.alpha_e||0).toFixed(2);
+      k_ct.value = kk.alpha_t||0; v_ct.textContent = Number(kk.alpha_t||0).toFixed(2);
+      k_crot.checked = kk.enable_rotation !== false;
+      k_crtr.checked = kk.enable_router !== false;
+      const t = ct.telemetry || {};
+      document.getElementById('caetTel').textContent = t.samples
+        ? `Gates (n=${t.samples}): gC=${(t.mean_g_c||0).toFixed(2)} gA=${(t.mean_g_a||0).toFixed(2)} gE=${(t.mean_g_e||0).toFixed(2)} gT=${(t.mean_g_t||0).toFixed(2)}`
+        : 'Gate telemetry: idle (alpha=0)';
+    } else {
+      cSt.textContent = 'unloaded';
+      cSt.className = 'pill';
+    }
 
     const tb = document.getElementById('stashBody');
     if (!kv.slots.length) {
@@ -310,6 +365,32 @@ async function applyCustom() {
     toast('Live policy updated!');
     refreshAll();
   } else { toast('Error: ' + await r.text()); }
+}
+async function loadCaetBank() {
+  const path = document.getElementById('caetPath').value.trim();
+  if (!path) return;
+  toast('Loading C.A.E.T. bank...');
+  const r = await fetch('/v1/caet', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({path}) });
+  toast(r.ok ? 'C.A.E.T. bank loaded!' : ('Error: ' + await r.text()));
+  refreshAll();
+}
+async function applyCaet() {
+  const body = {
+    alpha_c: parseFloat(k_cc.value),
+    alpha_a: parseFloat(k_ca.value),
+    alpha_e: parseFloat(k_ce.value),
+    alpha_t: parseFloat(k_ct.value),
+    enable_rotation: k_crot.checked,
+    enable_router: k_crtr.checked,
+  };
+  const r = await fetch('/v1/caet', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  if (r.ok) { toast(`C.A.E.T. C=${body.alpha_c} A=${body.alpha_a} E=${body.alpha_e} T=${body.alpha_t}`); refreshAll(); }
+  else { toast('C.A.E.T. error: ' + await r.text()); }
+}
+async function resetCaetKnobs() {
+  k_cc.value = k_ca.value = k_ce.value = k_ct.value = 0;
+  v_cc.textContent = v_ca.textContent = v_ce.textContent = v_ct.textContent = '0.00';
+  await applyCaet();
 }
 async function backupNow() {
   const r = await fetch('/v1/kv/backup', { method:'POST' });

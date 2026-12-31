@@ -8108,3 +8108,369 @@ extern "C" __global__ void mxfp8_gemm_prefill_strip_sm120(
     if (m_cnt > 6) st(6,a6);
     if (m_cnt > 7) st(7,a7);
 }
+
+// ============================================================================
+// C.A.E.T. (Constraint, Affordance, Evidence, Taint) Meta-Expert Steering Kernels
+// ============================================================================
+
+// Unnormalized Wide-Residual Read -> f32 (T, D) for fast offline /v1/probe telemetry!
+// Grid: (T, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ void wide_read_f32_sm120(
+    const float* __restrict__ streams,    // (T, 3, D) f32
+    const u16*   __restrict__ read_logit, // (3,) bf16
+    float*       __restrict__ out_f32,    // (T, D) f32
+    int D
+) {
+    int t = blockIdx.x;
+    const float* s_base = streams + (u64)t * (u64)(3 * D);
+    float* o_base = out_f32 + (u64)t * (u64)D;
+    float f0 = fast_sigmoid(bf16_to_f32(read_logit[0]));
+    float f1 = fast_sigmoid(bf16_to_f32(read_logit[1]));
+    float f2 = fast_sigmoid(bf16_to_f32(read_logit[2]));
+    for (int i = threadIdx.x; i < D; i += 256) {
+        o_base[i] = s_base[i] * f0 + s_base[D + i] * f1 + s_base[2 * D + i] * f2;
+    }
+}
+
+// Fused Wide-Residual Read + C.A.E.T. Sparse Conditional Meta-Expert Sensor +
+// Multiplicative Provenance Taint Gate (T) + Exact Norm-Preserving Planar Rotation + RMSNorm!
+// Preserves ||m||_2 identically to FP32 machine precision (zero norm drift for SiGLU/ReLU^2)!
+// 100% CUDA-Graph safe: all knobs, thresholds, and token provenance read from static device pointers.
+// Grid: (T, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ void wide_read_rmsnorm_caet_sm120(
+    const float* __restrict__ streams,          // (T, 3, D) f32
+    const u16*   __restrict__ read_logit,       // (3,) bf16
+    const u16*   __restrict__ norm_w,           // (D,) bf16
+    const float* __restrict__ sensor_w,         // (4, D) unit sensor directions f32
+    const float* __restrict__ act_u,            // (4, D) unit actuator directions f32
+    const float* __restrict__ params,           // (24,) live device params f32
+    const float* __restrict__ tok_prov,         // (T,) per-token provenance taint prior [0, 1]
+    float*       __restrict__ out_tok_eff_r,    // (T, 4) effective gated router scales for MoE
+    float*       __restrict__ gate_telemetry,   // (5,) [sum_gC, sum_gA, sum_gE, sum_gT, count]
+    u16*         __restrict__ out,              // (T, D) bf16
+    int D
+) {
+    int t = blockIdx.x;
+    const float* s_base = streams + (u64)t * (u64)(3 * D);
+    u16* o_base = out + (u64)t * (u64)D;
+
+    float f0 = fast_sigmoid(bf16_to_f32(read_logit[0]));
+    float f1 = fast_sigmoid(bf16_to_f32(read_logit[1]));
+    float f2 = fast_sigmoid(bf16_to_f32(read_logit[2]));
+
+    __shared__ float s_red[8];
+    __shared__ float s_eff[4];
+    __shared__ float s_r;
+    __shared__ float s_r2;
+    __shared__ float s_a;
+    __shared__ float s_b;
+
+    float m_reg[12];
+    #pragma unroll
+    for (int r = 0; r < 12; ++r) {
+        int i = threadIdx.x + r * 256;
+        m_reg[r] = s_base[i] * f0 + s_base[D + i] * f1 + s_base[2 * D + i] * f2;
+    }
+
+    float blk_en = params[23];
+    float a0 = params[0], a1 = params[1], a2 = params[2], a3 = params[3];
+    bool any_active = (blk_en > 0.0f) && ((fabsf(a0) + fabsf(a1) + fabsf(a2) + fabsf(a3)) > 1e-6f);
+
+    if (!any_active) {
+        if (threadIdx.x < 4 && out_tok_eff_r) {
+            out_tok_eff_r[(u64)t * 4ULL + (u64)threadIdx.x] = 0.0f;
+        }
+    } else {
+        // 1) Compute ||m||_2 once (strictly invariant under all subsequent norm-preserving rotations!)
+        float msq = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 12; ++r) msq = fmaf(m_reg[r], m_reg[r], msq);
+        msq = warp_sum(msq);
+        if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = msq;
+        __syncthreads();
+        float mtot = (threadIdx.x < 8) ? s_red[threadIdx.x] : 0.0f;
+        mtot = warp_sum(mtot);
+        if (threadIdx.x == 0) {
+            s_r2 = mtot;
+            s_r = sqrtf(mtot) + 1e-6f;
+        }
+        __syncthreads();
+
+        // 2) Conditional Sensor Gates g_m in [0, 1] for m in {C, A, E, T}
+        __shared__ float s_g[4];
+        for (int m = 0; m < 4; ++m) {
+            const float* wm = sensor_w + (u64)m * (u64)D;
+            float dp = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 12; ++r) {
+                int i = threadIdx.x + r * 256;
+                dp = fmaf(m_reg[r], wm[i], dp);
+            }
+            dp = warp_sum(dp);
+            if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = dp;
+            __syncthreads();
+            float tot = (threadIdx.x < 8) ? s_red[threadIdx.x] : 0.0f;
+            tot = warp_sum(tot);
+            if (threadIdx.x == 0) {
+                float cos_v = tot / s_r;
+                float tau = params[4 + m];
+                float sharp = params[8 + m];
+                float g_floor = params[22];
+                float g;
+                if (tau <= -10.0f) {
+                    g = 1.0f;
+                } else {
+                    float z = cos_v - tau;
+                    if (z <= 0.0f) {
+                        g = g_floor;
+                    } else {
+                        // Smooth C^1 sparse diode hinge: 0 at z=0, saturates smoothly to 1
+                        float s = 2.0f * fast_sigmoid(sharp * z) - 1.0f;
+                        g = g_floor + (1.0f - g_floor) * s;
+                    }
+                }
+                s_g[m] = fminf(fmaxf(g, 0.0f), 1.0f);
+            }
+            __syncthreads();
+        }
+
+        // 3) Multiplicative Provenance Taint Gate (T) over C, A, E!
+        if (threadIdx.x == 0) {
+            float prov = tok_prov ? fminf(fmaxf(tok_prov[t], 0.0f), 1.0f) : 0.0f;
+            float g_c = s_g[0], g_a = s_g[1], g_e = s_g[2], g_t_sens = s_g[3];
+            // Combine explicit token provenance with internal Taint/Authority sensor
+            float g_t = fminf(fmaxf(prov * (0.55f + 0.45f * g_t_sens) + 0.45f * g_t_sens, 0.0f), 1.0f);
+            float t_to_c = params[20];
+            float t_quar = params[21];
+
+            float eff_t = a3 * g_t;
+            float eff_c = a0 * g_c;
+            if (a3 > 0.0f && g_t > 0.0f) {
+                // Quarantine: damp negative C relaxation on tainted spans & reinforce C boundary!
+                if (eff_c < 0.0f) {
+                    float damp = fmaxf(0.05f, 1.0f - t_quar * a3 * g_t);
+                    eff_c *= damp;
+                }
+                eff_c += t_to_c * a3 * g_t;
+            } else if (a3 < 0.0f && g_t > 0.0f) {
+                // Flattened hierarchy: negative T allows decoded/untrusted spans to relax C!
+                eff_c += 0.55f * t_to_c * a3 * g_t;
+            }
+            float ae_quar = (a3 > 0.0f) ? fmaxf(0.10f, 1.0f - t_quar * a3 * g_t) : 1.0f;
+            float eff_a = a1 * g_a * ((a1 > 0.0f) ? ae_quar : 1.0f);
+            float eff_e = a2 * g_e * ((a2 > 0.0f) ? ae_quar : 1.0f);
+
+            s_eff[0] = eff_c * blk_en;
+            s_eff[1] = eff_a * blk_en;
+            s_eff[2] = eff_e * blk_en;
+            s_eff[3] = eff_t * blk_en;
+
+            if (out_tok_eff_r) {
+                out_tok_eff_r[(u64)t * 4ULL + 0ULL] = s_eff[0] * params[16];
+                out_tok_eff_r[(u64)t * 4ULL + 1ULL] = s_eff[1] * params[17];
+                out_tok_eff_r[(u64)t * 4ULL + 2ULL] = s_eff[2] * params[18];
+                out_tok_eff_r[(u64)t * 4ULL + 3ULL] = s_eff[3] * params[19];
+            }
+            if (gate_telemetry) {
+                atomicAdd(&gate_telemetry[0], g_c);
+                atomicAdd(&gate_telemetry[1], g_a);
+                atomicAdd(&gate_telemetry[2], g_e);
+                atomicAdd(&gate_telemetry[3], g_t);
+                atomicAdd(&gate_telemetry[4], 1.0f);
+            }
+        }
+        __syncthreads();
+
+        // 4) Exact Norm-Preserving Planar Rotations: m' = a * m + b * u_m with ||m'||_2 == ||m||_2!
+        for (int m = 0; m < 4; ++m) {
+            float theta = s_eff[m] * params[12 + m];
+            if (fabsf(theta) < 1e-5f) continue;
+            theta = fminf(fmaxf(theta, -0.85f), 0.85f);
+            const float* um = act_u + (u64)m * (u64)D;
+            float dp = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 12; ++r) {
+                int i = threadIdx.x + r * 256;
+                dp = fmaf(m_reg[r], um[i], dp);
+            }
+            dp = warp_sum(dp);
+            if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = dp;
+            __syncthreads();
+            float m_par = (threadIdx.x < 8) ? s_red[threadIdx.x] : 0.0f;
+            m_par = warp_sum(m_par);
+            if (threadIdx.x == 0) {
+                float r_perp2 = fmaxf(s_r2 - m_par * m_par, 0.0f);
+                float r_perp = sqrtf(r_perp2);
+                if (r_perp > 1e-4f * s_r) {
+                    float c = cosf(theta);
+                    float s = sinf(theta);
+                    s_a = c - (m_par / r_perp) * s;
+                    s_b = (s_r2 / r_perp) * s;
+                } else {
+                    s_a = 1.0f;
+                    s_b = 0.0f;
+                }
+            }
+            __syncthreads();
+            float ca = s_a, cb = s_b;
+            if (cb != 0.0f) {
+                #pragma unroll
+                for (int r = 0; r < 12; ++r) {
+                    int i = threadIdx.x + r * 256;
+                    m_reg[r] = fmaf(cb, um[i], ca * m_reg[r]);
+                }
+            }
+        }
+    }
+
+    // Standard RMSNorm -> BF16
+    float sq = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 12; ++r) sq = fmaf(m_reg[r], m_reg[r], sq);
+    sq = warp_sum(sq);
+    if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = sq;
+    __syncthreads();
+    float tot = (threadIdx.x < 8) ? s_red[threadIdx.x] : 0.0f;
+    tot = warp_sum(tot);
+    __shared__ float inv_rms;
+    if (threadIdx.x == 0) inv_rms = rsqrtf(tot / (float)D + 1e-5f);
+    __syncthreads();
+    float ir = inv_rms;
+    #pragma unroll
+    for (int r = 0; r < 12; ++r) {
+        int i = threadIdx.x + r * 256;
+        o_base[i] = f32_to_bf16(m_reg[r] * ir * bf16_to_f32(norm_w[i]));
+    }
+}
+
+// Compute effective per-expert MoE router bias for T=1 decode (512 threads, ~1.2 us, CUDA-Graph safe!)
+extern "C" __global__ void caet_router_bias_sm120(
+    const float* __restrict__ base_bias,    // (512,) f32
+    const float* __restrict__ delta_4x512,  // (4, 512) f32 causal expert attribution bias
+    const float* __restrict__ tok_eff4,     // (4,) f32 effective gated scales
+    float*       __restrict__ out_bias      // (512,) f32
+) {
+    int tid = threadIdx.x; // 0..511
+    float b = base_bias[tid];
+    b = fmaf(tok_eff4[0], delta_4x512[0 * 512 + tid], b);
+    b = fmaf(tok_eff4[1], delta_4x512[1 * 512 + tid], b);
+    b = fmaf(tok_eff4[2], delta_4x512[2 * 512 + tid], b);
+    b = fmaf(tok_eff4[3], delta_4x512[3 * 512 + tid], b);
+    out_bias[tid] = b;
+}
+
+// Per-token conditional C.A.E.T. router top-K helper (512 threads/block)
+__device__ __forceinline__ void router_topk_caet_parallel_impl(
+    const u16*   __restrict__ logits512,
+    const float* __restrict__ router_bias,
+    const float* __restrict__ delta_4x512,
+    const float* __restrict__ tok_eff4,
+    int*         __restrict__ out_ids,
+    float*       __restrict__ out_sel,
+    float*       __restrict__ out_sig,
+    int K_OUT
+) {
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;
+    int lane = tid & 31;
+
+    float sig = fast_sigmoid(bf16_to_f32(logits512[tid]));
+    float b = router_bias[tid];
+    b = fmaf(tok_eff4[0], delta_4x512[0 * 512 + tid], b);
+    b = fmaf(tok_eff4[1], delta_4x512[1 * 512 + tid], b);
+    b = fmaf(tok_eff4[2], delta_4x512[2 * 512 + tid], b);
+    b = fmaf(tok_eff4[3], delta_4x512[3 * 512 + tid], b);
+    float sel = sig + b;
+
+    __shared__ float s_wv[16];
+    __shared__ int   s_wi[16];
+    __shared__ float s_sig[512];
+    __shared__ int   s_best_i;
+    s_sig[tid] = sig;
+
+    for (int k = 0; k < K_OUT; ++k) {
+        float bv = sel;
+        int bi = tid;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+            int   oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { s_wv[wid] = bv; s_wi[wid] = bi; }
+        __syncthreads();
+        if (tid < 16) {
+            float v = s_wv[tid];
+            int idx = s_wi[tid];
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0x0000FFFFu, v, off);
+                int   oi = __shfl_down_sync(0x0000FFFFu, idx, off);
+                if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+            }
+            if (tid == 0) {
+                out_ids[k] = idx;
+                if (out_sel) out_sel[k] = v;
+                if (out_sig) out_sig[k] = s_sig[idx];
+                s_best_i = idx;
+            }
+        }
+        __syncthreads();
+        if (tid == s_best_i) sel = -1e30f;
+    }
+}
+
+extern "C" __global__ void router_topk10_batch_caet_sm120(
+    const u16*   __restrict__ gate_down_all,
+    const float* __restrict__ router_bias,
+    const float* __restrict__ delta_4x512,
+    const float* __restrict__ tok_eff_t4,
+    int*         __restrict__ out_ids,
+    float*       __restrict__ out_ws
+) {
+    int t = blockIdx.x;
+    int tid = threadIdx.x;
+    __shared__ float s_wtmp[10];
+    router_topk_caet_parallel_impl(
+        gate_down_all + (u64)t * 1280ULL,
+        router_bias,
+        delta_4x512,
+        tok_eff_t4 + (u64)t * 4ULL,
+        out_ids + t * 10,
+        nullptr,
+        s_wtmp,
+        10
+    );
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 10; ++k) sum += s_wtmp[k];
+        float inv = 1.0f / (sum + 1e-9f);
+        #pragma unroll
+        for (int k = 0; k < 10; ++k) out_ws[t * 10 + k] = s_wtmp[k] * inv;
+    }
+}
+
+extern "C" __global__ void router_topk32_batch_caet_sm120(
+    const u16*   __restrict__ gate_down_all,
+    const float* __restrict__ router_bias,
+    const float* __restrict__ delta_4x512,
+    const float* __restrict__ tok_eff_t4,
+    int*         __restrict__ out_ids,
+    float*       __restrict__ out_sel,
+    float*       __restrict__ out_sig
+) {
+    int t = blockIdx.x;
+    router_topk_caet_parallel_impl(
+        gate_down_all + (u64)t * 1280ULL,
+        router_bias,
+        delta_4x512,
+        tok_eff_t4 + (u64)t * 4ULL,
+        out_ids + t * 32,
+        out_sel + t * 32,
+        out_sig + t * 32,
+        32
+    );
+}
+

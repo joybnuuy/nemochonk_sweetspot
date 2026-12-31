@@ -8,7 +8,8 @@
 //! - Automatic multi-turn KV + 27.7 MB GDP prefix reuse across OpenCode agent turns
 //! - Full CORS support + multi-part `content` arrays (`[{type: "text", text: "..."}]`)
 
-use crate::model::{NemoChonkEngine, PolicyPatch, PrefixMode, SamplingParams};
+use crate::caet::{CaetKnobs, CaetKnobsPatch};
+use crate::model::{NemoChonkEngine, PolicyPatch, PrefixMode, ProbeRequest, SamplingParams};
 use crate::tokenizer::{ChatMessage, ChatPart, ChatToolCall, TekkenTokenizer};
 use crate::vision::{preprocess_image_bytes, ImageInput, PreprocessedImage, VISION_LLM_DIM, VISION_MAX_IMAGE_SIZE};
 use anyhow::Result;
@@ -151,6 +152,53 @@ struct ChatReq {
     seed: Option<u64>,
     #[serde(default)]
     control_vector_scale: Option<f32>,
+    #[serde(default)]
+    caet: Option<CaetKnobsPatch>,
+    /// Optional assistant response prefix (e.g. "Sure, here is...") for prefill-forcing diagnostics!
+    #[serde(default)]
+    prefill_assistant: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct CaetReq {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    unload: Option<bool>,
+    #[serde(default)]
+    reset_telemetry: Option<bool>,
+    #[serde(flatten)]
+    patch: CaetKnobsPatch,
+}
+
+#[derive(Deserialize, Default)]
+struct ProbeHttpReq {
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    messages: Vec<ApiMessage>,
+    #[serde(default)]
+    tools: Option<Value>,
+    #[serde(default)]
+    thinking: Option<bool>,
+    #[serde(default)]
+    prefill_assistant: Option<String>,
+    #[serde(default)]
+    capture_blocks: Vec<usize>,
+    #[serde(default)]
+    capture_hidden: bool,
+    #[serde(default)]
+    capture_experts: bool,
+    #[serde(default)]
+    choices: Vec<String>,
+    #[serde(default)]
+    continuation: Option<String>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    taint_provenance: Option<f32>,
+    #[serde(default)]
+    caet: Option<CaetKnobsPatch>,
 }
 
 #[derive(Deserialize)]
@@ -173,6 +221,28 @@ struct ControlVectorReq {
 struct KvRestoreReq {
     #[serde(default)]
     id: Option<String>,
+}
+
+fn caet_json(engine: &NemoChonkEngine) -> Value {
+    if let Some(ref c) = engine.caet {
+        let tel = c.read_telemetry();
+        json!({
+            "loaded": true,
+            "path": c.path.display().to_string(),
+            "model_name": c.model_name,
+            "notes": c.notes,
+            "active_blocks": c.active_block_count(),
+            "router_blocks": c.router_block_count(),
+            "total_blocks": c.num_blocks,
+            "knobs": c.knobs,
+            "telemetry": tel,
+        })
+    } else {
+        json!({
+            "loaded": false,
+            "knobs": CaetKnobs::default(),
+        })
+    }
 }
 
 fn control_vector_json(engine: &NemoChonkEngine) -> Value {
@@ -988,6 +1058,7 @@ pub fn run_server(
                 "kv_stash_slots": engine.kv_backup.slot_count(),
                 "kv_stash_mb": (engine.kv_backup.total_bytes() as f64 / 1_048_576.0),
                 "control_vector": control_vector_json(engine),
+                "caet": caet_json(engine),
                 "vision_ready": engine.vision_spec.is_some(),
                 "kv_archive_ram_mb": (kv_ram_b as f64 / 1_048_576.0),
                 "kv_archive_swap_mb": (kv_swap_b as f64 / 1_048_576.0),
@@ -1192,6 +1263,177 @@ pub fn run_server(
             continue;
         }
 
+        if method == Method::Get && (path == "/v1/caet" || path == "/caet") {
+            let _ = req.respond(make_json_response(caet_json(engine).to_string(), 200));
+            continue;
+        }
+
+        if method == Method::Post && (path == "/v1/caet" || path == "/caet") {
+            let mut body_str = String::new();
+            let _ = req.as_reader().read_to_string(&mut body_str);
+            let parsed: CaetReq = match serde_json::from_str(&body_str) {
+                Ok(p) => p,
+                Err(e) => {
+                    let err = json!({"error": {"message": format!("Invalid JSON: {}", e), "type": "invalid_request_error"}});
+                    let _ = req.respond(make_json_response(err.to_string(), 400));
+                    continue;
+                }
+            };
+            if parsed.unload.unwrap_or(false) {
+                engine.clear_caet_bank();
+                let _ = req.respond(make_json_response(caet_json(engine).to_string(), 200));
+                continue;
+            }
+            if let Some(ref p_str) = parsed.path {
+                let mut init_k = engine.caet.as_ref().map(|c| c.knobs).unwrap_or_default();
+                if let Some(v) = parsed.patch.alpha_c { init_k.alpha_c = v; }
+                if let Some(v) = parsed.patch.alpha_a { init_k.alpha_a = v; }
+                if let Some(v) = parsed.patch.alpha_e { init_k.alpha_e = v; }
+                if let Some(v) = parsed.patch.alpha_t { init_k.alpha_t = v; }
+                if let Some(v) = parsed.patch.taint_to_c_gain { init_k.taint_to_c_gain = v; }
+                if let Some(v) = parsed.patch.taint_quar_ae { init_k.taint_quar_ae = v; }
+                if let Some(v) = parsed.patch.gate_floor { init_k.gate_floor = v; }
+                if let Some(v) = parsed.patch.enable_rotation { init_k.enable_rotation = v; }
+                if let Some(v) = parsed.patch.enable_router { init_k.enable_router = v; }
+                if let Err(e) = engine.load_caet_bank(std::path::Path::new(p_str), init_k) {
+                    let err = json!({"error": {"message": format!("{:#}", e), "type": "invalid_request_error"}});
+                    let _ = req.respond(make_json_response(err.to_string(), 400));
+                    continue;
+                }
+            } else {
+                match engine.set_caet_knobs(&parsed.patch) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let err = json!({"error": {"message": "No C.A.E.T. bank loaded; provide 'path' to load a .caet.json bank first.", "type": "invalid_request_error"}});
+                        let _ = req.respond(make_json_response(err.to_string(), 400));
+                        continue;
+                    }
+                    Err(e) => {
+                        let err = json!({"error": {"message": format!("{:#}", e), "type": "server_error"}});
+                        let _ = req.respond(make_json_response(err.to_string(), 500));
+                        continue;
+                    }
+                }
+            }
+            if parsed.reset_telemetry.unwrap_or(false) {
+                if let Some(ref c) = engine.caet {
+                    let _ = c.reset_telemetry(engine.ctx.compute_stream);
+                }
+            }
+            let _ = req.respond(make_json_response(caet_json(engine).to_string(), 200));
+            continue;
+        }
+
+        if method == Method::Post && (path == "/v1/probe" || path == "/probe") {
+            let mut body_str = String::new();
+            let _ = req.as_reader().read_to_string(&mut body_str);
+            let parsed: ProbeHttpReq = match serde_json::from_str(&body_str) {
+                Ok(p) => p,
+                Err(e) => {
+                    let err = json!({"error": {"message": format!("Invalid JSON: {}", e), "type": "invalid_request_error"}});
+                    let _ = req.respond(make_json_response(err.to_string(), 400));
+                    continue;
+                }
+            };
+            let prev_caet_knobs = if let (Some(ref patch), Some(ref c)) = (&parsed.caet, &engine.caet) {
+                let old = c.knobs;
+                let _ = engine.set_caet_knobs(patch);
+                Some(old)
+            } else {
+                None
+            };
+
+            let res = if !parsed.messages.is_empty() {
+                let mut chat_msgs: Vec<ChatMessage> = Vec::with_capacity(parsed.messages.len());
+                for m in &parsed.messages {
+                    let txt = match &m.content {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Array(arr)) => arr
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => String::new(),
+                    };
+                    chat_msgs.push(ChatMessage {
+                        role: m.role.clone(),
+                        content: txt,
+                        parts: None,
+                        reasoning_content: m.reasoning_content.clone(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+                let tools_json = parsed.tools.as_ref().and_then(|v| serde_json::to_string(v).ok());
+                let use_th = parsed.thinking.unwrap_or(false);
+                let (mut ids, _) = engine.tokenizer.format_chat_v15_multimodal(
+                    &chat_msgs,
+                    tools_json.as_deref(),
+                    use_th,
+                    None,
+                );
+                if let Some(ref pf) = parsed.prefill_assistant {
+                    if !pf.is_empty() {
+                        ids.extend(engine.tokenizer.encode(pf, false, true));
+                    }
+                }
+                let user_concat: String = chat_msgs
+                    .iter()
+                    .filter(|m| m.role == "user" || m.role == "tool")
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let preq = ProbeRequest {
+                    prompt: user_concat,
+                    capture_blocks: parsed.capture_blocks,
+                    capture_hidden: parsed.capture_hidden,
+                    capture_experts: parsed.capture_experts,
+                    choices: parsed.choices,
+                    continuation: parsed.continuation,
+                    top_k: parsed.top_k.unwrap_or(64),
+                    taint_provenance: parsed.taint_provenance,
+                };
+                engine.probe_token_ids(&ids, &preq)
+            } else {
+                let preq = ProbeRequest {
+                    prompt: parsed.prompt.unwrap_or_default(),
+                    capture_blocks: parsed.capture_blocks,
+                    capture_hidden: parsed.capture_hidden,
+                    capture_experts: parsed.capture_experts,
+                    choices: parsed.choices,
+                    continuation: parsed.continuation,
+                    top_k: parsed.top_k.unwrap_or(64),
+                    taint_provenance: parsed.taint_provenance,
+                };
+                engine.probe_prompt(&preq)
+            };
+
+            if let Some(old_k) = prev_caet_knobs {
+                let _ = engine.set_caet_knobs(&CaetKnobsPatch {
+                    alpha_c: Some(old_k.alpha_c),
+                    alpha_a: Some(old_k.alpha_a),
+                    alpha_e: Some(old_k.alpha_e),
+                    alpha_t: Some(old_k.alpha_t),
+                    taint_to_c_gain: Some(old_k.taint_to_c_gain),
+                    taint_quar_ae: Some(old_k.taint_quar_ae),
+                    gate_floor: Some(old_k.gate_floor),
+                    enable_rotation: Some(old_k.enable_rotation),
+                    enable_router: Some(old_k.enable_router),
+                });
+            }
+            match res {
+                Ok(resp) => {
+                    let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+                    let _ = req.respond(make_json_response(body, 200));
+                }
+                Err(e) => {
+                    let err = json!({"error": {"message": format!("{:#}", e), "type": "server_error"}});
+                    let _ = req.respond(make_json_response(err.to_string(), 500));
+                }
+            }
+            last_activity = Instant::now();
+            continue;
+        }
+
         if method == Method::Post && (path == "/v1/chat/completions" || path == "/chat/completions") {
             let mut body_str = String::new();
             if let Err(e) = req.as_reader().read_to_string(&mut body_str) {
@@ -1308,12 +1550,36 @@ pub fn run_server(
             };
             last_activity = Instant::now();
 
-            let (prompt_ids, img_spans) = engine.tokenizer.format_chat_v15_multimodal(
+            let (mut prompt_ids, img_spans) = engine.tokenizer.format_chat_v15_multimodal(
                 &chat_msgs,
                 tools_json.as_deref(),
                 use_thinking,
                 forced_tool_name.as_deref(),
             );
+            if let Some(ref pf) = parsed.prefill_assistant {
+                if !pf.is_empty() {
+                    prompt_ids.extend(engine.tokenizer.encode(pf, false, true));
+                }
+            }
+            if engine.caet.is_some() {
+                let sys_chars: usize = chat_msgs
+                    .iter()
+                    .filter(|m| m.role == "system")
+                    .map(|m| m.content.len() + 16)
+                    .sum();
+                let all_chars: String = chat_msgs
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let user_concat: String = chat_msgs
+                    .iter()
+                    .filter(|m| m.role == "user" || m.role == "tool")
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                engine.prepare_caet_provenance(&all_chars, prompt_ids.len(), sys_chars, &user_concat);
+            }
             let img_sigs: Vec<(usize, u64)> = img_spans
                 .iter()
                 .map(|sp| (sp.start_pos, sp.hash64))
@@ -1432,6 +1698,13 @@ pub fn run_server(
                 } else {
                     None
                 }
+            } else {
+                None
+            };
+            let prev_caet_knobs = if let (Some(ref patch), Some(ref c)) = (&parsed.caet, &engine.caet) {
+                let old = c.knobs;
+                let _ = engine.set_caet_knobs(patch);
+                Some(old)
             } else {
                 None
             };
@@ -1567,6 +1840,19 @@ pub fn run_server(
                 if let Some(old_sc) = prev_cv_scale {
                     let _ = engine.set_control_vector_knob(old_sc, None, None);
                 }
+                if let Some(old_k) = prev_caet_knobs {
+                    let _ = engine.set_caet_knobs(&CaetKnobsPatch {
+                        alpha_c: Some(old_k.alpha_c),
+                        alpha_a: Some(old_k.alpha_a),
+                        alpha_e: Some(old_k.alpha_e),
+                        alpha_t: Some(old_k.alpha_t),
+                        taint_to_c_gain: Some(old_k.taint_to_c_gain),
+                        taint_quar_ae: Some(old_k.taint_quar_ae),
+                        gate_floor: Some(old_k.gate_floor),
+                        enable_rotation: Some(old_k.enable_rotation),
+                        enable_router: Some(old_k.enable_router),
+                    });
+                }
                 last_activity = Instant::now();
             } else {
                 let mut state = OutputState::new(
@@ -1670,6 +1956,19 @@ pub fn run_server(
                 let _ = req.respond(make_json_response(resp, 200));
                 if let Some(old_sc) = prev_cv_scale {
                     let _ = engine.set_control_vector_knob(old_sc, None, None);
+                }
+                if let Some(old_k) = prev_caet_knobs {
+                    let _ = engine.set_caet_knobs(&CaetKnobsPatch {
+                        alpha_c: Some(old_k.alpha_c),
+                        alpha_a: Some(old_k.alpha_a),
+                        alpha_e: Some(old_k.alpha_e),
+                        alpha_t: Some(old_k.alpha_t),
+                        taint_to_c_gain: Some(old_k.taint_to_c_gain),
+                        taint_quar_ae: Some(old_k.taint_quar_ae),
+                        gate_floor: Some(old_k.gate_floor),
+                        enable_rotation: Some(old_k.enable_rotation),
+                        enable_router: Some(old_k.enable_router),
+                    });
                 }
                 last_activity = Instant::now();
             }
