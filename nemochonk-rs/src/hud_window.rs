@@ -22,7 +22,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -69,9 +69,13 @@ extern "system" {
 }
 
 const HUD_W_FULL: i32 = 316;
-const HUD_H_FULL: i32 = 330;
+const HUD_H_FULL: i32 = 362;
+const HUD_H_EXPANDED: i32 = 516;
 const HUD_W_MINI: i32 = 258;
 const HUD_H_MINI: i32 = 54;
+const DEFAULT_CAET_BANK: &str = "vectors/caet_mistral5_nano.caet.json";
+const CAET_SLIDER_MIN: f32 = -1.5;
+const CAET_SLIDER_MAX: f32 = 1.5;
 
 const TIMER_HUD_ANIM: usize = 202;
 const POLL_INTERVAL_MS: u64 = 500; // Gentle 2 Hz async background poller (0 ms UI thread blocking!)
@@ -110,6 +114,12 @@ pub struct HudData {
     pub sys_avail_mb: u32,
     pub sys_total_mb: u32,
     pub gpu_lost: bool,
+    pub caet_loaded: bool,
+    pub caet_pending: bool,
+    pub caet_c: f32,
+    pub caet_a: f32,
+    pub caet_e: f32,
+    pub caet_t: f32,
 }
 
 impl Default for HudData {
@@ -130,6 +140,12 @@ impl Default for HudData {
             sys_avail_mb: avail,
             sys_total_mb: total.max(1),
             gpu_lost: false,
+            caet_loaded: false,
+            caet_pending: false,
+            caet_c: 0.0,
+            caet_a: 0.0,
+            caet_e: 0.0,
+            caet_t: 0.0,
         }
     }
 }
@@ -166,6 +182,12 @@ fn fetch_hud_json(host: &str, port: u16, fallback_status: &str, ram_min_gb: f64)
         sys_avail_mb: avail_mb,
         sys_total_mb: total_mb.max(1),
         gpu_lost: false,
+        caet_loaded: false,
+        caet_pending: false,
+        caet_c: 0.0,
+        caet_a: 0.0,
+        caet_e: 0.0,
+        caet_t: 0.0,
     };
 
     let Ok(addr) = format!("{}:{}", host, port).parse::<SocketAddr>() else {
@@ -227,11 +249,36 @@ fn fetch_hud_json(host: &str, port: u16, fallback_status: &str, ram_min_gb: f64)
             }
         }
         data.gpu_lost = v.get("gpu_lost").and_then(|x| x.as_bool()).unwrap_or(false);
+        data.caet_loaded = v.get("caet_loaded").and_then(|x| x.as_bool()).unwrap_or(false);
+        data.caet_pending = v.get("caet_pending").and_then(|x| x.as_bool()).unwrap_or(false);
+        data.caet_c = v.get("caet_c").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        data.caet_a = v.get("caet_a").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        data.caet_e = v.get("caet_e").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+        data.caet_t = v.get("caet_t").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
         if data.gpu_lost {
             data.phase = "GPU Recovery...".to_string();
         }
     }
     data
+}
+
+fn post_caet_queue_async(host: String, port: u16, json_body: String) {
+    thread::spawn(move || {
+        let Ok(addr) = format!("{}:{}", host, port).parse::<SocketAddr>() else {
+            return;
+        };
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+            let req = format!(
+                "POST /v1/caet/queue HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                host, port, json_body.len(), json_body
+            );
+            let _ = stream.write_all(req.as_bytes());
+            let mut sink = [0u8; 256];
+            let _ = stream.read(&mut sink);
+        }
+    });
 }
 
 fn post_kv_backup_async(host: String, port: u16) {
@@ -892,6 +939,10 @@ enum HitTarget {
     BtnClose,
     BtnSave,
     BtnWebUi,
+    BtnCaetToggle,
+    BtnCaetAttach,
+    BtnCaetZero,
+    SliderCaet(usize),
 }
 
 struct HudState {
@@ -900,7 +951,15 @@ struct HudState {
     port: u16,
     visible: bool,
     minimized: bool,
+    caet_expanded: bool,
     data: HudData,
+
+    // Local interactive C.A.E.T. slider state (optimistically updated on drag, synced when idle!)
+    caet_loaded: bool,
+    caet_pending: bool,
+    caet_vals: [f32; 4], // [C, A, E, T] in [-1.5, +1.5]
+    drag_slider: Option<usize>,
+    last_local_caet_edit: Option<Instant>,
 
     // Canvas DIB for UpdateLayeredWindow (reused across frames, zero allocs!)
     hdc_mem: HDC,
@@ -917,6 +976,9 @@ struct HudState {
     sp_close: Spring,
     sp_save: Spring,
     sp_webui: Spring,
+    sp_caet_toggle: Spring,
+    sp_caet_attach: Spring,
+    sp_caet_zero: Spring,
     anim_active: bool,
 
     hover: HitTarget,
@@ -931,9 +993,29 @@ impl HudState {
     fn cur_size(&self) -> (i32, i32) {
         if self.minimized {
             (HUD_W_MINI, HUD_H_MINI)
+        } else if self.caet_expanded {
+            (HUD_W_FULL, HUD_H_EXPANDED)
         } else {
             (HUD_W_FULL, HUD_H_FULL)
         }
+    }
+
+    fn slider_track_rect(idx: usize) -> FRect {
+        let ry = 382.0 + (idx as f32) * 27.0 + 11.0;
+        FRect::new(104.0, ry - 4.0, 240.0, ry + 4.0)
+    }
+
+    fn slider_hit_rect(idx: usize) -> FRect {
+        let ry = 382.0 + (idx as f32) * 27.0 + 11.0;
+        FRect::new(98.0, ry - 11.0, 246.0, ry + 11.0)
+    }
+
+    fn caet_rects(&self) -> (FRect, FRect, FRect, FRect) {
+        let b_toggle = FRect::new(26.0, 312.0, 290.0, 336.0);
+        let drawer_well = FRect::new(24.0, 344.0, 292.0, 490.0);
+        let b_attach = FRect::new(34.0, 351.0, 122.0, 373.0);
+        let b_zero = FRect::new(131.0, 351.0, 185.0, 373.0);
+        (b_toggle, drawer_well, b_attach, b_zero)
     }
 
     fn rects(&self) -> (FRect, FRect, FRect, FRect, FRect) {
@@ -944,7 +1026,8 @@ impl HudState {
             let empty = FRect::new(-10.0, -10.0, -10.0, -10.0);
             (body, b_min, b_cls, empty, empty)
         } else {
-            let body = FRect::new(14.0, 12.0, (HUD_W_FULL - 14) as f32, (HUD_H_FULL - 16) as f32);
+            let (_, cur_h) = self.cur_size();
+            let body = FRect::new(14.0, 12.0, (HUD_W_FULL - 14) as f32, (cur_h - 16) as f32);
             let b_min = FRect::new(225.0, 22.0, 253.0, 45.0);
             let b_cls = FRect::new(262.0, 22.0, 290.0, 45.0);
             let b_save = FRect::new(26.0, 274.0, 151.0, 302.0);
@@ -955,6 +1038,7 @@ impl HudState {
 
     fn hit_test(&self, x: f32, y: f32) -> HitTarget {
         let (body, b_min, b_cls, b_save, b_web) = self.rects();
+        let (b_toggle, _, b_attach, b_zero) = self.caet_rects();
         if b_cls.contains(x, y) {
             HitTarget::BtnClose
         } else if b_min.contains(x, y) {
@@ -963,11 +1047,55 @@ impl HudState {
             HitTarget::BtnSave
         } else if !self.minimized && b_web.contains(x, y) {
             HitTarget::BtnWebUi
+        } else if !self.minimized && b_toggle.contains(x, y) {
+            HitTarget::BtnCaetToggle
+        } else if !self.minimized && self.caet_expanded && b_attach.contains(x, y) {
+            HitTarget::BtnCaetAttach
+        } else if !self.minimized && self.caet_expanded && b_zero.contains(x, y) {
+            HitTarget::BtnCaetZero
+        } else if !self.minimized && self.caet_expanded {
+            for i in 0..4 {
+                if Self::slider_hit_rect(i).contains(x, y) {
+                    return HitTarget::SliderCaet(i);
+                }
+            }
+            if body.contains(x, y) { HitTarget::Body } else { HitTarget::None }
         } else if body.contains(x, y) {
             HitTarget::Body
         } else {
             HitTarget::None
         }
+    }
+
+    fn set_slider_from_x(&mut self, idx: usize, x: f32) -> bool {
+        let tr = Self::slider_track_rect(idx);
+        let t = ((x - tr.x0) / (tr.x1 - tr.x0).max(1.0)).clamp(0.0, 1.0);
+        let raw = CAET_SLIDER_MIN + t * (CAET_SLIDER_MAX - CAET_SLIDER_MIN);
+        // Quantize to crisp 0.05 steps with gentle snap-to-zero within +-0.04
+        let q = if raw.abs() < 0.04 {
+            0.0
+        } else {
+            (raw * 20.0).round() / 20.0
+        };
+        if (self.caet_vals[idx] - q).abs() > 1e-4 {
+            self.caet_vals[idx] = q;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn queue_caet_knobs_to_server(&mut self) {
+        if !self.data.online || !self.caet_loaded {
+            return;
+        }
+        self.caet_pending = true;
+        self.last_local_caet_edit = Some(Instant::now());
+        let body = format!(
+            "{{\"alpha_c\":{:.2},\"alpha_a\":{:.2},\"alpha_e\":{:.2},\"alpha_t\":{:.2}}}",
+            self.caet_vals[0], self.caet_vals[1], self.caet_vals[2], self.caet_vals[3]
+        );
+        post_caet_queue_async(self.host.clone(), self.port, body);
     }
 
     fn ensure_anim(&mut self) {
@@ -985,6 +1113,9 @@ impl HudState {
         self.sp_close.target = if self.pressed == HitTarget::BtnClose { -1.0 } else { 1.0 };
         self.sp_save.target = if self.pressed == HitTarget::BtnSave { -1.0 } else { 1.0 };
         self.sp_webui.target = if self.pressed == HitTarget::BtnWebUi { -1.0 } else { 1.0 };
+        self.sp_caet_toggle.target = if self.pressed == HitTarget::BtnCaetToggle { -1.0 } else { 1.0 };
+        self.sp_caet_attach.target = if self.pressed == HitTarget::BtnCaetAttach { -1.0 } else { 1.0 };
+        self.sp_caet_zero.target = if self.pressed == HitTarget::BtnCaetZero { -1.0 } else { 1.0 };
         self.ensure_anim();
     }
 
@@ -996,6 +1127,9 @@ impl HudState {
         moving |= self.sp_close.step(dt);
         moving |= self.sp_save.step(dt);
         moving |= self.sp_webui.step(dt);
+        moving |= self.sp_caet_toggle.step(dt);
+        moving |= self.sp_caet_attach.step(dt);
+        moving |= self.sp_caet_zero.step(dt);
         self.render();
         if !moving {
             self.anim_active = false;
@@ -1014,8 +1148,25 @@ impl HudState {
                 if *d != self.data {
                     self.data = d.clone();
                     self.inner_dirty = true;
+                    // Sync C.A.E.T. state from server only when user is not actively dragging a slider
+                    // and the brief post-edit grace window has elapsed!
+                    let in_grace = self
+                        .last_local_caet_edit
+                        .map_or(false, |t| t.elapsed() < Duration::from_millis(1200));
+                    if self.drag_slider.is_none() && !in_grace {
+                        self.caet_loaded = self.data.caet_loaded;
+                        self.caet_pending = self.data.caet_pending;
+                        if self.caet_loaded {
+                            self.caet_vals = [self.data.caet_c, self.data.caet_a, self.data.caet_e, self.data.caet_t];
+                        } else {
+                            self.caet_vals = [0.0; 4];
+                        }
+                    } else if self.drag_slider.is_none() && !self.data.caet_pending {
+                        // Server confirmed application of our queued change!
+                        self.caet_pending = false;
+                    }
                     // Never interrupt an active drag with a full redraw; redraw right on mouse-up!
-                    if !self.dragging {
+                    if !self.dragging && self.drag_slider.is_none() {
                         self.render();
                     }
                 }
@@ -1025,7 +1176,7 @@ impl HudState {
 
     fn rebuild_inner_cache(&mut self) {
         let full_w = HUD_W_FULL;
-        let full_h = HUD_H_FULL;
+        let full_h = HUD_H_EXPANDED;
         let total = (full_w * full_h) as usize;
         if self.cached_inner.len() != total {
             self.cached_inner.resize(total, 0);
@@ -1289,7 +1440,7 @@ impl HudState {
 
         let (w, h) = self.cur_size();
         let full_w = HUD_W_FULL;
-        let full_h = HUD_H_FULL;
+        let full_h = HUD_H_EXPANDED;
         let buf = unsafe { std::slice::from_raw_parts_mut(self.bits, (full_w * full_h) as usize) };
         // Clear active region to transparent
         for py in 0..h {
@@ -1433,6 +1584,200 @@ impl HudState {
                     self.text.font_med, DT_CENTER, col_txt_hi,
                 );
             }
+
+            // 5. Optional Expandable C.A.E.T. Drawer Toggle Pill
+            let (b_toggle, drawer_well, b_attach, b_zero) = self.caet_rects();
+            let col_txt_mid = Rgba::new(186, 178, 224, 255);
+            let col_txt_dim = Rgba::new(136, 128, 178, 255);
+            let col_track = Rgba::new(21, 17, 46, 255);
+            draw_btn(
+                buf,
+                b_toggle,
+                self.sp_caet_toggle.pos,
+                self.hover == HitTarget::BtnCaetToggle,
+                Rgba::new(42, 34, 86, 240),
+                Rgba::new(32, 25, 68, 244),
+                Rgba::new(56, 46, 112, 250),
+                Rgba::new(42, 34, 88, 250),
+                2.2,
+                2.2,
+                6.0,
+            );
+            let caet_dot_col = if self.caet_pending {
+                Rgba::new(244, 182, 104, 255) // Amber: queued for next gen
+            } else if self.caet_loaded {
+                Rgba::new(130, 226, 198, 255) // Mint: attached & live
+            } else {
+                Rgba::new(112, 104, 152, 255) // Dim: detached (0 MB)
+            };
+            draw_parabolic_pillow(
+                buf, full_w, full_h,
+                FRect::new(34.0, 320.5, 41.0, 327.5),
+                1.2, 1.2, 3.2, caet_dot_col, caet_dot_col,
+            );
+            let state_badge = if self.caet_pending {
+                if self.caet_expanded { "QUEUED  \u{25B4}" } else { "QUEUED  \u{25BE}" }
+            } else if self.caet_loaded {
+                if self.caet_expanded { "LIVE  \u{25B4}" } else { "LIVE  \u{25BE}" }
+            } else if self.caet_expanded {
+                "OFF  \u{25B4}"
+            } else {
+                "OFF  \u{25BE}"
+            };
+            unsafe {
+                self.text.draw_text(
+                    buf, full_w, full_h, "C.A.E.T. Steering",
+                    FRect::new(47.0, 312.0, 195.0, 336.0),
+                    self.text.font_small, DT_LEFT, col_txt_hi,
+                );
+                self.text.draw_text(
+                    buf, full_w, full_h, state_badge,
+                    FRect::new(195.0, 312.0, 282.0, 336.0),
+                    self.text.font_small, DT_RIGHT,
+                    if self.caet_loaded || self.caet_pending { caet_dot_col } else { col_txt_dim },
+                );
+            }
+
+            // 6. Expanded C.A.E.T. Controls Drawer (recessed parabolic well + Attach/Detach + 4 sliders!)
+            if self.caet_expanded {
+                let col_well_t = Rgba::new(37, 30, 74, 232);
+                let col_well_b = Rgba::new(29, 23, 60, 236);
+                draw_parabolic_pillow(buf, full_w, full_h, drawer_well, 2.2, 2.0, 11.0, col_well_t, col_well_b);
+
+                // Attach / Detach cushion button
+                let (at_t, at_b, at_ht, at_hb, at_lbl) = if self.caet_loaded {
+                    (
+                        Rgba::new(98, 52, 136, 255),
+                        Rgba::new(72, 36, 104, 255),
+                        Rgba::new(122, 66, 166, 255),
+                        Rgba::new(92, 48, 128, 255),
+                        "Detach",
+                    )
+                } else {
+                    (
+                        Rgba::new(58, 72, 146, 255),
+                        Rgba::new(42, 52, 112, 255),
+                        Rgba::new(78, 96, 184, 255),
+                        Rgba::new(56, 70, 142, 255),
+                        "Attach",
+                    )
+                };
+                draw_btn(
+                    buf, b_attach, self.sp_caet_attach.pos,
+                    self.hover == HitTarget::BtnCaetAttach,
+                    at_t, at_b, at_ht, at_hb, 2.4, 2.8, 5.2,
+                );
+                draw_btn(
+                    buf, b_zero, self.sp_caet_zero.pos,
+                    self.hover == HitTarget::BtnCaetZero,
+                    Rgba::new(52, 44, 98, 255),
+                    Rgba::new(38, 32, 76, 255),
+                    Rgba::new(70, 58, 128, 255),
+                    Rgba::new(52, 44, 98, 255),
+                    2.0, 2.4, 5.0,
+                );
+                let drawer_status = if !self.data.online {
+                    "Offline"
+                } else if self.caet_pending {
+                    "Next gen..."
+                } else if self.caet_loaded {
+                    "Attached"
+                } else {
+                    "0 MB VRAM"
+                };
+                unsafe {
+                    self.text.draw_text(buf, full_w, full_h, at_lbl, b_attach, self.text.font_small, DT_CENTER, col_txt_hi);
+                    self.text.draw_text(buf, full_w, full_h, "Zero", b_zero, self.text.font_small, DT_CENTER, col_txt_mid);
+                    self.text.draw_text(
+                        buf, full_w, full_h, drawer_status,
+                        FRect::new(190.0, 351.0, 284.0, 373.0),
+                        self.text.font_small, DT_RIGHT,
+                        if self.caet_pending { caet_dot_col } else { col_txt_dim },
+                    );
+                }
+
+                // 4 Parabolic Sliders: C, A, E, T (-1.50 .. +1.50, centered at 0.00!)
+                let specs = [
+                    ("C · Rule",  Rgba::new(142, 118, 255, 255), Rgba::new(186, 152, 255, 255)),
+                    ("A · Tool",  Rgba::new(88, 162, 255, 255),  Rgba::new(132, 212, 255, 255)),
+                    ("E · Fact",  Rgba::new(86, 206, 186, 255),  Rgba::new(134, 238, 216, 255)),
+                    ("T · Taint", Rgba::new(208, 116, 236, 255), Rgba::new(242, 156, 255, 255)),
+                ];
+                let enabled = self.caet_loaded;
+                for i in 0..4 {
+                    let (lbl, c_lo, c_hi) = specs[i];
+                    let tr = Self::slider_track_rect(i);
+                    let val = self.caet_vals[i].clamp(CAET_SLIDER_MIN, CAET_SLIDER_MAX);
+                    let frac = (val - CAET_SLIDER_MIN) / (CAET_SLIDER_MAX - CAET_SLIDER_MIN);
+                    let cx0 = 0.5 * (tr.x0 + tr.x1);
+                    let thumb_x = tr.x0 + frac * (tr.x1 - tr.x0);
+                    let ry = tr.cy();
+
+                    // Recessed parabolic track
+                    draw_parabolic_pillow(buf, full_w, full_h, tr, 1.2, 1.0, 4.0, col_track, col_track);
+
+                    // Subtle center-zero pip
+                    draw_parabolic_pillow(
+                        buf, full_w, full_h,
+                        FRect::new(cx0 - 1.2, ry - 5.0, cx0 + 1.2, ry + 5.0),
+                        0.4, 0.5, 1.2,
+                        Rgba::new(92, 82, 146, 200),
+                        Rgba::new(92, 82, 146, 200),
+                    );
+
+                    // Signed parabolic fill from center (0.00) to thumb_x
+                    let fx0 = cx0.min(thumb_x);
+                    let fx1 = cx0.max(thumb_x);
+                    if enabled && (fx1 - fx0) > 2.5 {
+                        draw_parabolic_pillow(
+                            buf, full_w, full_h,
+                            FRect::new(fx0, tr.y0 + 0.5, fx1, tr.y1 - 0.5),
+                            0.9, 1.0, 3.2, c_lo, c_hi,
+                        );
+                    }
+
+                    // Parabolic cushion thumb (deflates concave when actively dragged!)
+                    let is_drag = self.drag_slider == Some(i);
+                    let is_hov = self.hover == HitTarget::SliderCaet(i);
+                    let thumb_sp = if is_drag { -1.0f32 } else { 1.0f32 };
+                    let (th_t, th_b) = if !enabled {
+                        (Rgba::new(66, 58, 104, 220), Rgba::new(50, 44, 82, 220))
+                    } else if is_drag || is_hov {
+                        (Rgba::new(236, 232, 255, 255), c_hi)
+                    } else {
+                        (c_hi, c_lo)
+                    };
+                    draw_parabolic_pillow(
+                        buf, full_w, full_h,
+                        FRect::new(thumb_x - 5.5, ry - 6.5, thumb_x + 5.5, ry + 6.5),
+                        thumb_sp * 2.0,
+                        thumb_sp * 2.0,
+                        3.6,
+                        th_t,
+                        th_b,
+                    );
+
+                    let val_str = if val.abs() < 0.005 {
+                        "0.00".to_string()
+                    } else {
+                        format!("{:+.2}", val)
+                    };
+                    unsafe {
+                        self.text.draw_text(
+                            buf, full_w, full_h, lbl,
+                            FRect::new(34.0, ry - 9.0, 100.0, ry + 9.0),
+                            self.text.font_small, DT_LEFT,
+                            if enabled { col_txt_mid } else { col_txt_dim },
+                        );
+                        self.text.draw_text(
+                            buf, full_w, full_h, &val_str,
+                            FRect::new(244.0, ry - 9.0, 286.0, ry + 9.0),
+                            self.text.font_small, DT_RIGHT,
+                            if enabled { col_txt_hi } else { col_txt_dim },
+                        );
+                    }
+                }
+            }
         }
 
         // Push premultiplied 32-bit BGRA bitmap directly to Win32 Layered Window!
@@ -1549,7 +1894,11 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             HUD.with(|cell| {
                 if let Ok(mut g) = cell.try_borrow_mut() {
                     if let Some(ref mut h) = *g {
-                        if h.dragging {
+                        if let Some(si) = h.drag_slider {
+                            if h.set_slider_from_x(si, x) {
+                                h.render();
+                            }
+                        } else if h.dragging {
                             let mut cur = POINT { x: 0, y: 0 };
                             GetCursorPos(&mut cur);
                             let nx = h.drag_start_win.x + (cur.x - h.drag_start_cursor.x);
@@ -1574,7 +1923,14 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             }
                             let is_btn = matches!(
                                 ht,
-                                HitTarget::BtnMin | HitTarget::BtnClose | HitTarget::BtnSave | HitTarget::BtnWebUi
+                                HitTarget::BtnMin
+                                    | HitTarget::BtnClose
+                                    | HitTarget::BtnSave
+                                    | HitTarget::BtnWebUi
+                                    | HitTarget::BtnCaetToggle
+                                    | HitTarget::BtnCaetAttach
+                                    | HitTarget::BtnCaetZero
+                                    | HitTarget::SliderCaet(_)
                             );
                             let cur = LoadCursorW(std::ptr::null_mut(), if is_btn { IDC_HAND } else { IDC_ARROW });
                             windows_sys::Win32::UI::WindowsAndMessaging::SetCursor(cur);
@@ -1591,7 +1947,14 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     if let Some(ref mut h) = *g {
                         let ht = h.hit_test(x, y);
                         h.pressed = ht;
-                        if ht == HitTarget::Body {
+                        if let HitTarget::SliderCaet(si) = ht {
+                            if h.caet_loaded {
+                                h.drag_slider = Some(si);
+                                h.set_slider_from_x(si, x);
+                                SetCapture(hwnd);
+                                h.render();
+                            }
+                        } else if ht == HitTarget::Body {
                             h.dragging = true;
                             let mut cur = POINT { x: 0, y: 0 };
                             GetCursorPos(&mut cur);
@@ -1600,8 +1963,9 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                             h.drag_start_cursor = cur;
                             h.drag_start_win = POINT { x: wr.left, y: wr.top };
                             h.last_win_pos = h.drag_start_win;
-                        }
-                        if ht != HitTarget::None {
+                            SetCapture(hwnd);
+                            h.update_spring_targets();
+                        } else if ht != HitTarget::None {
                             SetCapture(hwnd);
                             h.update_spring_targets();
                         }
@@ -1616,11 +1980,17 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 if let Ok(mut g) = cell.try_borrow_mut() {
                     if let Some(ref mut h) = *g {
                         ReleaseCapture();
+                        let was_slider = h.drag_slider.take();
                         let was_pressed = h.pressed;
                         h.pressed = HitTarget::None;
                         h.dragging = false;
                         let up_hit = h.hit_test(x, y);
                         h.hover = up_hit;
+                        if was_slider.is_some() {
+                            h.queue_caet_knobs_to_server();
+                            h.render();
+                            return;
+                        }
                         h.update_spring_targets();
 
                         if was_pressed == up_hit {
@@ -1660,6 +2030,51 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                                 }
                                 HitTarget::BtnWebUi => {
                                     open_url(&format!("http://{}:{}/ui", h.host, h.port));
+                                }
+                                HitTarget::BtnCaetToggle => {
+                                    h.caet_expanded = !h.caet_expanded;
+                                    let (nw, nh) = h.cur_size();
+                                    SetWindowPos(
+                                        hwnd,
+                                        HWND_TOPMOST,
+                                        0,
+                                        0,
+                                        nw,
+                                        nh,
+                                        SWP_NOMOVE | SWP_NOACTIVATE,
+                                    );
+                                    h.sp_body.pos = 0.35;
+                                    h.update_spring_targets();
+                                    h.render();
+                                }
+                                HitTarget::BtnCaetAttach => {
+                                    if h.data.online {
+                                        h.last_local_caet_edit = Some(Instant::now());
+                                        h.caet_pending = true;
+                                        if h.caet_loaded {
+                                            h.caet_loaded = false;
+                                            h.caet_vals = [0.0; 4];
+                                            post_caet_queue_async(
+                                                h.host.clone(),
+                                                h.port,
+                                                "{\"unload\":true}".to_string(),
+                                            );
+                                        } else {
+                                            h.caet_loaded = true;
+                                            let body = format!(
+                                                "{{\"path\":\"{}\",\"alpha_c\":{:.2},\"alpha_a\":{:.2},\"alpha_e\":{:.2},\"alpha_t\":{:.2}}}",
+                                                DEFAULT_CAET_BANK,
+                                                h.caet_vals[0], h.caet_vals[1], h.caet_vals[2], h.caet_vals[3]
+                                            );
+                                            post_caet_queue_async(h.host.clone(), h.port, body);
+                                        }
+                                        h.render();
+                                    }
+                                }
+                                HitTarget::BtnCaetZero => {
+                                    h.caet_vals = [0.0; 4];
+                                    h.queue_caet_knobs_to_server();
+                                    h.render();
                                 }
                                 _ => {}
                             }
@@ -1765,7 +2180,7 @@ pub fn init(host: &str, port: u16, ram_min_gb: f64, initially_visible: bool) {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: HUD_W_FULL,
-                biHeight: -HUD_H_FULL,
+                biHeight: -HUD_H_EXPANDED,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB,
@@ -1781,14 +2196,20 @@ pub fn init(host: &str, port: u16, ram_min_gb: f64, initially_visible: bool) {
         let hbmp = CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits_ptr, std::ptr::null_mut(), 0);
         SelectObject(hdc_mem, hbmp);
 
-        let text = TextSurface::new(HUD_W_FULL, HUD_H_FULL);
+        let text = TextSurface::new(HUD_W_FULL, HUD_H_EXPANDED);
         let mut st = HudState {
             hwnd,
             host: host_u,
             port,
             visible: initially_visible,
             minimized: false,
+            caet_expanded: false,
             data: HudData::default(),
+            caet_loaded: false,
+            caet_pending: false,
+            caet_vals: [0.0; 4],
+            drag_slider: None,
+            last_local_caet_edit: None,
             hdc_mem,
             hbmp,
             bits: bits_ptr as *mut u32,
@@ -1800,6 +2221,9 @@ pub fn init(host: &str, port: u16, ram_min_gb: f64, initially_visible: bool) {
             sp_close: Spring::new(1.0),
             sp_save: Spring::new(1.0),
             sp_webui: Spring::new(1.0),
+            sp_caet_toggle: Spring::new(1.0),
+            sp_caet_attach: Spring::new(1.0),
+            sp_caet_zero: Spring::new(1.0),
             anim_active: false,
             hover: HitTarget::None,
             pressed: HitTarget::None,
@@ -1905,7 +2329,7 @@ mod hud_visual_test {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                     biWidth: HUD_W_FULL,
-                    biHeight: -HUD_H_FULL,
+                    biHeight: -HUD_H_EXPANDED,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB,
@@ -1920,7 +2344,7 @@ mod hud_visual_test {
             let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
             let hbmp = CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits_ptr, std::ptr::null_mut(), 0);
             SelectObject(hdc_mem, hbmp);
-            let text = TextSurface::new(HUD_W_FULL, HUD_H_FULL);
+            let text = TextSurface::new(HUD_W_FULL, HUD_H_EXPANDED);
 
             let mut st = HudState {
                 hwnd: std::ptr::null_mut(),
@@ -1928,6 +2352,7 @@ mod hud_visual_test {
                 port: 8000,
                 visible: true,
                 minimized: false,
+                caet_expanded: false,
                 data: HudData {
                     online: true,
                     phase_id: 3,
@@ -1943,7 +2368,18 @@ mod hud_visual_test {
                     sys_avail_mb: 3900,
                     sys_total_mb: 16384,
                     gpu_lost: false,
+                    caet_loaded: false,
+                    caet_pending: false,
+                    caet_c: 0.0,
+                    caet_a: 0.0,
+                    caet_e: 0.0,
+                    caet_t: 0.0,
                 },
+                caet_loaded: false,
+                caet_pending: false,
+                caet_vals: [0.0; 4],
+                drag_slider: None,
+                last_local_caet_edit: None,
                 hdc_mem,
                 hbmp,
                 bits: bits_ptr as *mut u32,
@@ -1955,6 +2391,9 @@ mod hud_visual_test {
                 sp_close: Spring::new(1.0),
                 sp_save: Spring::new(1.0),
                 sp_webui: Spring::new(1.0),
+                sp_caet_toggle: Spring::new(1.0),
+                sp_caet_attach: Spring::new(1.0),
+                sp_caet_zero: Spring::new(1.0),
                 anim_active: false,
                 hover: HitTarget::None,
                 pressed: HitTarget::None,
@@ -1966,7 +2405,7 @@ mod hud_visual_test {
 
             let composite_panel = |st: &HudState, img: &mut image::RgbaImage, ox: u32, oy: u32| {
                 let (w, h) = st.cur_size();
-                let buf = std::slice::from_raw_parts(st.bits, (HUD_W_FULL * HUD_H_FULL) as usize);
+                let buf = std::slice::from_raw_parts(st.bits, (HUD_W_FULL * HUD_H_EXPANDED) as usize);
                 for y in 0..h {
                     for x in 0..w {
                         let p = buf[(y * HUD_W_FULL + x) as usize];
@@ -1985,13 +2424,13 @@ mod hud_visual_test {
             };
 
             let cw = (HUD_W_FULL * 2 + 48) as u32;
-            let ch = (HUD_H_FULL + HUD_H_MINI + 48) as u32;
+            let ch = (HUD_H_EXPANDED + 40) as u32;
             let mut canvas = image::RgbaImage::from_fn(cw, ch, |x, y| {
                 let c = if ((x / 16) + (y / 16)) % 2 == 0 { 22u8 } else { 28u8 };
                 image::Rgba([c, c + 2, c + 10, 255])
             });
 
-            // 1. Resting Inflated state (left) + benchmark full vs cached-anim frame time
+            // 1. Resting Collapsed state (top-left) + benchmark
             let t0 = std::time::Instant::now();
             st.render();
             let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2001,16 +2440,24 @@ mod hud_visual_test {
                 st.render();
             }
             let anim_ms = t1.elapsed().as_secs_f64() * 1000.0 / 20.0;
-            eprintln!("[HUD bench] full render (with inner rebuild): {:.2} ms | cached anim frame: {:.2} ms", full_ms, anim_ms);
+            eprintln!("[HUD bench] full render: {:.2} ms | cached anim frame: {:.2} ms", full_ms, anim_ms);
             st.sp_body.pos = 1.0;
             st.render();
             composite_panel(&st, &mut canvas, 16, 16);
 
-            // 2. Deflated concave state (right: grabbed main body + Save KV & Close pressed + Prefetching 62%)
-            st.sp_body.pos = -1.0;
-            st.sp_save.pos = -1.0;
-            st.sp_close.pos = -1.0;
-            st.hover = HitTarget::BtnSave;
+            // 2. Minimized compact mini-pill (bottom-left below collapsed HUD)
+            st.minimized = true;
+            st.inner_dirty = true;
+            st.render();
+            composite_panel(&st, &mut canvas, 16, (HUD_H_FULL + 32) as u32);
+
+            // 3. Expanded C.A.E.T. Drawer state (right: Attached + Live sliders + C thumb dragged concave!)
+            st.minimized = false;
+            st.caet_expanded = true;
+            st.caet_loaded = true;
+            st.caet_pending = false;
+            st.caet_vals = [-0.75, 0.50, 1.00, 0.85];
+            st.drag_slider = Some(0);
             st.data.phase_id = 2;
             st.data.phase = "Prefetching...".to_string();
             st.data.prefill_done = 4028;
@@ -2018,16 +2465,6 @@ mod hud_visual_test {
             st.inner_dirty = true;
             st.render();
             composite_panel(&st, &mut canvas, (HUD_W_FULL + 32) as u32, 16);
-
-            // 3. Minimized compact mini-pill (bottom left)
-            st.minimized = true;
-            st.inner_dirty = true;
-            st.sp_body.pos = 1.0;
-            st.sp_save.pos = 1.0;
-            st.sp_close.pos = 1.0;
-            st.hover = HitTarget::None;
-            st.render();
-            composite_panel(&st, &mut canvas, 16, (HUD_H_FULL + 28) as u32);
 
             canvas.save(&out_dir).expect("save preview png");
             // Prevent Drop from calling DestroyWindow on null hwnd

@@ -31,7 +31,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -1655,6 +1655,12 @@ pub struct HudMetrics {
     pub decode_tps_x10: AtomicU32,
     pub ram_min_mb: AtomicU32,
     pub ram_cache_used_mb: AtomicU32,
+    pub caet_loaded: AtomicBool,
+    pub caet_pending: AtomicBool,
+    pub caet_c_x100: AtomicI32,
+    pub caet_a_x100: AtomicI32,
+    pub caet_e_x100: AtomicI32,
+    pub caet_t_x100: AtomicI32,
 }
 
 impl HudMetrics {
@@ -1669,6 +1675,12 @@ impl HudMetrics {
             decode_tps_x10: AtomicU32::new(0),
             ram_min_mb: AtomicU32::new((ram_min_gb.max(0.0) * 1024.0) as u32),
             ram_cache_used_mb: AtomicU32::new(0),
+            caet_loaded: AtomicBool::new(false),
+            caet_pending: AtomicBool::new(false),
+            caet_c_x100: AtomicI32::new(0),
+            caet_a_x100: AtomicI32::new(0),
+            caet_e_x100: AtomicI32::new(0),
+            caet_t_x100: AtomicI32::new(0),
         }
     }
 
@@ -2372,6 +2384,13 @@ impl NemoChonkEngine {
         }
 
         let hud = Arc::new(HudMetrics::new(cfg.max_seq_len, expert_cache.ram_min_gb));
+        if let Some(ref c) = caet {
+            hud.caet_loaded.store(true, Ordering::Relaxed);
+            hud.caet_c_x100.store((c.knobs.alpha_c * 100.0).round() as i32, Ordering::Relaxed);
+            hud.caet_a_x100.store((c.knobs.alpha_a * 100.0).round() as i32, Ordering::Relaxed);
+            hud.caet_e_x100.store((c.knobs.alpha_e * 100.0).round() as i32, Ordering::Relaxed);
+            hud.caet_t_x100.store((c.knobs.alpha_t * 100.0).round() as i32, Ordering::Relaxed);
+        }
         Ok(Self {
             ctx,
             hud,
@@ -2509,6 +2528,22 @@ impl NemoChonkEngine {
         }
     }
 
+    pub fn sync_hud_caet(&self) {
+        if let Some(ref c) = self.caet {
+            self.hud.caet_loaded.store(true, Ordering::Relaxed);
+            self.hud.caet_c_x100.store((c.knobs.alpha_c * 100.0).round() as i32, Ordering::Relaxed);
+            self.hud.caet_a_x100.store((c.knobs.alpha_a * 100.0).round() as i32, Ordering::Relaxed);
+            self.hud.caet_e_x100.store((c.knobs.alpha_e * 100.0).round() as i32, Ordering::Relaxed);
+            self.hud.caet_t_x100.store((c.knobs.alpha_t * 100.0).round() as i32, Ordering::Relaxed);
+        } else {
+            self.hud.caet_loaded.store(false, Ordering::Relaxed);
+            self.hud.caet_c_x100.store(0, Ordering::Relaxed);
+            self.hud.caet_a_x100.store(0, Ordering::Relaxed);
+            self.hud.caet_e_x100.store(0, Ordering::Relaxed);
+            self.hud.caet_t_x100.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Load (or hot-swap) a calibrated C.A.E.T. Meta-Expert Bank (`.caet.json`) onto GPU.
     pub fn load_caet_bank(&mut self, path: &Path, knobs: CaetKnobs) -> Result<()> {
         let ctrl = RuntimeCaetController::load(&self.ctx, path, self.blocks.len(), knobs)?;
@@ -2522,6 +2557,7 @@ impl NemoChonkEngine {
         self.prefill_ckpts.clear();
         self.kv_tokens.clear();
         self.kv_img_sigs.clear();
+        self.sync_hud_caet();
         Ok(())
     }
 
@@ -2538,6 +2574,7 @@ impl NemoChonkEngine {
             self.kv_tokens.clear();
             self.kv_img_sigs.clear();
         }
+        self.sync_hud_caet();
         Ok(true)
     }
 
@@ -2553,6 +2590,7 @@ impl NemoChonkEngine {
             self.prefill_ckpts.clear();
             self.kv_tokens.clear();
             self.kv_img_sigs.clear();
+            self.sync_hud_caet();
         }
     }
 

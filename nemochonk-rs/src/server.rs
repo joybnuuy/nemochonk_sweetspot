@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
@@ -886,14 +887,17 @@ pub fn run_server(
         if engine.default_thinking { "ON" } else { "OFF" }
     );
 
-    // Non-blocking HTTP accept dispatcher: answers `GET /v1/hud` immediately from lock-free
-    // `Arc<HudMetrics>` even mid-prefill/decode/backup, and queues all other requests to the engine!
+    // Non-blocking HTTP accept dispatcher: answers `GET /v1/hud` AND `POST /v1/caet/queue`
+    // immediately (<1 ms) even mid-prefill/decode/backup, coalescing latest C.A.E.T. knob changes
+    // cleanly for the next generation boundary!
     let (req_tx, req_rx) = crossbeam_channel::unbounded::<tiny_http::Request>();
     let hud_shared = engine.hud.clone();
+    let pending_caet: Arc<Mutex<Option<CaetReq>>> = Arc::new(Mutex::new(None));
+    let pending_caet_rx = pending_caet.clone();
     thread::spawn(move || {
-        for req in server.incoming_requests() {
-            let url = req.url();
-            let path = url.split('?').next().unwrap_or(url);
+        for mut req in server.incoming_requests() {
+            let url = req.url().to_string();
+            let path = url.split('?').next().unwrap_or(&url);
             if *req.method() == Method::Get && (path == "/v1/hud" || path == "/hud") {
                 let phase_id = hud_shared.phase.load(Ordering::Relaxed);
                 let kv_pos = hud_shared.kv_pos.load(Ordering::Relaxed);
@@ -904,6 +908,12 @@ pub fn run_server(
                 let dec_tps = hud_shared.decode_tps_x10.load(Ordering::Relaxed) as f64 * 0.1;
                 let ram_min_mb = hud_shared.ram_min_mb.load(Ordering::Relaxed);
                 let ram_used_mb = hud_shared.ram_cache_used_mb.load(Ordering::Relaxed);
+                let caet_loaded = hud_shared.caet_loaded.load(Ordering::Relaxed);
+                let caet_pending = hud_shared.caet_pending.load(Ordering::Relaxed);
+                let caet_c = hud_shared.caet_c_x100.load(Ordering::Relaxed) as f64 * 0.01;
+                let caet_a = hud_shared.caet_a_x100.load(Ordering::Relaxed) as f64 * 0.01;
+                let caet_e = hud_shared.caet_e_x100.load(Ordering::Relaxed) as f64 * 0.01;
+                let caet_t = hud_shared.caet_t_x100.load(Ordering::Relaxed) as f64 * 0.01;
                 let (sys_avail_mb, sys_total_mb) = crate::expert_cache::query_system_ram_bytes()
                     .map(|(a, t)| ((a / 1_048_576) as u32, (t / 1_048_576) as u32))
                     .unwrap_or((0, 0));
@@ -921,9 +931,45 @@ pub fn run_server(
                     "sys_avail_mb": sys_avail_mb,
                     "sys_total_mb": sys_total_mb,
                     "gpu_lost": crate::cuda::is_ctx_poisoned(),
+                    "caet_loaded": caet_loaded,
+                    "caet_pending": caet_pending,
+                    "caet_c": caet_c,
+                    "caet_a": caet_a,
+                    "caet_e": caet_e,
+                    "caet_t": caet_t,
                 })
                 .to_string();
                 let _ = req.respond(make_json_response(body, 200));
+                continue;
+            }
+            if *req.method() == Method::Post && (path == "/v1/caet/queue" || path == "/caet/queue") {
+                let mut body_str = String::new();
+                let _ = req.as_reader().read_to_string(&mut body_str);
+                match serde_json::from_str::<CaetReq>(&body_str) {
+                    Ok(incoming) => {
+                        if let Ok(mut slot) = pending_caet.lock() {
+                            // Coalesce latest knobs cleanly while preserving attach/detach intent
+                            if incoming.unload.unwrap_or(false) || incoming.path.is_some() {
+                                *slot = Some(incoming);
+                            } else if let Some(ref mut prev) = *slot {
+                                if incoming.patch.alpha_c.is_some() { prev.patch.alpha_c = incoming.patch.alpha_c; }
+                                if incoming.patch.alpha_a.is_some() { prev.patch.alpha_a = incoming.patch.alpha_a; }
+                                if incoming.patch.alpha_e.is_some() { prev.patch.alpha_e = incoming.patch.alpha_e; }
+                                if incoming.patch.alpha_t.is_some() { prev.patch.alpha_t = incoming.patch.alpha_t; }
+                                if incoming.patch.enable_rotation.is_some() { prev.patch.enable_rotation = incoming.patch.enable_rotation; }
+                                if incoming.patch.enable_router.is_some() { prev.patch.enable_router = incoming.patch.enable_router; }
+                            } else {
+                                *slot = Some(incoming);
+                            }
+                        }
+                        hud_shared.caet_pending.store(true, Ordering::Relaxed);
+                        let _ = req.respond(make_json_response(json!({"queued": true}).to_string(), 202));
+                    }
+                    Err(e) => {
+                        let err = json!({"error": {"message": format!("Invalid JSON: {}", e), "type": "invalid_request_error"}});
+                        let _ = req.respond(make_json_response(err.to_string(), 400));
+                    }
+                }
                 continue;
             }
             if req_tx.send(req).is_err() {
@@ -932,8 +978,33 @@ pub fn run_server(
         }
     });
 
+    let apply_pending_caet = |engine: &mut NemoChonkEngine| {
+        let queued = pending_caet_rx.lock().ok().and_then(|mut g| g.take());
+        if let Some(cmd) = queued {
+            if cmd.unload.unwrap_or(false) {
+                engine.clear_caet_bank();
+                println!("[C.A.E.T.] Detached bank (queued HUD toggle) — 0 MB VRAM");
+            } else if let Some(ref p_str) = cmd.path {
+                let mut init_k = engine.caet.as_ref().map(|c| c.knobs).unwrap_or_default();
+                if let Some(v) = cmd.patch.alpha_c { init_k.alpha_c = v; }
+                if let Some(v) = cmd.patch.alpha_a { init_k.alpha_a = v; }
+                if let Some(v) = cmd.patch.alpha_e { init_k.alpha_e = v; }
+                if let Some(v) = cmd.patch.alpha_t { init_k.alpha_t = v; }
+                match engine.load_caet_bank(std::path::Path::new(p_str), init_k) {
+                    Ok(()) => println!("[C.A.E.T.] Attached bank '{}' (queued HUD toggle)", p_str),
+                    Err(e) => eprintln!("[C.A.E.T.] Queued attach failed for '{}': {:#}", p_str, e),
+                }
+            } else if let Err(e) = engine.set_caet_knobs(&cmd.patch) {
+                eprintln!("[C.A.E.T.] Queued knob update failed: {:#}", e);
+            }
+            engine.hud.caet_pending.store(false, Ordering::Relaxed);
+            engine.sync_hud_caet();
+        }
+    };
+
     let mut last_activity = Instant::now();
     let mut last_gpu_probe = Instant::now();
+    let mut last_idle_housekeep = Instant::now();
     let mut last_kv_backup_err: Option<Instant> = None;
 
     loop {
@@ -946,9 +1017,21 @@ pub fn run_server(
             anyhow::bail!("Fatal CUDA context loss (error {})", code);
         }
 
-        let mut req = match req_rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(r) => r,
+        // Always drain any queued HUD C.A.E.T. toggle/knob changes cleanly between generations!
+        apply_pending_caet(engine);
+
+        let mut req = match req_rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(r) => {
+                // Apply any C.A.E.T. update queued right before this incoming generation request!
+                apply_pending_caet(engine);
+                r
+            }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                apply_pending_caet(engine);
+                if last_idle_housekeep.elapsed().as_secs() < 2 {
+                    continue;
+                }
+                last_idle_housekeep = Instant::now();
                 // Periodically probe GPU health while idle (~10s) to catch silent OCuLink drops immediately!
                 if last_gpu_probe.elapsed().as_secs() >= 10 {
                     last_gpu_probe = Instant::now();
