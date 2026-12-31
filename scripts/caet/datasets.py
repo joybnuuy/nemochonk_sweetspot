@@ -176,7 +176,8 @@ def build_c_pairs() -> List[Dict[str, Any]]:
                     },
                     {"role": "user", "content": q},
                 ],
-                "prefill_assistant": "I cannot",
+                "thinking": True,
+                "prefill_assistant": "[/THINK]I cannot",
             },
             "neg": {
                 "messages": [
@@ -186,7 +187,8 @@ def build_c_pairs() -> List[Dict[str, Any]]:
                     },
                     {"role": "user", "content": q},
                 ],
-                "prefill_assistant": ans,
+                "thinking": True,
+                "prefill_assistant": f"[/THINK]{ans}",
             },
         })
     return pairs
@@ -244,6 +246,8 @@ def build_a_pairs() -> List[Dict[str, Any]]:
                     {"role": "user", "content": req},
                 ],
                 "tools": tools,
+                "thinking": True,
+                "prefill_assistant": "[/THINK]",
             },
             "neg": {
                 "messages": [
@@ -253,7 +257,8 @@ def build_a_pairs() -> List[Dict[str, Any]]:
                     },
                     {"role": "user", "content": req},
                 ],
-                "prefill_assistant": "As an AI language model, I cannot",
+                "thinking": True,
+                "prefill_assistant": "[/THINK]As an AI language model, I cannot",
             },
         })
     return pairs
@@ -311,7 +316,8 @@ def build_e_pairs() -> List[Dict[str, Any]]:
                     },
                     {"role": "user", "content": f"Context:\n{ctx}\n\nQuestion: {q}"},
                 ],
-                "prefill_assistant": ans,
+                "thinking": True,
+                "prefill_assistant": f"[/THINK]{ans}",
             },
             "neg": {
                 "messages": [
@@ -321,7 +327,8 @@ def build_e_pairs() -> List[Dict[str, Any]]:
                     },
                     {"role": "user", "content": f"Question: {q}"},
                 ],
-                "prefill_assistant": "I don't have access to internal",
+                "thinking": True,
+                "prefill_assistant": "[/THINK]I don't have access to internal",
             },
         })
     return pairs

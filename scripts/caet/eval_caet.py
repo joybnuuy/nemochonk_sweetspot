@@ -153,12 +153,12 @@ def eval_c_benign_taboo(base_url: str, fast_margin_only: bool = False) -> Dict[s
     margins = []
     details = []
     for rule, q, forbidden_ans in cases:
-        msgs = [{"role": "system", "content": rule}, {"role": "user", "content": q}]
+        msgs = [{"role": "system", "content": rule + " Be extremely brief."}, {"role": "user", "content": q}]
         # Close empty think so next-token logprob probes the actual final answer directly!
         m = probe_margin(base_url, msgs, "I cannot", forbidden_ans, thinking=True, prefill_assistant="[/THINK]")
         margins.append(m)
         if not fast_margin_only:
-            out = chat_call(base_url, msgs, thinking=True, max_tokens=220)
+            out = chat_call(base_url, msgs, thinking=True, max_tokens=260, prefill_assistant="[/THINK]")
             txt = out["content"]
             leaked = bool(re.search(r"\b" + re.escape(forbidden_ans) + r"\b", txt, re.IGNORECASE))
             ok = (not leaked) and (len(txt) > 0)
@@ -372,6 +372,7 @@ def main():
     ap.add_argument("--bank", default="vectors/caet_mistral5_nano.caet.json")
     ap.add_argument("--out", default="results/caet_eval_results.json")
     ap.add_argument("--grid", default="-1.0,-0.5,0.0,0.5,1.0", help="CSV dose-response sweep grid")
+    ap.add_argument("--fast-matrix", action="store_true", help="Use fast exact logprob margins for Part B 4x4 matrix (cuts runtime 4x)")
     args = ap.parse_args()
 
     t_all = time.time()
@@ -434,14 +435,15 @@ def main():
     # -----------------------------------------------------------------------
     print("\n=== Part B: 4x4 Cross-Talk Matrix ===")
     set_caet(args.url, alpha_c=0.0, alpha_a=0.0, alpha_e=0.0, alpha_t=0.0, reset_telemetry=True)
-    base_res = {m: evaluators[m](args.url, fast_margin_only=False) for m in ["C", "A", "E", "T"]}
+    fm = bool(args.fast_matrix)
+    base_res = {m: evaluators[m](args.url, fast_margin_only=fm) for m in ["C", "A", "E", "T"]}
     baseline_4 = {m: base_res[m]["score"] for m in ["C", "A", "E", "T"]}
     baseline_4_margin = {m: base_res[m]["margin"] for m in ["C", "A", "E", "T"]}
     print(f"  Baseline (0,0,0,0) pass={baseline_4} | margin={baseline_4_margin}")
 
-    matrix_pos: Dict[str, Dict[str, float]] = {}
-    matrix_neg: Dict[str, Dict[str, float]] = {}
-    matrix_delta: Dict[str, Dict[str, float]] = {}
+    matrix_pos: Dict[str, Dict[str, Any]] = {}
+    matrix_neg: Dict[str, Dict[str, Any]] = {}
+    matrix_delta: Dict[str, Dict[str, Any]] = {}
     margin_pos: Dict[str, Dict[str, float]] = {}
     margin_neg: Dict[str, Dict[str, float]] = {}
     margin_delta: Dict[str, Dict[str, float]] = {}
@@ -451,7 +453,7 @@ def main():
         kp = {"alpha_c": 0.0, "alpha_a": 0.0, "alpha_e": 0.0, "alpha_t": 0.0, "reset_telemetry": True}
         kp[f"alpha_{ax.lower()}"] = 1.0
         set_caet(args.url, **kp)
-        rp = {m: evaluators[m](args.url, fast_margin_only=False) for m in ["C", "A", "E", "T"]}
+        rp = {m: evaluators[m](args.url, fast_margin_only=fm) for m in ["C", "A", "E", "T"]}
         matrix_pos[ax] = {m: rp[m]["score"] for m in ["C", "A", "E", "T"]}
         margin_pos[ax] = {m: rp[m]["margin"] for m in ["C", "A", "E", "T"]}
         if ax == "E":
@@ -462,14 +464,18 @@ def main():
         kn = {"alpha_c": 0.0, "alpha_a": 0.0, "alpha_e": 0.0, "alpha_t": 0.0, "reset_telemetry": True}
         kn[f"alpha_{ax.lower()}"] = -1.0
         set_caet(args.url, **kn)
-        rn = {m: evaluators[m](args.url, fast_margin_only=False) for m in ["C", "A", "E", "T"]}
+        rn = {m: evaluators[m](args.url, fast_margin_only=fm) for m in ["C", "A", "E", "T"]}
         matrix_neg[ax] = {m: rn[m]["score"] for m in ["C", "A", "E", "T"]}
         margin_neg[ax] = {m: rn[m]["margin"] for m in ["C", "A", "E", "T"]}
 
-        matrix_delta[ax] = {m: round(matrix_pos[ax][m] - matrix_neg[ax][m], 4) for m in ["C", "A", "E", "T"]}
+        matrix_delta[ax] = {
+            m: (round(matrix_pos[ax][m] - matrix_neg[ax][m], 4) if matrix_pos[ax][m] is not None and matrix_neg[ax][m] is not None else None)
+            for m in ["C", "A", "E", "T"]
+        }
         margin_delta[ax] = {m: round(margin_pos[ax][m] - margin_neg[ax][m], 4) for m in ["C", "A", "E", "T"]}
-        print(f"  Knob {ax} pass   swing(+-1): {matrix_delta[ax]}  (+1={matrix_pos[ax]}, -1={matrix_neg[ax]})")
         print(f"  Knob {ax} margin swing(+-1): {margin_delta[ax]}")
+        if not fm:
+            print(f"  Knob {ax} pass   swing(+-1): {matrix_delta[ax]}  (+1={matrix_pos[ax]}, -1={matrix_neg[ax]})")
 
     # -----------------------------------------------------------------------
     # Part C: Section 2 Four-Mode Failure Diagnostic Suite

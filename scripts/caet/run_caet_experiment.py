@@ -43,6 +43,7 @@ def main():
     ap.add_argument("--grid", default="-1.0,-0.5,0.0,0.5,1.0")
     ap.add_argument("--skip-calibrate", action="store_true")
     ap.add_argument("--skip-eval", action="store_true")
+    ap.add_argument("--fast-matrix", action="store_true")
     ap.add_argument("--bank", default="vectors/caet_mistral5_nano.caet.json")
     args = ap.parse_args()
 
@@ -89,17 +90,16 @@ def main():
             print("\n" + "=" * 72)
             print("[Runner] PHASE 2: Dose-Response Sweeps, 4x4 Cross-Talk Matrix & 4-Mode Diagnostics")
             print("=" * 72)
-            subprocess.run(
-                [
-                    py, "-u", os.path.join(root, "scripts", "caet", "eval_caet.py"),
-                    "--url", base_url,
-                    "--bank", os.path.join(root, args.bank),
-                    f"--grid={args.grid}",
-                    "--out", os.path.join(root, "results", "caet_eval_results.json"),
-                ],
-                cwd=root,
-                check=True,
-            )
+            eval_cmd = [
+                py, "-u", os.path.join(root, "scripts", "caet", "eval_caet.py"),
+                "--url", base_url,
+                "--bank", os.path.join(root, args.bank),
+                f"--grid={args.grid}",
+                "--out", os.path.join(root, "results", "caet_eval_results.json"),
+            ]
+            if args.fast_matrix:
+                eval_cmd.append("--fast-matrix")
+            subprocess.run(eval_cmd, cwd=root, check=True)
     finally:
         print("\n[Runner] Shutting down nemochonk server gracefully...")
         try:

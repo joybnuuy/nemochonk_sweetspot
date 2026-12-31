@@ -1712,9 +1712,13 @@ pub fn run_server(
             let req_seq = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
             let cmpl_id = format!("chatcmpl-{}-{}", now, req_seq);
+            let prefill_closed_think = parsed
+                .prefill_assistant
+                .as_deref()
+                .map_or(false, |s| s.contains("[/THINK]") || s.contains("</think>"));
             let initial_mode = if forced_tool_name.is_some() {
                 ParseMode::ToolArgs
-            } else if use_thinking {
+            } else if use_thinking && !prefill_closed_think {
                 ParseMode::Thinking
             } else {
                 ParseMode::Normal
