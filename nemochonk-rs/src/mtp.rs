@@ -544,12 +544,22 @@ pub enum LmHeadRef {
     Raw {
         data: CUdeviceptr,
         scales: CUdeviceptr,
+        sc_mode: i32,
+        sc_base: u32,
     },
     Huff {
         sm4: CUdeviceptr,
         exp_data: CUdeviceptr,
         row_offs: CUdeviceptr,
         scales: CUdeviceptr,
+    },
+    E3Flip {
+        w7: CUdeviceptr,
+        flip: CUdeviceptr,
+        row_offs: CUdeviceptr,
+        scales: CUdeviceptr,
+        sc_mode: i32,
+        sc_base: u32,
     },
 }
 
@@ -578,6 +588,7 @@ pub struct MtpDrafter {
 
     // Dedicated MTP scratch buffers (supports batched KV sync up to 128 tokens!)
     pub d_h_prev: DeviceBuf,   // (3072,) bf16 — current conditioning hidden state
+    d_x16_tmp: DeviceBuf,      // (3072,) f16 scaled by 0.125 for zero-sync L1-X16 lm_head!
     d_emb_batch: DeviceBuf,    // (128, 3072) bf16
     d_fused: DeviceBuf,        // (128, 6144) bf16
     d_h_mtp: DeviceBuf,        // (128, 3072) bf16
@@ -682,6 +693,7 @@ impl MtpDrafter {
 
         Ok(Self {
             d_h_prev: ctx.alloc(DIM * 2)?,
+            d_x16_tmp: ctx.alloc(DIM * 2)?,
             d_emb_batch: ctx.alloc(128 * DIM * 2)?,
             d_fused: ctx.alloc(128 * 6144 * 2)?,
             d_h_mtp: ctx.alloc(128 * DIM * 2)?,
@@ -1105,8 +1117,83 @@ impl MtpDrafter {
 
         let vlen = self.vocab_limit;
         match lm_head {
-            LmHeadRef::Raw { data, scales } => {
-                self.launch_mxfp8_ptr(self.d_h_prev.ptr, data, scales, vlen, DIM, logits_out_gpu, 1, false)?;
+            LmHeadRef::Raw { data, scales, sc_mode, sc_base } => {
+                let mut x_in = self.d_h_prev.ptr;
+                let mut x16 = self.d_x16_tmp.ptr;
+                let mut nel = DIM as i32;
+                let mut cargs: [*mut c_void; 3] = [
+                    &mut x_in as *mut _ as *mut c_void,
+                    &mut x16 as *mut _ as *mut c_void,
+                    &mut nel as *mut _ as *mut c_void,
+                ];
+                let cgrid = ((DIM + 511) / 512) as u32;
+                unsafe {
+                    self.ctx.launch(self.ctx.k.bf16_to_f16_scaled, (cgrid, 1, 1), (256, 1, 1), 0, st, &mut cargs)?;
+                }
+                let mut w_p = data;
+                let mut sc_p = scales;
+                let mut o_p = logits_out_gpu;
+                let mut n_i = vlen as i32;
+                let mut k_i = DIM as i32;
+                let mut r_i = 0i32;
+                let mut sm_i = sc_mode;
+                let mut sb_u = sc_base;
+                let grid_n = ((vlen + 3) / 4) as u32;
+                let mut args: [*mut c_void; 9] = [
+                    &mut x16 as *mut _ as *mut c_void,
+                    &mut w_p as *mut _ as *mut c_void,
+                    &mut sc_p as *mut _ as *mut c_void,
+                    &mut o_p as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                    &mut r_i as *mut _ as *mut c_void,
+                    &mut sm_i as *mut _ as *mut c_void,
+                    &mut sb_u as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    self.ctx.launch(self.ctx.k.mxfp8_nosync_m1, (grid_n, 1, 1), (128, 1, 1), 0, st, &mut args)?;
+                }
+            }
+            LmHeadRef::E3Flip { w7, flip, row_offs, scales, sc_mode, sc_base } => {
+                let mut x_in = self.d_h_prev.ptr;
+                let mut x16 = self.d_x16_tmp.ptr;
+                let mut nel = DIM as i32;
+                let mut cargs: [*mut c_void; 3] = [
+                    &mut x_in as *mut _ as *mut c_void,
+                    &mut x16 as *mut _ as *mut c_void,
+                    &mut nel as *mut _ as *mut c_void,
+                ];
+                let cgrid = ((DIM + 511) / 512) as u32;
+                unsafe {
+                    self.ctx.launch(self.ctx.k.bf16_to_f16_scaled, (cgrid, 1, 1), (256, 1, 1), 0, st, &mut cargs)?;
+                }
+                let mut w7_p = w7;
+                let mut fl_p = flip;
+                let mut ro_p = row_offs;
+                let mut sc_p = scales;
+                let mut o_p = logits_out_gpu;
+                let mut n_i = vlen as i32;
+                let mut k_i = DIM as i32;
+                let mut r_i = 0i32;
+                let mut sm_i = sc_mode;
+                let mut sb_u = sc_base;
+                let grid_n = ((vlen + 3) / 4) as u32;
+                let mut args: [*mut c_void; 11] = [
+                    &mut x16 as *mut _ as *mut c_void,
+                    &mut w7_p as *mut _ as *mut c_void,
+                    &mut fl_p as *mut _ as *mut c_void,
+                    &mut ro_p as *mut _ as *mut c_void,
+                    &mut sc_p as *mut _ as *mut c_void,
+                    &mut o_p as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                    &mut r_i as *mut _ as *mut c_void,
+                    &mut sm_i as *mut _ as *mut c_void,
+                    &mut sb_u as *mut _ as *mut c_void,
+                ];
+                unsafe {
+                    self.ctx.launch(self.ctx.k.e3flip_nosync_m1, (grid_n, 1, 1), (128, 1, 1), 0, st, &mut args)?;
+                }
             }
             LmHeadRef::Huff { sm4, exp_data, row_offs, scales } => {
                 let mut x_p = self.d_h_prev.ptr;

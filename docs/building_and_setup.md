@@ -117,7 +117,9 @@ Use the included launcher script to safely back up and patch both files, then st
 | `--e8p-psr-scale` | `0.85` | PSR bonus multiplier on warm evicted slots (`1.0` = equal to 4-bit) |
 | `--rs-lrfu` | *auto-on with warm slab* | Exact 14,336-expert Router-Shadow LRFU + 32-slot bypass ring (`1.08×` eviction hysteresis) |
 | `--no-psr` | `false` | Disable Predictive Speculative Routing (exact top-10 routing) |
-| `--compress-trunk` | `false` | Opt-in lossless Huff-MXFP8 trunk (`-437 MB` VRAM → `+88` 4-bit slots; slightly slower prefill) |
+| `--no-e3flip-trunk` | `false` | Disable default lossless `E3FLIP-7B` trunk + `lm_head` compression (`-377 MB` VRAM, `0.0000` KLD, L2-strip `TC32` prefill) |
+| `--no-delta-e8m0` | `false` | Disable default lossless `Delta-E8M0` 2b/4b scale packing (`-60 MB` VRAM, `0.0000` KLD) |
+| `--compress-trunk` | `false` | Legacy lossless Huff-MXFP8 trunk (superseded by default `E3FLIP-7B + Delta-E8M0`) |
 | `--mtp-k` | `3` | MTP speculative draft depth (`0` to disable, `1..=4`; `K=3` default) |
 | `--mtp-vocab-limit` | `65536` | Lossless MTP draft LM-head vocabulary shortlist (`0` = full `262,144`) |
 | `--control-vector` | *(none)* | Path to `.gguf` or `.safetensors` runtime control vector (see [Control Vectors](control_vectors.md)) |

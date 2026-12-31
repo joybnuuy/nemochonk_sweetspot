@@ -7688,3 +7688,423 @@ extern "C" __global__ __launch_bounds__(128, 4) void gdp_prefill_scan8_sm120(
     *(reinterpret_cast<float4*>(S_h + (v_base + wid + 0) * 128) + lane) = s0;
     *(reinterpret_cast<float4*>(S_h + (v_base + wid + 4) * 128) + lane) = s1;
 }
+
+// ============================================================================
+// 29. Lossless E3FLIP-7B + Delta-E8M0 + Zero-Sync L1-X16 + L2-Strip TC32
+//     Bit-exact (0.0000 KLD) resident trunk compression that matches or beats
+//     uncompressed Raw MXFP8 on SM 12.0 (up to 453 GB/s raw-eq on lm_head!).
+// ============================================================================
+__device__ __forceinline__ float read_e8m0_scale(
+    const u8* __restrict__ sc_all, u64 row, int K, int g, int sc_mode, u32 sc_base_val
+) {
+    u32 s;
+    if (sc_mode == 2) {
+        const u8* sr = sc_all + row * (u64)(K >> 7);
+        s = sc_base_val + (((u32)sr[g >> 2] >> ((g & 3) << 1)) & 3u);
+    } else if (sc_mode == 1) {
+        const u8* sr = sc_all + row * (u64)(K >> 6);
+        s = sc_base_val + (((u32)sr[g >> 1] >> ((g & 1) << 2)) & 15u);
+    } else {
+        const u8* sr = sc_all + row * (u64)(K >> 5);
+        s = (u32)sr[g];
+    }
+    return e8m0_to_f32((u8)s);
+}
+
+// Convert BF16 X (M, K) -> scaled FP16 (x * 0.125f) once per verify/decode GEMM (~1.2 us for 4x3072)
+extern "C" __global__ void bf16_to_f16_scaled_sm120(
+    const u16* __restrict__ X_bf16,
+    u16*       __restrict__ X_f16,
+    int n_el
+) {
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (idx + 1 < n_el) {
+        u32 x2 = *reinterpret_cast<const u32*>(X_bf16 + idx);
+        u32 h0 = (u32)f32_to_f16_u16(bf16_to_f32((u16)(x2 & 0xFFFFu)) * 0.125f);
+        u32 h1 = (u32)f32_to_f16_u16(bf16_to_f32((u16)(x2 >> 16))     * 0.125f);
+        *reinterpret_cast<u32*>(X_f16 + idx) = h0 | (h1 << 16);
+    } else if (idx < n_el) {
+        X_f16[idx] = f32_to_f16_u16(bf16_to_f32(X_bf16[idx]) * 0.125f);
+    }
+}
+
+template<int M_CNT>
+__device__ __forceinline__ void accum_f16x2_l1_k(
+    float acc[M_CNT], const u16* __restrict__ X16, int K, int k, uint4 w16, float scale
+) {
+    u32 h0, h1, h2, h3, h4, h5, h6, h7;
+    fp8x8_to_f16x2x4(make_uint2(w16.x, w16.y), h0, h1, h2, h3);
+    fp8x8_to_f16x2x4(make_uint2(w16.z, w16.w), h4, h5, h6, h7);
+    #pragma unroll
+    for (int mi = 0; mi < M_CNT; ++mi) {
+        const u16* xp = X16 + (u64)mi * (u64)K + k;
+        uint4 xa = __ldg(reinterpret_cast<const uint4*>(xp));
+        uint4 xb = __ldg(reinterpret_cast<const uint4*>(xp + 8));
+        u32 d = 0u;
+        d = f16x2_fma(h0, xa.x, d); d = f16x2_fma(h1, xa.y, d);
+        d = f16x2_fma(h2, xa.z, d); d = f16x2_fma(h3, xa.w, d);
+        d = f16x2_fma(h4, xb.x, d); d = f16x2_fma(h5, xb.y, d);
+        d = f16x2_fma(h6, xb.z, d); d = f16x2_fma(h7, xb.w, d);
+        acc[mi] = fmaf(f16x2_sum_f32(d), scale, acc[mi]);
+    }
+}
+
+template<int M_CNT>
+__device__ __forceinline__ void mxfp8_nosync_body(
+    const u16* __restrict__ X16, const u8* __restrict__ W, const u8* __restrict__ SC,
+    u16* __restrict__ OUT, int N, int K, int apply_relu2, int sc_mode, u32 sc_base_val,
+    int lane, int row
+) {
+    if (row >= N) return;
+    const u8* w_row = W + (u64)row * (u64)K;
+    float acc[M_CNT];
+    #pragma unroll
+    for (int mi = 0; mi < M_CNT; ++mi) acc[mi] = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 512) {
+        int k = k0 + lane * 16;
+        if (k < K) {
+            uint4 w16 = *reinterpret_cast<const uint4*>(w_row + k);
+            float scale = read_e8m0_scale(SC, (u64)row, K, k >> 5, sc_mode, sc_base_val) * 8.0f;
+            accum_f16x2_l1_k<M_CNT>(acc, X16, K, k, w16, scale);
+        }
+    }
+    #pragma unroll
+    for (int mi = 0; mi < M_CNT; ++mi) {
+        float v = warp_sum(acc[mi]);
+        if (lane == 0) {
+            if (apply_relu2) v = clamped_relu2_f32(v);
+            OUT[(u64)mi * (u64)N + row] = f32_to_bf16(v);
+        }
+    }
+}
+
+// Zero-sync Raw MXFP8 decode/verify GEMM — split M=1 / M=4 / M=2,3,5 to prevent M=5 register pressure!
+extern "C" __global__ void mxfp8_nosync_m1_sm120(
+    const u16* __restrict__ X16, const u8* __restrict__ W, const u8* __restrict__ SC,
+    u16* __restrict__ OUT, int N, int K, int apply_relu2, int sc_mode, u32 sc_base_val
+) {
+    mxfp8_nosync_body<1>(X16, W, SC, OUT, N, K, apply_relu2, sc_mode, sc_base_val, threadIdx.x & 31, blockIdx.x * 4 + (threadIdx.x >> 5));
+}
+
+extern "C" __global__ void mxfp8_nosync_m4_sm120(
+    const u16* __restrict__ X16, const u8* __restrict__ W, const u8* __restrict__ SC,
+    u16* __restrict__ OUT, int N, int K, int apply_relu2, int sc_mode, u32 sc_base_val
+) {
+    mxfp8_nosync_body<4>(X16, W, SC, OUT, N, K, apply_relu2, sc_mode, sc_base_val, threadIdx.x & 31, blockIdx.x * 4 + (threadIdx.x >> 5));
+}
+
+extern "C" __global__ void mxfp8_nosync_sm120(
+    const u16* __restrict__ X16,
+    const u8*  __restrict__ W,
+    const u8*  __restrict__ SC,
+    u16*       __restrict__ OUT,
+    int M, int N, int K, int apply_relu2, int sc_mode, u32 sc_base_val
+) {
+    int lane = threadIdx.x & 31;
+    int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (M == 3) { mxfp8_nosync_body<3>(X16, W, SC, OUT, N, K, apply_relu2, sc_mode, sc_base_val, lane, row); return; }
+    if (M == 2) { mxfp8_nosync_body<2>(X16, W, SC, OUT, N, K, apply_relu2, sc_mode, sc_base_val, lane, row); return; }
+    if (M == 5) { mxfp8_nosync_body<5>(X16, W, SC, OUT, N, K, apply_relu2, sc_mode, sc_base_val, lane, row); return; }
+}
+
+__device__ __forceinline__ u32 e3flip_unpack_p28(u32 p28) {
+    u32 r = (p28 & 0x0000007Fu)
+          | ((p28 & 0x00003F80u) << 1)
+          | ((p28 & 0x001FC000u) << 2)
+          | ((p28 & 0x0FE00000u) << 3);
+    return (r & 0x3F3F3F3Fu) | ((r & 0x40404040u) << 1) | 0x40404040u;
+}
+
+__device__ __forceinline__ u32 e3flip_mask4(u32 m4) {
+    return ((m4 & 1u) << 6) | ((m4 & 2u) << 13) | ((m4 & 4u) << 20) | ((m4 & 8u) << 27);
+}
+
+template<int M_CNT>
+__device__ __forceinline__ void e3flip_nosync_body(
+    const u16* __restrict__ X16, const u32* __restrict__ W7,
+    const u16* __restrict__ FLIP, const u64* __restrict__ ROW_OFFS,
+    const u8*  __restrict__ SC, u16* __restrict__ OUT,
+    int N, int K, int apply_relu2, int sc_mode, u32 sc_base_val,
+    int warp_id, int lane, int row
+) {
+    if (row >= N) return;
+    int n_chunks = K >> 9; // <= 8 for K <= 4096
+    __shared__ u32 s_flip[4][256];
+    for (int i = lane; i < n_chunks * 32; i += 32) s_flip[warp_id][i] = 0u;
+    __syncwarp();
+    const u16* fsrc = FLIP + ROW_OFFS[row];
+    u32 n_flips = (u32)fsrc[0];
+    for (u32 i = lane; i < n_flips; i += 32u) {
+        u32 code = (u32)fsrc[1u + i];
+        atomicOr(&s_flip[warp_id][code >> 4], 1u << (code & 15u));
+    }
+    __syncwarp();
+
+    const u32* w7_row = W7 + (u64)row * (u64)n_chunks * 112ULL;
+    float acc[M_CNT];
+    #pragma unroll
+    for (int mi = 0; mi < M_CNT; ++mi) acc[mi] = 0.0f;
+
+    for (int c = 0; c < n_chunks; ++c) {
+        const u32* ch = w7_row + (u64)c * 112ULL;
+        u32 a  = ch[0  + lane];
+        u32 b  = ch[32 + lane];
+        u32 cv = ch[64 + lane];
+        u32 d  = (u32)reinterpret_cast<const u16*>(ch + 96)[lane];
+        int k  = (c << 9) + lane * 16;
+        float scale = read_e8m0_scale(SC, (u64)row, K, k >> 5, sc_mode, sc_base_val) * 8.0f;
+
+        u32 p3 = d | ((a >> 28) << 16) | ((b >> 28) << 20) | ((cv >> 28) << 24);
+        u32 w0 = e3flip_unpack_p28(a);
+        u32 w1 = e3flip_unpack_p28(b);
+        u32 w2 = e3flip_unpack_p28(cv);
+        u32 w3 = e3flip_unpack_p28(p3);
+
+        u32 fm = s_flip[warp_id][(c << 5) + lane];
+        if (fm) {
+            w0 ^= e3flip_mask4(fm & 15u);
+            w1 ^= e3flip_mask4((fm >> 4) & 15u);
+            w2 ^= e3flip_mask4((fm >> 8) & 15u);
+            w3 ^= e3flip_mask4((fm >> 12) & 15u);
+        }
+        accum_f16x2_l1_k<M_CNT>(acc, X16, K, k, make_uint4(w0, w1, w2, w3), scale);
+    }
+    #pragma unroll
+    for (int mi = 0; mi < M_CNT; ++mi) {
+        float v = warp_sum(acc[mi]);
+        if (lane == 0) {
+            if (apply_relu2) v = clamped_relu2_f32(v);
+            OUT[(u64)mi * (u64)N + row] = f32_to_bf16(v);
+        }
+    }
+}
+
+// Zero-sync E3FLIP-7B decode/verify GEMM — split M=1 / M=4 / M=2,3,5 to keep peak occupancy (453 GB/s lm_head!)
+extern "C" __global__ void e3flip_nosync_m1_sm120(
+    const u16* __restrict__ X16, const u32* __restrict__ W7, const u16* __restrict__ FLIP,
+    const u64* __restrict__ ROW_OFFS, const u8* __restrict__ SC, u16* __restrict__ OUT,
+    int N, int K, int apply_relu2, int sc_mode, u32 sc_base_val
+) {
+    int warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31, row = blockIdx.x * 4 + warp_id;
+    e3flip_nosync_body<1>(X16, W7, FLIP, ROW_OFFS, SC, OUT, N, K, apply_relu2, sc_mode, sc_base_val, warp_id, lane, row);
+}
+
+extern "C" __global__ void e3flip_nosync_m4_sm120(
+    const u16* __restrict__ X16, const u32* __restrict__ W7, const u16* __restrict__ FLIP,
+    const u64* __restrict__ ROW_OFFS, const u8* __restrict__ SC, u16* __restrict__ OUT,
+    int N, int K, int apply_relu2, int sc_mode, u32 sc_base_val
+) {
+    int warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31, row = blockIdx.x * 4 + warp_id;
+    e3flip_nosync_body<4>(X16, W7, FLIP, ROW_OFFS, SC, OUT, N, K, apply_relu2, sc_mode, sc_base_val, warp_id, lane, row);
+}
+
+extern "C" __global__ void e3flip_nosync_sm120(
+    const u16* __restrict__ X16,
+    const u32* __restrict__ W7,
+    const u16* __restrict__ FLIP,
+    const u64* __restrict__ ROW_OFFS,
+    const u8*  __restrict__ SC,
+    u16*       __restrict__ OUT,
+    int M, int N, int K, int apply_relu2, int sc_mode, u32 sc_base_val
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane    = threadIdx.x & 31;
+    int row     = blockIdx.x * 4 + warp_id;
+    if (M == 3) { e3flip_nosync_body<3>(X16, W7, FLIP, ROW_OFFS, SC, OUT, N, K, apply_relu2, sc_mode, sc_base_val, warp_id, lane, row); return; }
+    if (M == 2) { e3flip_nosync_body<2>(X16, W7, FLIP, ROW_OFFS, SC, OUT, N, K, apply_relu2, sc_mode, sc_base_val, warp_id, lane, row); return; }
+    if (M == 5) { e3flip_nosync_body<5>(X16, W7, FLIP, ROW_OFFS, SC, OUT, N, K, apply_relu2, sc_mode, sc_base_val, warp_id, lane, row); return; }
+}
+
+// L2-Hot Strip Decompress: E3FLIP-7B rows [row0 .. row0+strip_N) -> raw FP8 strip buffer
+extern "C" __global__ void e3flip_decomp_strip_sm120(
+    const u32* __restrict__ W7,
+    const u16* __restrict__ FLIP,
+    const u64* __restrict__ ROW_OFFS,
+    u8*        __restrict__ OUT_W,
+    int row0, int strip_N, int K
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane    = threadIdx.x & 31;
+    int r_loc   = blockIdx.x * 4 + warp_id;
+    if (r_loc >= strip_N) return;
+    int row = row0 + r_loc;
+    int n_chunks = K >> 9;
+    __shared__ u32 s_flip[4][256];
+    for (int i = lane; i < n_chunks * 32; i += 32) s_flip[warp_id][i] = 0u;
+    __syncwarp();
+    const u16* fsrc = FLIP + ROW_OFFS[row];
+    u32 n_flips = (u32)fsrc[0];
+    for (u32 i = lane; i < n_flips; i += 32u) {
+        u32 code = (u32)fsrc[1u + i];
+        atomicOr(&s_flip[warp_id][code >> 4], 1u << (code & 15u));
+    }
+    __syncwarp();
+
+    const u32* w7_row = W7 + (u64)row * (u64)n_chunks * 112ULL;
+    u8* out_row = OUT_W + (u64)r_loc * (u64)K;
+    for (int c = 0; c < n_chunks; ++c) {
+        const u32* ch = w7_row + (u64)c * 112ULL;
+        u32 a  = ch[0  + lane];
+        u32 b  = ch[32 + lane];
+        u32 cv = ch[64 + lane];
+        u32 d  = (u32)reinterpret_cast<const u16*>(ch + 96)[lane];
+        u32 p3 = d | ((a >> 28) << 16) | ((b >> 28) << 20) | ((cv >> 28) << 24);
+        u32 w0 = e3flip_unpack_p28(a);
+        u32 w1 = e3flip_unpack_p28(b);
+        u32 w2 = e3flip_unpack_p28(cv);
+        u32 w3 = e3flip_unpack_p28(p3);
+        u32 fm = s_flip[warp_id][(c << 5) + lane];
+        if (fm) {
+            w0 ^= e3flip_mask4(fm & 15u);
+            w1 ^= e3flip_mask4((fm >> 4) & 15u);
+            w2 ^= e3flip_mask4((fm >> 8) & 15u);
+            w3 ^= e3flip_mask4((fm >> 12) & 15u);
+        }
+        *reinterpret_cast<uint4*>(out_row + (c << 9) + lane * 16) = make_uint4(w0, w1, w2, w3);
+    }
+}
+
+// Strip-aware & Delta-E8M0-aware SM120a Tensor Core MXFP8 GEMM (64 rows x 32 tok x 64 K)
+extern "C" __global__ void mxfp8_gemm_tc32_strip_sm120(
+    const u16* __restrict__ X,
+    const u8*  __restrict__ W_STRIP,
+    const u8*  __restrict__ SC_ALL,
+    u16*       __restrict__ OUT,
+    int M, int N_total, int row0, int strip_N, int K,
+    int apply_relu2, int sc_mode, u32 sc_base_val
+) {
+    int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    int m0 = blockIdx.x * 32, r_base = blockIdx.y * 64 + warp_id * 16;
+    int r0 = r_base + g, r1 = r_base + g + 8;
+    bool v0 = (r0 < strip_N), v1 = (r1 < strip_N);
+    __shared__ u16 s_x[32][72];
+    const u8* w_r0 = v0 ? (W_STRIP + (u64)r0 * (u64)K) : W_STRIP;
+    const u8* w_r1 = v1 ? (W_STRIP + (u64)r1 * (u64)K) : W_STRIP;
+    u64 gr0 = v0 ? (u64)(row0 + r0) : 0ULL;
+    u64 gr1 = v1 ? (u64)(row0 + r1) : 0ULL;
+
+    float a00=0,a01=0,a02=0,a03=0, a10=0,a11=0,a12=0,a13=0;
+    float a20=0,a21=0,a22=0,a23=0, a30=0,a31=0,a32=0,a33=0;
+
+    int xm_a = tid >> 3, xk_a = (tid & 7) * 8;
+    bool valid_a = (m0 + xm_a) < M, valid_b = (m0 + xm_a + 16) < M;
+    const u16* xp_a = valid_a ? (X + (u64)(m0 + xm_a) * (u64)K + xk_a) : X;
+    const u16* xp_b = valid_b ? (X + (u64)(m0 + xm_a + 16) * (u64)K + xk_a) : X;
+
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        if (valid_a) {
+            uint4 x8 = *reinterpret_cast<const uint4*>(xp_a + k0);
+            s_x[xm_a][xk_a+0]=f32_to_f16_u16(bf16_to_f32((u16)(x8.x&0xFFFFu)));
+            s_x[xm_a][xk_a+1]=f32_to_f16_u16(bf16_to_f32((u16)(x8.x>>16)));
+            s_x[xm_a][xk_a+2]=f32_to_f16_u16(bf16_to_f32((u16)(x8.y&0xFFFFu)));
+            s_x[xm_a][xk_a+3]=f32_to_f16_u16(bf16_to_f32((u16)(x8.y>>16)));
+            s_x[xm_a][xk_a+4]=f32_to_f16_u16(bf16_to_f32((u16)(x8.z&0xFFFFu)));
+            s_x[xm_a][xk_a+5]=f32_to_f16_u16(bf16_to_f32((u16)(x8.z>>16)));
+            s_x[xm_a][xk_a+6]=f32_to_f16_u16(bf16_to_f32((u16)(x8.w&0xFFFFu)));
+            s_x[xm_a][xk_a+7]=f32_to_f16_u16(bf16_to_f32((u16)(x8.w>>16)));
+        } else *reinterpret_cast<uint4*>(&s_x[xm_a][xk_a]) = make_uint4(0,0,0,0);
+        if (valid_b) {
+            uint4 x8 = *reinterpret_cast<const uint4*>(xp_b + k0);
+            s_x[xm_a+16][xk_a+0]=f32_to_f16_u16(bf16_to_f32((u16)(x8.x&0xFFFFu)));
+            s_x[xm_a+16][xk_a+1]=f32_to_f16_u16(bf16_to_f32((u16)(x8.x>>16)));
+            s_x[xm_a+16][xk_a+2]=f32_to_f16_u16(bf16_to_f32((u16)(x8.y&0xFFFFu)));
+            s_x[xm_a+16][xk_a+3]=f32_to_f16_u16(bf16_to_f32((u16)(x8.y>>16)));
+            s_x[xm_a+16][xk_a+4]=f32_to_f16_u16(bf16_to_f32((u16)(x8.z&0xFFFFu)));
+            s_x[xm_a+16][xk_a+5]=f32_to_f16_u16(bf16_to_f32((u16)(x8.z>>16)));
+            s_x[xm_a+16][xk_a+6]=f32_to_f16_u16(bf16_to_f32((u16)(x8.w&0xFFFFu)));
+            s_x[xm_a+16][xk_a+7]=f32_to_f16_u16(bf16_to_f32((u16)(x8.w>>16)));
+        } else *reinterpret_cast<uint4*>(&s_x[xm_a+16][xk_a]) = make_uint4(0,0,0,0);
+        __syncthreads();
+
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            int kb = (k0 >> 5) + sub, kk = k0 + sub * 32 + t * 8, sx_off = sub * 32 + t * 8;
+            uint2 w0_8 = *reinterpret_cast<const uint2*>(w_r0 + kk);
+            uint2 w1_8 = *reinterpret_cast<const uint2*>(w_r1 + kk);
+            float sc0 = read_e8m0_scale(SC_ALL, gr0, K, kb, sc_mode, sc_base_val);
+            float sc1 = read_e8m0_scale(SC_ALL, gr1, K, kb, sc_mode, sc_base_val);
+            u32 h00,h01,h02,h03, h10,h11,h12,h13;
+            fp8x8_to_f16x2x4(w0_8, h00,h01,h02,h03);
+            fp8x8_to_f16x2x4(w1_8, h10,h11,h12,h13);
+            auto run_tile = [&](int row_tok, float &c0, float &c1, float &c2, float &c3) {
+                uint4 xv = *reinterpret_cast<const uint4*>(&s_x[row_tok][sx_off]);
+                float d0=0,d1=0,d2=0,d3=0;
+                mma_m16n8k16_f16_f32(d0,d1,d2,d3, h00,h10,h01,h11, xv.x,xv.y, 0,0,0,0);
+                mma_m16n8k16_f16_f32(d0,d1,d2,d3, h02,h12,h03,h13, xv.z,xv.w, d0,d1,d2,d3);
+                c0=fmaf(d0,sc0,c0); c1=fmaf(d1,sc0,c1); c2=fmaf(d2,sc1,c2); c3=fmaf(d3,sc1,c3);
+            };
+            run_tile(g+0, a00,a01,a02,a03); run_tile(g+8, a10,a11,a12,a13);
+            run_tile(g+16,a20,a21,a22,a23); run_tile(g+24,a30,a31,a32,a33);
+        }
+        __syncthreads();
+    }
+
+    auto st = [&](int m_off, float c0, float c1, float c2, float c3) {
+        int col0 = m0 + m_off + t * 2, col1 = col0 + 1;
+        if (v0) {
+            if (col0 < M) OUT[(u64)col0 * (u64)N_total + gr0] = f32_to_bf16(apply_relu2 ? clamped_relu2_f32(c0) : c0);
+            if (col1 < M) OUT[(u64)col1 * (u64)N_total + gr0] = f32_to_bf16(apply_relu2 ? clamped_relu2_f32(c1) : c1);
+        }
+        if (v1) {
+            if (col0 < M) OUT[(u64)col0 * (u64)N_total + gr1] = f32_to_bf16(apply_relu2 ? clamped_relu2_f32(c2) : c2);
+            if (col1 < M) OUT[(u64)col1 * (u64)N_total + gr1] = f32_to_bf16(apply_relu2 ? clamped_relu2_f32(c3) : c3);
+        }
+    };
+    st(0,a00,a01,a02,a03); st(8,a10,a11,a12,a13); st(16,a20,a21,a22,a23); st(24,a30,a31,a32,a33);
+}
+
+// Strip-aware & Delta-E8M0-aware M<=8 prefill fallback (used for M=6..15)
+extern "C" __global__ void mxfp8_gemm_prefill_strip_sm120(
+    const u16* __restrict__ X,
+    const u8*  __restrict__ W_STRIP,
+    const u8*  __restrict__ SC_ALL,
+    u16*       __restrict__ OUT,
+    int M, int N_total, int row0, int strip_N, int K,
+    int apply_relu2, int sc_mode, u32 sc_base_val
+) {
+    int warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int r_loc = blockIdx.x * 4 + warp_id;
+    int m0 = blockIdx.y * 8;
+    if (r_loc >= strip_N) return;
+    int m_cnt = min(8, M - m0);
+    const u16* x_base = X + (u64)m0 * (u64)K;
+    const u8* w_row = W_STRIP + (u64)r_loc * (u64)K;
+    u64 gr = (u64)(row0 + r_loc);
+
+    float a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0;
+    for (int k0 = 0; k0 < K; k0 += 512) {
+        int k = k0 + lane * 16;
+        if (k < K) {
+            uint4 w16 = *reinterpret_cast<const uint4*>(w_row + k);
+            float scale = read_e8m0_scale(SC_ALL, gr, K, k >> 5, sc_mode, sc_base_val);
+            float2 f0=fp8x2_to_f32((u16)(w16.x&0xFFFFu)), f1=fp8x2_to_f32((u16)(w16.x>>16));
+            float2 f2=fp8x2_to_f32((u16)(w16.y&0xFFFFu)), f3=fp8x2_to_f32((u16)(w16.y>>16));
+            float2 f4=fp8x2_to_f32((u16)(w16.z&0xFFFFu)), f5=fp8x2_to_f32((u16)(w16.z>>16));
+            float2 f6=fp8x2_to_f32((u16)(w16.w&0xFFFFu)), f7=fp8x2_to_f32((u16)(w16.w>>16));
+            const u16* x0 = x_base + k;
+            a0 = fmaf(dot16_bf16_f32(x0,           f0.x,f0.y,f1.x,f1.y,f2.x,f2.y,f3.x,f3.y,f4.x,f4.y,f5.x,f5.y,f6.x,f6.y,f7.x,f7.y), scale, a0);
+            if (m_cnt > 1) a1 = fmaf(dot16_bf16_f32(x0+(u64)K,   f0.x,f0.y,f1.x,f1.y,f2.x,f2.y,f3.x,f3.y,f4.x,f4.y,f5.x,f5.y,f6.x,f6.y,f7.x,f7.y), scale, a1);
+            if (m_cnt > 2) a2 = fmaf(dot16_bf16_f32(x0+(u64)K*2, f0.x,f0.y,f1.x,f1.y,f2.x,f2.y,f3.x,f3.y,f4.x,f4.y,f5.x,f5.y,f6.x,f6.y,f7.x,f7.y), scale, a2);
+            if (m_cnt > 3) a3 = fmaf(dot16_bf16_f32(x0+(u64)K*3, f0.x,f0.y,f1.x,f1.y,f2.x,f2.y,f3.x,f3.y,f4.x,f4.y,f5.x,f5.y,f6.x,f6.y,f7.x,f7.y), scale, a3);
+            if (m_cnt > 4) a4 = fmaf(dot16_bf16_f32(x0+(u64)K*4, f0.x,f0.y,f1.x,f1.y,f2.x,f2.y,f3.x,f3.y,f4.x,f4.y,f5.x,f5.y,f6.x,f6.y,f7.x,f7.y), scale, a4);
+            if (m_cnt > 5) a5 = fmaf(dot16_bf16_f32(x0+(u64)K*5, f0.x,f0.y,f1.x,f1.y,f2.x,f2.y,f3.x,f3.y,f4.x,f4.y,f5.x,f5.y,f6.x,f6.y,f7.x,f7.y), scale, a5);
+            if (m_cnt > 6) a6 = fmaf(dot16_bf16_f32(x0+(u64)K*6, f0.x,f0.y,f1.x,f1.y,f2.x,f2.y,f3.x,f3.y,f4.x,f4.y,f5.x,f5.y,f6.x,f6.y,f7.x,f7.y), scale, a6);
+            if (m_cnt > 7) a7 = fmaf(dot16_bf16_f32(x0+(u64)K*7, f0.x,f0.y,f1.x,f1.y,f2.x,f2.y,f3.x,f3.y,f4.x,f4.y,f5.x,f5.y,f6.x,f6.y,f7.x,f7.y), scale, a7);
+        }
+    }
+    auto st = [&](int mi, float a) {
+        float v = warp_sum(a);
+        if (lane == 0) {
+            if (apply_relu2) v = clamped_relu2_f32(v);
+            OUT[(u64)(m0 + mi) * (u64)N_total + gr] = f32_to_bf16(v);
+        }
+    };
+    st(0,a0);
+    if (m_cnt > 1) st(1,a1);
+    if (m_cnt > 2) st(2,a2);
+    if (m_cnt > 3) st(3,a3);
+    if (m_cnt > 4) st(4,a4);
+    if (m_cnt > 5) st(5,a5);
+    if (m_cnt > 6) st(6,a6);
+    if (m_cnt > 7) st(7,a7);
+}

@@ -223,6 +223,22 @@ Verified on RTX 5060 Ti 16 GB (OCuLink PCIe 4.0 x4) + Ryzen 5 PRO 6650H (6C/12T 
 - **Why CPU AVX2 RAM Experts won strictly:** Running `3,264` Turn-2 warm RAM hits directly on Ryzen 6650H (`cpu_warm.rs`, `66.7–67.0 dB` GPU parity across `Q3`/`Q2`/`2D-Abs8`) inside the GPU `ver_body` mixer window eliminated OCuLink H2D transfers and warm VRAM evictions — improving speed, NVMe wear, KLD, and Top-1 simultaneously.
 - **Why RHT-128 NVFP4 GDP was dropped:** While it freed `847 MB` VRAM (`+310` slots, `+5.5%` decode), double-quantizing `MXFP8 → NVFP4` compounded error in GDP recurrent state `S` (`+0.0046` 4K KLD, `+0.0079` 65K KLD) and added ~600 lines of extra kernel maintenance for marginal gain.
 
+### 5.5 Lossless `E3FLIP-7B` + `Delta-E8M0` Trunk Compression & Zero-Sync L1-`X16` 2×2 A/B (`0.0000` KLD)
+
+In OCP FP8 E4M3FN (`[s | e3 | e2..e0 | m2..m0]`), bit 6 (`e3`) is `1` for `~98.8%` of normal trunk + `lm_head` weights. **`E3FLIP-7B`** drops only bit 6 into a single fixed-stride 7-bit SWAR stream + a tiny `~1.2%` sparse `u16` flip list (auto-gated at `>= 5%` savings so high-entropy outlier `shared_w2` / `dense.w2` layers stay Raw), paired with **`Delta-E8M0`** 2b/4b scale packing, zero-sync L1-`X16` split `m1`/`m4` decode kernels (breaking the `448 GB/s` GDDR7 wall at **`453.5 GB/s`** raw-eq on `lm_head_full`), and **`12.6 MB` L2-hot strip decompress → `TC32`** prefill (`0 B` extra scratch by reusing idle `ws.dsa_scores`).
+
+Verified across **3 interleaved live rounds** on `code_4k.txt` (`6,524` prefill tok + `2×160` decode tok, Balanced `2D-Abs8 r=0.45`):
+
+| 2×2 Config (`E3FLIP × Delta-E8M0`) | Trunk VRAM Saved | Hot VRAM Slots | Prefill (`6.5K`) | **Live 2-Turn Decode** | Turn-2 Decode | T2 `lm` / `rtr` | **T2 NVMe Stall** | Pure-4b KL *(Top-1)* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| *Prev `b7ce602` (`s_x` Raw)* | `0 MB` | `3,888` | `~450 tok/s` | `31.14 tok/s` | — | — | `7.38 ms/tok` | — |
+| **`NN` (Raw + Zero-Sync L1-`X16`)** | `0 MB` | `3,888` | **`449.4 ± 2.9`** | `32.44 ± 0.96 tok/s` | `39.72 ± 1.44` | `1.20 / 8.12` | `7.46 ms/tok` | `0.0018` *(99.0%)* |
+| **`YN` (`E3FLIP-7B` only)** | `-377 MB` | `4,021` (`+133`) | `442.6 ± 2.9` | `33.01 ± 0.98 tok/s` | **`41.63 ± 3.11`** | `1.20 / 8.44` | `6.48 ms/tok` | `0.0019` *(99.0%)* |
+| **`NY` (`Delta-E8M0` only)** | `-60 MB` | `3,911` (`+23`) | `449.6 ± 1.4` | `31.64 ± 1.88 tok/s` | `36.39 ± 3.14` | `1.41 / 9.39` | `7.05 ms/tok` | `0.0016` *(99.0%)* |
+| **🏆 Default `YY` (`E3FLIP-7B + Delta-E8M0`)** | **`-437 MB`** | **`4,043` (`+155`)** | `441.4 ± 1.6` | **`33.05 ± 0.33 tok/s`** | `41.13 ± 1.62` | **`1.20 / 8.50`** | **`5.95 ms/tok`** (**`-20%`**) | **`0.0020`** *(99.0%)* |
+
+- **Why Q3 / `2D-Abs8` warm experts are NOT further compressed:** FWHT-32 whitening + Lloyd-Max already pushes symbol entropy to `2.80–2.83 / 3.00` bits (`5.8–6.6%` Shannon headroom on `Q3`, `3.1–3.9%` on `2D-Abs8`) with no dominant constant bit (`[41%, 31%, 20%, 8%]` magnitudes), so any variable-length coder would destroy the `212.5 GB/s` zero-SMEM `PRMT` & CPU AVX2 fast paths for negligible gain.
+
 ---
 
 Next: **[Runtime Control Vectors →](control_vectors.md)** · **[Hardware Sizing & Porting →](hardware_guide.md)**

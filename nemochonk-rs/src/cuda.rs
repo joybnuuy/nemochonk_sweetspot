@@ -363,6 +363,16 @@ pub struct Kernels {
     pub q3d28_prefill_w2_sparse16: CUfunction,
     pub gdp_prefill_prep: CUfunction,
     pub gdp_prefill_scan8: CUfunction,
+    pub bf16_to_f16_scaled: CUfunction,
+    pub mxfp8_nosync_m1: CUfunction,
+    pub mxfp8_nosync_m4: CUfunction,
+    pub mxfp8_nosync: CUfunction,
+    pub e3flip_nosync_m1: CUfunction,
+    pub e3flip_nosync_m4: CUfunction,
+    pub e3flip_nosync: CUfunction,
+    pub e3flip_decomp_strip: CUfunction,
+    pub mxfp8_gemm_tc32_strip: CUfunction,
+    pub mxfp8_gemm_prefill_strip: CUfunction,
 }
 
 unsafe impl Send for CudaContext {}
@@ -531,6 +541,16 @@ impl CudaContext {
                 "q3d28_prefill_w2_sparse16_sm120",
                 "gdp_prefill_prep_sm120",
                 "gdp_prefill_scan8_sm120",
+                "bf16_to_f16_scaled_sm120",
+                "mxfp8_nosync_m1_sm120",
+                "mxfp8_nosync_m4_sm120",
+                "mxfp8_nosync_sm120",
+                "e3flip_nosync_m1_sm120",
+                "e3flip_nosync_m4_sm120",
+                "e3flip_nosync_sm120",
+                "e3flip_decomp_strip_sm120",
+                "mxfp8_gemm_tc32_strip_sm120",
+                "mxfp8_gemm_prefill_strip_sm120",
             ];
 
             let mut funcs = HashMap::new();
@@ -648,6 +668,16 @@ impl CudaContext {
                 q3d28_prefill_w2_sparse16: funcs["q3d28_prefill_w2_sparse16_sm120"],
                 gdp_prefill_prep: funcs["gdp_prefill_prep_sm120"],
                 gdp_prefill_scan8: funcs["gdp_prefill_scan8_sm120"],
+                bf16_to_f16_scaled: funcs["bf16_to_f16_scaled_sm120"],
+                mxfp8_nosync_m1: funcs["mxfp8_nosync_m1_sm120"],
+                mxfp8_nosync_m4: funcs["mxfp8_nosync_m4_sm120"],
+                mxfp8_nosync: funcs["mxfp8_nosync_sm120"],
+                e3flip_nosync_m1: funcs["e3flip_nosync_m1_sm120"],
+                e3flip_nosync_m4: funcs["e3flip_nosync_m4_sm120"],
+                e3flip_nosync: funcs["e3flip_nosync_sm120"],
+                e3flip_decomp_strip: funcs["e3flip_decomp_strip_sm120"],
+                mxfp8_gemm_tc32_strip: funcs["mxfp8_gemm_tc32_strip_sm120"],
+                mxfp8_gemm_prefill_strip: funcs["mxfp8_gemm_prefill_strip_sm120"],
             };
 
             Ok(Arc::new(Self {

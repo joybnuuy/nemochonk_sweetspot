@@ -85,6 +85,8 @@ pub struct EngineConfig {
     pub cuda_graphs: bool,
     pub cpu_ram_experts: bool,// Execute warm RAM-resident experts directly on CPU AVX2 (0 OCuLink H2D, 0 VRAM eviction!)
     pub compress_trunk: bool, // lossless Huff-MXFP8 resident trunk compression (+175 hot VRAM expert slots!)
+    pub e3flip_trunk: bool,   // lossless E3FLIP-7B resident trunk + lm_head compression (0.0000 KLD; ~385 MB saved at >=100% decode speed!)
+    pub delta_e8m0: bool,     // lossless Delta-E8M0 2b/4b scale compression (0.0000 KLD; ~85 MB saved!)
     pub e8p_vram_ratio: f64,  // 0.0 = pure 4-bit MXFP4; 0.60 = 60% of VRAM slab for 2-bit E8P-512!
     pub e8p_rank_thresh: usize,
     pub e8p_policy: E8pPolicy,
@@ -142,6 +144,8 @@ impl Default for EngineConfig {
             cuda_graphs: true,
             cpu_ram_experts: true,
             compress_trunk: false,
+            e3flip_trunk: true,
+            delta_e8m0: true,
             e8p_vram_ratio: 0.0,
             e8p_rank_thresh: 3,
             e8p_policy: E8pPolicy::Wild,
@@ -635,6 +639,134 @@ fn encode_huff_mxfp8_rows(data: &[u8], rows: usize, cols: usize) -> Option<(Vec<
     Some((sm4, exp_rows?))
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct TrunkCompressOpts {
+    huff: bool,
+    e3flip: bool,
+    delta_e8m0: bool,
+}
+
+#[inline]
+fn e3flip_pack4(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    let p0 = (((b0 & 0x80) >> 1) | (b0 & 0x3F)) as u32;
+    let p1 = (((b1 & 0x80) >> 1) | (b1 & 0x3F)) as u32;
+    let p2 = (((b2 & 0x80) >> 1) | (b2 & 0x3F)) as u32;
+    let p3 = (((b3 & 0x80) >> 1) | (b3 & 0x3F)) as u32;
+    p0 | (p1 << 7) | (p2 << 14) | (p3 << 21)
+}
+
+/// Encode MXFP8 rows `(rows, cols)` into bit-exact `E3FLIP-7B` (`W7` fixed-stride 7-bit +
+/// sparse `FLIP` u16 list for `e < 8` bit-6 flips). Auto-gates to require >= 5% net VRAM savings.
+fn encode_e3flip_mxfp8_rows(data: &[u8], rows: usize, cols: usize) -> Option<(Vec<u32>, Vec<u16>, Vec<u64>, usize)> {
+    if (cols & 511) != 0 || cols > 4096 || rows == 0 || rows * cols < 1_000_000 {
+        return None;
+    }
+    let n_chunks = cols >> 9;
+    let row_words = n_chunks * 112;
+    let mut w7 = vec![0u32; rows * row_words];
+
+    let row_flips: Vec<Vec<u16>> = w7
+        .par_chunks_mut(row_words)
+        .enumerate()
+        .map(|(r, dst_row)| {
+            let row = &data[r * cols..(r + 1) * cols];
+            let mut flips = Vec::with_capacity((cols / 48).max(16));
+            for c in 0..n_chunks {
+                let ch = &mut dst_row[c * 112..(c + 1) * 112];
+                for lane in 0..32usize {
+                    let base = (c << 9) + (lane << 4);
+                    let s = &row[base..base + 16];
+                    let p0 = e3flip_pack4(s[0], s[1], s[2], s[3]);
+                    let p1 = e3flip_pack4(s[4], s[5], s[6], s[7]);
+                    let p2 = e3flip_pack4(s[8], s[9], s[10], s[11]);
+                    let p3 = e3flip_pack4(s[12], s[13], s[14], s[15]);
+                    ch[lane] = p0 | (((p3 >> 16) & 15) << 28);
+                    ch[32 + lane] = p1 | (((p3 >> 20) & 15) << 28);
+                    ch[64 + lane] = p2 | (((p3 >> 24) & 15) << 28);
+                    ch[96 + (lane >> 1)] |= (p3 & 0xFFFF) << ((lane & 1) * 16);
+                    for j in 0..16usize {
+                        if (s[j] & 0x40) == 0 {
+                            flips.push(((c << 9) | (lane << 4) | j) as u16);
+                        }
+                    }
+                }
+            }
+            flips
+        })
+        .collect();
+
+    let mut row_offs = Vec::with_capacity(rows);
+    let mut tot_u16 = 0usize;
+    for fv in &row_flips {
+        row_offs.push(tot_u16 as u64);
+        // Header u16 (n_flips) + entries, padded to 2-u16 (4-byte) alignment
+        let entry_u16s = (1 + fv.len() + 1) & !1;
+        tot_u16 += entry_u16s;
+    }
+    let comp_tot = w7.len() * 4 + (tot_u16 + 8) * 2 + rows * 8;
+    // Auto-gate: require >= 5% net savings (automatically skips high-entropy shared_w2 / dense.w2 outliers!)
+    if comp_tot + 32768 >= data.len() || (data.len() - comp_tot) * 100 < data.len() * 5 {
+        return None;
+    }
+    let mut flip_flat = vec![0u16; tot_u16 + 8];
+    for (r, fv) in row_flips.into_iter().enumerate() {
+        let off = row_offs[r] as usize;
+        flip_flat[off] = fv.len() as u16;
+        flip_flat[off + 1..off + 1 + fv.len()].copy_from_slice(&fv);
+    }
+    let saved = data.len().saturating_sub(comp_tot);
+    Some((w7, flip_flat, row_offs, saved))
+}
+
+/// Bit-exact lossless Delta-E8M0 scale packing:
+/// - span <= 3 & (cols/32)%4 == 0 -> mode 2 (2 bits/scale, -75% scale VRAM)
+/// - span <= 15 & (cols/32)%2 == 0 -> mode 1 (4 bits/scale, -50% scale VRAM)
+/// - otherwise -> mode 0 (raw 8 bits/scale)
+fn encode_delta_e8m0(scales: &[u8], rows: usize, cols: usize, enable: bool) -> (Vec<u8>, i32, u32, usize) {
+    if !enable || scales.is_empty() {
+        return (scales.to_vec(), 0, 0, 0);
+    }
+    let g_row = cols >> 5;
+    let mut min_s = 255u8;
+    let mut max_s = 0u8;
+    for &v in scales {
+        if v < min_s { min_s = v; }
+        if v > max_s { max_s = v; }
+    }
+    let span = max_s.saturating_sub(min_s);
+    if span <= 3 && (g_row & 3) == 0 {
+        let out_row = g_row >> 2;
+        let mut packed = vec![0u8; rows * out_row];
+        packed.par_chunks_mut(out_row).enumerate().for_each(|(r, dst)| {
+            let src = &scales[r * g_row..(r + 1) * g_row];
+            for i in 0..out_row {
+                let d0 = src[i * 4] - min_s;
+                let d1 = src[i * 4 + 1] - min_s;
+                let d2 = src[i * 4 + 2] - min_s;
+                let d3 = src[i * 4 + 3] - min_s;
+                dst[i] = d0 | (d1 << 2) | (d2 << 4) | (d3 << 6);
+            }
+        });
+        let saved = scales.len().saturating_sub(packed.len());
+        (packed, 2, min_s as u32, saved)
+    } else if span <= 15 && (g_row & 1) == 0 {
+        let out_row = g_row >> 1;
+        let mut packed = vec![0u8; rows * out_row];
+        packed.par_chunks_mut(out_row).enumerate().for_each(|(r, dst)| {
+            let src = &scales[r * g_row..(r + 1) * g_row];
+            for i in 0..out_row {
+                let d0 = src[i * 2] - min_s;
+                let d1 = src[i * 2 + 1] - min_s;
+                dst[i] = d0 | (d1 << 4);
+            }
+        });
+        let saved = scales.len().saturating_sub(packed.len());
+        (packed, 1, min_s as u32, saved)
+    } else {
+        (scales.to_vec(), 0, 0, 0)
+    }
+}
+
 enum GpuMxFp8Data {
     Raw {
         data: DeviceBuf,
@@ -644,20 +776,65 @@ enum GpuMxFp8Data {
         exp_data: DeviceBuf,
         row_offs: DeviceBuf,
     },
+    E3Flip {
+        w7: DeviceBuf,
+        flip: DeviceBuf,
+        row_offs: DeviceBuf,
+    },
 }
 
 struct GpuMxFp8 {
     rows: usize,
     cols: usize,
     kind: GpuMxFp8Data,
-    scales: DeviceBuf, // rows * (cols / 32) (uint8 E8M0)
+    scales: DeviceBuf, // rows * (cols/32) raw, or rows * (cols/64) Delta4, or rows * (cols/128) Delta2
+    sc_mode: i32,      // 0 = Raw E8M0, 1 = Delta4 (4b), 2 = Delta2 (2b)
+    sc_base: u32,      // base E8M0 value for Delta4/Delta2
 }
 
 impl GpuMxFp8 {
-    fn upload(ctx: &CudaContext, rows: usize, cols: usize, data: &[u8], scales: &[u8], compress: bool) -> Result<(Self, usize)> {
-        let s = ctx.alloc(scales.len())?;
-        s.copy_from_host(scales)?;
-        if compress && (cols & 511) == 0 && cols <= 4096 && rows * cols >= 4_000_000 {
+    fn upload(
+        ctx: &CudaContext,
+        rows: usize,
+        cols: usize,
+        data: &[u8],
+        scales: &[u8],
+        opts: TrunkCompressOpts,
+    ) -> Result<(Self, usize, usize)> {
+        // Legacy Huff-MXFP8 kernel only supports raw E8M0 scales
+        let use_delta = opts.delta_e8m0 && !opts.huff;
+        let (sc_bytes, sc_mode, sc_base, sc_saved) = encode_delta_e8m0(scales, rows, cols, use_delta);
+        let s = ctx.alloc(sc_bytes.len())?;
+        s.copy_from_host(&sc_bytes)?;
+
+        if opts.e3flip {
+            if let Some((w7_h, flip_h, ro_h, w_saved)) = encode_e3flip_mxfp8_rows(data, rows, cols) {
+                let w7 = ctx.alloc(w7_h.len() * 4)?;
+                w7.copy_from_host(unsafe {
+                    std::slice::from_raw_parts(w7_h.as_ptr() as *const u8, w7_h.len() * 4)
+                })?;
+                let flip = ctx.alloc(flip_h.len() * 2)?;
+                flip.copy_from_host(unsafe {
+                    std::slice::from_raw_parts(flip_h.as_ptr() as *const u8, flip_h.len() * 2)
+                })?;
+                let ro_buf = ctx.alloc(ro_h.len() * 8)?;
+                ro_buf.copy_from_host(unsafe {
+                    std::slice::from_raw_parts(ro_h.as_ptr() as *const u8, ro_h.len() * 8)
+                })?;
+                return Ok((
+                    Self {
+                        rows,
+                        cols,
+                        kind: GpuMxFp8Data::E3Flip { w7, flip, row_offs: ro_buf },
+                        scales: s,
+                        sc_mode,
+                        sc_base,
+                    },
+                    w_saved,
+                    sc_saved,
+                ));
+            }
+        } else if opts.huff && (cols & 511) == 0 && cols <= 4096 && rows * cols >= 4_000_000 {
             if let Some((sm4_h, exp_rows)) = encode_huff_mxfp8_rows(data, rows, cols) {
                 let mut row_offs = Vec::with_capacity(rows);
                 let mut tot_exp = 0usize;
@@ -682,29 +859,81 @@ impl GpuMxFp8 {
                     })?;
                     let saved = data.len().saturating_sub(comp_tot);
                     return Ok((
-                        Self { rows, cols, kind: GpuMxFp8Data::Huff { sm4, exp_data, row_offs: ro_buf }, scales: s },
+                        Self {
+                            rows,
+                            cols,
+                            kind: GpuMxFp8Data::Huff { sm4, exp_data, row_offs: ro_buf },
+                            scales: s,
+                            sc_mode: 0,
+                            sc_base: 0,
+                        },
                         saved,
+                        0,
                     ));
                 }
             }
         }
         let d = ctx.alloc(data.len())?;
         d.copy_from_host(data)?;
-        Ok((Self { rows, cols, kind: GpuMxFp8Data::Raw { data: d }, scales: s }, 0))
+        Ok((Self { rows, cols, kind: GpuMxFp8Data::Raw { data: d }, scales: s, sc_mode, sc_base }, 0, sc_saved))
     }
 
-    fn upload_concat(ctx: &CudaContext, parts: &[(&[u8], &[u8], usize, usize)], compress: bool) -> Result<(Self, usize)> {
+    fn upload_concat(
+        ctx: &CudaContext,
+        parts: &[(&[u8], &[u8], usize, usize)],
+        opts: TrunkCompressOpts,
+    ) -> Result<(Self, usize, usize)> {
         let cols = parts[0].3;
         let rows: usize = parts.iter().map(|p| p.2).sum();
         let d_tot: usize = parts.iter().map(|p| p.0.len()).sum();
         let s_tot: usize = parts.iter().map(|p| p.1.len()).sum();
-        let s = ctx.alloc(s_tot)?;
-        let mut s_off = 0usize;
+
+        let use_delta = opts.delta_e8m0 && !opts.huff;
+        let mut s_all = Vec::with_capacity(s_tot);
         for (_, sb, _, _) in parts {
-            s.copy_from_host_at(s_off, sb)?;
-            s_off += sb.len();
+            s_all.extend_from_slice(sb);
         }
-        if compress && (cols & 511) == 0 && cols <= 4096 && d_tot >= 4_000_000 {
+        let (sc_bytes, sc_mode, sc_base, sc_saved) = encode_delta_e8m0(&s_all, rows, cols, use_delta);
+        drop(s_all);
+        let s = ctx.alloc(sc_bytes.len())?;
+        s.copy_from_host(&sc_bytes)?;
+
+        if opts.e3flip && (cols & 511) == 0 && cols <= 4096 && d_tot >= 1_000_000 {
+            let mut d_all = Vec::with_capacity(d_tot);
+            for (db, _, _, _) in parts {
+                d_all.extend_from_slice(db);
+            }
+            if let Some((w7_h, flip_h, ro_h, w_saved)) = encode_e3flip_mxfp8_rows(&d_all, rows, cols) {
+                drop(d_all);
+                let w7 = ctx.alloc(w7_h.len() * 4)?;
+                w7.copy_from_host(unsafe {
+                    std::slice::from_raw_parts(w7_h.as_ptr() as *const u8, w7_h.len() * 4)
+                })?;
+                let flip = ctx.alloc(flip_h.len() * 2)?;
+                flip.copy_from_host(unsafe {
+                    std::slice::from_raw_parts(flip_h.as_ptr() as *const u8, flip_h.len() * 2)
+                })?;
+                let ro_buf = ctx.alloc(ro_h.len() * 8)?;
+                ro_buf.copy_from_host(unsafe {
+                    std::slice::from_raw_parts(ro_h.as_ptr() as *const u8, ro_h.len() * 8)
+                })?;
+                return Ok((
+                    Self {
+                        rows,
+                        cols,
+                        kind: GpuMxFp8Data::E3Flip { w7, flip, row_offs: ro_buf },
+                        scales: s,
+                        sc_mode,
+                        sc_base,
+                    },
+                    w_saved,
+                    sc_saved,
+                ));
+            }
+            let d = ctx.alloc(d_all.len())?;
+            d.copy_from_host(&d_all)?;
+            return Ok((Self { rows, cols, kind: GpuMxFp8Data::Raw { data: d }, scales: s, sc_mode, sc_base }, 0, sc_saved));
+        } else if opts.huff && (cols & 511) == 0 && cols <= 4096 && d_tot >= 4_000_000 {
             let mut sm4_all = Vec::with_capacity(d_tot / 2);
             let mut exp_all: Vec<Vec<u8>> = Vec::with_capacity(rows);
             let mut ok = true;
@@ -741,8 +970,16 @@ impl GpuMxFp8 {
                     })?;
                     let saved = d_tot.saturating_sub(comp_tot);
                     return Ok((
-                        Self { rows, cols, kind: GpuMxFp8Data::Huff { sm4, exp_data, row_offs: ro_buf }, scales: s },
+                        Self {
+                            rows,
+                            cols,
+                            kind: GpuMxFp8Data::Huff { sm4, exp_data, row_offs: ro_buf },
+                            scales: s,
+                            sc_mode: 0,
+                            sc_base: 0,
+                        },
                         saved,
+                        0,
                     ));
                 }
             }
@@ -753,7 +990,7 @@ impl GpuMxFp8 {
             d.copy_from_host_at(d_off, db)?;
             d_off += db.len();
         }
-        Ok((Self { rows, cols, kind: GpuMxFp8Data::Raw { data: d }, scales: s }, 0))
+        Ok((Self { rows, cols, kind: GpuMxFp8Data::Raw { data: d }, scales: s, sc_mode, sc_base }, 0, sc_saved))
     }
 
     fn as_lm_head_ref(&self) -> LmHeadRef {
@@ -761,12 +998,22 @@ impl GpuMxFp8 {
             GpuMxFp8Data::Raw { data } => LmHeadRef::Raw {
                 data: data.ptr,
                 scales: self.scales.ptr,
+                sc_mode: self.sc_mode,
+                sc_base: self.sc_base,
             },
             GpuMxFp8Data::Huff { sm4, exp_data, row_offs } => LmHeadRef::Huff {
                 sm4: sm4.ptr,
                 exp_data: exp_data.ptr,
                 row_offs: row_offs.ptr,
                 scales: self.scales.ptr,
+            },
+            GpuMxFp8Data::E3Flip { w7, flip, row_offs } => LmHeadRef::E3Flip {
+                w7: w7.ptr,
+                flip: flip.ptr,
+                row_offs: row_offs.ptr,
+                scales: self.scales.ptr,
+                sc_mode: self.sc_mode,
+                sc_base: self.sc_base,
             },
         }
     }
@@ -1095,6 +1342,7 @@ struct Workspace {
     mqa_splitk_o: DeviceBuf,   // (MAX_SPEC_VERIFY, 4, 16, 256) f32 (320 KB)
     mqa_splitk_m: DeviceBuf,   // (MAX_SPEC_VERIFY, 4, 16) f32 (1.28 KB)
     mqa_splitk_l: DeviceBuf,   // (MAX_SPEC_VERIFY, 4, 16) f32 (1.28 KB)
+    x16_tmp: DeviceBuf,        // (MAX_SPEC_VERIFY, 12288) f16 scaled by 0.125 for zero-sync L1-X16 decode!
 }
 
 #[derive(Default)]
@@ -1185,6 +1433,7 @@ impl Workspace {
             mqa_splitk_o: ctx.alloc(MAX_SPEC_VERIFY * 4 * 16 * KV_HEAD_DIM * 4)?,
             mqa_splitk_m: ctx.alloc(MAX_SPEC_VERIFY * 4 * 16 * 4)?,
             mqa_splitk_l: ctx.alloc(MAX_SPEC_VERIFY * 4 * 16 * 4)?,
+            x16_tmp: ctx.alloc(MAX_SPEC_VERIFY * 12288 * 2)?,
         })
     }
 }
@@ -1482,16 +1731,26 @@ impl NemoChonkEngine {
         };
         let tok_embeddings = CpuMxFp8::open_or_build(&cache_dir, emb_decoded)?;
 
-        let comp = cfg.compress_trunk;
+        let trunk_opts = TrunkCompressOpts {
+            huff: cfg.compress_trunk && !cfg.e3flip_trunk,
+            e3flip: cfg.e3flip_trunk,
+            delta_e8m0: cfg.delta_e8m0,
+        };
+        let lm_opts = TrunkCompressOpts {
+            huff: false, // Legacy Huff stays off on lm_head; E3FLIP-7B & Delta-E8M0 speed up lm_head +7-10%!
+            e3flip: cfg.e3flip_trunk,
+            delta_e8m0: cfg.delta_e8m0,
+        };
         let kv_swap = KvSwapPool::new(cfg.kv_ram_mb);
-        let mut huff_saved_bytes: usize = 0;
+        let mut trunk_w_saved_bytes: usize = 0;
+        let mut trunk_sc_saved_bytes: usize = 0;
 
         let final_read_logit = upload_raw(&ctx, &mut raw_trunk, "wide_residual_readout.read_logit")?;
         let final_norm_w = upload_raw(&ctx, &mut raw_trunk, "norm.weight")?;
         let (lm_r, lm_c, lm_d, lm_s) = take_mx(&mut raw_trunk, "output.weight")?;
-        // Keep output.weight uncompressed for peak 420 GB/s verify + MTP draft LM head;
-        // compress heavy trunk layers (w_gdp_in, Shared, Dense, MQA) whose decode overlaps with NVMe fetch!
-        let (lm_head, _) = GpuMxFp8::upload(&ctx, lm_r, lm_c, &lm_d, &lm_s, false)?;
+        let (lm_head, lm_w_sv, lm_sc_sv) = GpuMxFp8::upload(&ctx, lm_r, lm_c, &lm_d, &lm_s, lm_opts)?;
+        trunk_w_saved_bytes += lm_w_sv;
+        trunk_sc_saved_bytes += lm_sc_sv;
 
         // Discover all physical layer indices
         let mut layer_ids: Vec<u16> = raw_trunk
@@ -1531,7 +1790,7 @@ impl NemoChonkEngine {
                 let (r4, c4, d4, s4) = take_mx(&mut raw_trunk, &format!("{}.attention.wo_gate.weight", p))?;
                 let (r5, c5, d5, s5) = take_mx(&mut raw_trunk, &format!("{}.attention.w_beta.weight", p))?;
                 let (r6, c6, d6, s6) = take_mx(&mut raw_trunk, &format!("{}.attention.w_decay.weight", p))?;
-                let (w_gdp_in, sv1) = GpuMxFp8::upload_concat(
+                let (w_gdp_in, sv1, sc1) = GpuMxFp8::upload_concat(
                     &ctx,
                     &[
                         (&d1, &s1, r1, c1),
@@ -1541,12 +1800,14 @@ impl NemoChonkEngine {
                         (&d5, &s5, r5, c5),
                         (&d6, &s6, r6, c6),
                     ],
-                    comp,
+                    trunk_opts,
                 )?;
-                huff_saved_bytes += sv1;
+                trunk_w_saved_bytes += sv1;
+                trunk_sc_saved_bytes += sc1;
                 let (ro, co, do_, so) = take_mx(&mut raw_trunk, &format!("{}.attention.wo.weight", p))?;
-                let (wo, sv2) = GpuMxFp8::upload(&ctx, ro, co, &do_, &so, comp)?;
-                huff_saved_bytes += sv2;
+                let (wo, sv2, sc2) = GpuMxFp8::upload(&ctx, ro, co, &do_, &so, trunk_opts)?;
+                trunk_w_saved_bytes += sv2;
+                trunk_sc_saved_bytes += sc2;
 
                 let qc = take_raw(&mut raw_trunk, &format!("{}.attention.q_conv1d.weight", p))?;
                 let kc = take_raw(&mut raw_trunk, &format!("{}.attention.k_conv1d.weight", p))?;
@@ -1583,21 +1844,25 @@ impl NemoChonkEngine {
                 let (r1, c1, d1, s1) = take_mx(&mut raw_trunk, &format!("{}.attention.wq.weight", p))?;
                 let (r2, c2, d2, s2) = take_mx(&mut raw_trunk, &format!("{}.attention.wk.weight", p))?;
                 let (r3, c3, d3, s3) = take_mx(&mut raw_trunk, &format!("{}.attention.wv.weight", p))?;
-                let (w_qkv, sv1) = GpuMxFp8::upload_concat(&ctx, &[(&d1, &s1, r1, c1), (&d2, &s2, r2, c2), (&d3, &s3, r3, c3)], comp)?;
-                huff_saved_bytes += sv1;
+                let (w_qkv, sv1, sc1) = GpuMxFp8::upload_concat(&ctx, &[(&d1, &s1, r1, c1), (&d2, &s2, r2, c2), (&d3, &s3, r3, c3)], trunk_opts)?;
+                trunk_w_saved_bytes += sv1;
+                trunk_sc_saved_bytes += sc1;
                 let (ro, co, do_, so) = take_mx(&mut raw_trunk, &format!("{}.attention.wo.weight", p))?;
-                let (wo, sv2) = GpuMxFp8::upload(&ctx, ro, co, &do_, &so, comp)?;
-                huff_saved_bytes += sv2;
+                let (wo, sv2, sc2) = GpuMxFp8::upload(&ctx, ro, co, &do_, &so, trunk_opts)?;
+                trunk_w_saved_bytes += sv2;
+                trunk_sc_saved_bytes += sc2;
 
                 // Load Native DSA Lightning Indexer weights (~2 MB/layer, 16 MB total across all 8 MQA layers!)
                 let q_input_norm_w = upload_raw(&ctx, &mut raw_trunk, &format!("{}.attention.indexer.q_input_norm.weight", p))?;
                 let q_input_norm_b = upload_raw(&ctx, &mut raw_trunk, &format!("{}.attention.indexer.q_input_norm.bias", p))?;
                 let (rqb, cqb, dqb, sqb) = take_mx(&mut raw_trunk, &format!("{}.attention.indexer.wq_b.weight", p))?;
-                let (wq_b, sv3) = GpuMxFp8::upload(&ctx, rqb, cqb, &dqb, &sqb, comp)?;
-                huff_saved_bytes += sv3;
+                let (wq_b, sv3, sc3) = GpuMxFp8::upload(&ctx, rqb, cqb, &dqb, &sqb, trunk_opts)?;
+                trunk_w_saved_bytes += sv3;
+                trunk_sc_saved_bytes += sc3;
                 let (rik, cik, dik, sik) = take_mx(&mut raw_trunk, &format!("{}.attention.indexer.wk.weight", p))?;
-                let (wk, sv4) = GpuMxFp8::upload(&ctx, rik, cik, &dik, &sik, comp)?;
-                huff_saved_bytes += sv4;
+                let (wk, sv4, sc4) = GpuMxFp8::upload(&ctx, rik, cik, &dik, &sik, trunk_opts)?;
+                trunk_w_saved_bytes += sv4;
+                trunk_sc_saved_bytes += sc4;
                 let k_norm_w = upload_raw(&ctx, &mut raw_trunk, &format!("{}.attention.indexer.k_norm.weight", p))?;
                 let k_norm_b = upload_raw(&ctx, &mut raw_trunk, &format!("{}.attention.indexer.k_norm.bias", p))?;
                 let weights_proj = upload_raw(&ctx, &mut raw_trunk, &format!("{}.attention.indexer.weights_proj.weight", p))?;
@@ -1625,9 +1890,10 @@ impl NemoChonkEngine {
                 };
                 let (r1, c1, d1, s1) = take_mx(&mut raw_trunk, &format!("{}.ffn.ffn.w1.weight", p))?;
                 let (r2, c2, d2, s2) = take_mx(&mut raw_trunk, &format!("{}.ffn.ffn.w2.weight", p))?;
-                let (w1, sv1) = GpuMxFp8::upload(&ctx, r1, c1, &d1, &s1, comp)?;
-                let (w2, sv2) = GpuMxFp8::upload(&ctx, r2, c2, &d2, &s2, comp)?;
-                huff_saved_bytes += sv1 + sv2;
+                let (w1, sv1, sc1) = GpuMxFp8::upload(&ctx, r1, c1, &d1, &s1, trunk_opts)?;
+                let (w2, sv2, sc2) = GpuMxFp8::upload(&ctx, r2, c2, &d2, &s2, trunk_opts)?;
+                trunk_w_saved_bytes += sv1 + sv2;
+                trunk_sc_saved_bytes += sc1 + sc2;
                 FfnKind::Dense(DenseFfnLayer { conn, w1, w2 })
             } else if has_moe {
                 let sc_read_logit = upload_raw(&ctx, &mut raw_trunk, &format!("{}.shortcut_moe_reader.read_logit", p))?;
@@ -1640,7 +1906,10 @@ impl NemoChonkEngine {
                 };
                 let (rg, cg, dg, sg) = take_mx(&mut raw_trunk, &format!("{}.gate.weight", p))?;
                 let (rd, cd, dd, sd) = take_mx(&mut raw_trunk, &format!("{}.routed_expert_down_proj.weight", p))?;
-                let (w_gate_down, _) = GpuMxFp8::upload_concat(&ctx, &[(&dg, &sg, rg, cg), (&dd, &sd, rd, cd)], false)?;
+                let gd_opts = TrunkCompressOpts { huff: false, e3flip: cfg.e3flip_trunk, delta_e8m0: cfg.delta_e8m0 };
+                let (w_gate_down, sv_gd, sc_gd) = GpuMxFp8::upload_concat(&ctx, &[(&dg, &sg, rg, cg), (&dd, &sd, rd, cd)], gd_opts)?;
+                trunk_w_saved_bytes += sv_gd;
+                trunk_sc_saved_bytes += sc_gd;
                 let router_bias = upload_raw(&ctx, &mut raw_trunk, &format!("{}.router_biases", p))?;
                 let en_key = format!("{}.routed_expert_norm.weight", p);
                 if let Some(DecodedTrunkTensor::Raw { bytes: en_raw, .. }) = raw_trunk.get(&en_key) {
@@ -1659,12 +1928,15 @@ impl NemoChonkEngine {
                 moe_ord += 1;
                 let exp_norm = upload_raw(&ctx, &mut raw_trunk, &en_key)?;
                 let (ru, cu, du, su) = take_mx(&mut raw_trunk, &format!("{}.routed_expert_up_proj.weight", p))?;
-                let (up_proj, _) = GpuMxFp8::upload(&ctx, ru, cu, &du, &su, false)?;
+                let up_opts = TrunkCompressOpts { huff: false, e3flip: false, delta_e8m0: cfg.delta_e8m0 };
+                let (up_proj, _, sc_up) = GpuMxFp8::upload(&ctx, ru, cu, &du, &su, up_opts)?;
+                trunk_sc_saved_bytes += sc_up;
                 let (rs1, cs1, ds1, ss1) = take_mx(&mut raw_trunk, &format!("{}.shared_experts.w1.weight", p))?;
                 let (rs2, cs2, ds2, ss2) = take_mx(&mut raw_trunk, &format!("{}.shared_experts.w2.weight", p))?;
-                let (shared_w1, sv1) = GpuMxFp8::upload(&ctx, rs1, cs1, &ds1, &ss1, comp)?;
-                let (shared_w2, sv2) = GpuMxFp8::upload(&ctx, rs2, cs2, &ds2, &ss2, comp)?;
-                huff_saved_bytes += sv1 + sv2;
+                let (shared_w1, sv1, sc1) = GpuMxFp8::upload(&ctx, rs1, cs1, &ds1, &ss1, trunk_opts)?;
+                let (shared_w2, sv2, sc2) = GpuMxFp8::upload(&ctx, rs2, cs2, &ds2, &ss2, trunk_opts)?;
+                trunk_w_saved_bytes += sv1 + sv2;
+                trunk_sc_saved_bytes += sc1 + sc2;
                 FfnKind::Moe(MoeSubLayer {
                     layer_idx: lid,
                     sc_read_logit,
@@ -1833,7 +2105,18 @@ impl NemoChonkEngine {
                 vram_desc,
                 ram_desc,
                 if mtp.is_some() { format!(" | MTP K={} (E8-4bit, V={})", cfg.mtp_draft_k, mtp_vlen) } else { String::new() },
-                if huff_saved_bytes > 0 { format!("Huff-MXFP8 (-{:.0}MB)", huff_saved_bytes as f64 / 1e6) } else { "MXFP8".to_string() },
+                match (cfg.e3flip_trunk, cfg.delta_e8m0, cfg.compress_trunk) {
+                    (true, true, _) => format!(
+                        "E3FLIP-7B+Delta-E8M0 (-{:.0}W -{:.0}S = -{:.0}MB)",
+                        trunk_w_saved_bytes as f64 / 1e6,
+                        trunk_sc_saved_bytes as f64 / 1e6,
+                        (trunk_w_saved_bytes + trunk_sc_saved_bytes) as f64 / 1e6
+                    ),
+                    (true, false, _) => format!("E3FLIP-7B (-{:.0}MB)", trunk_w_saved_bytes as f64 / 1e6),
+                    (false, true, _) => format!("MXFP8+Delta-E8M0 (-{:.0}MB)", trunk_sc_saved_bytes as f64 / 1e6),
+                    (false, false, true) if trunk_w_saved_bytes > 0 => format!("Huff-MXFP8 (-{:.0}MB)", trunk_w_saved_bytes as f64 / 1e6),
+                    _ => "MXFP8".to_string(),
+                },
                 if expert_cache.is_ans_gpu { "MX4A GPU-rANS (nvCOMP)" } else { "MX4S CPU-Zstd" },
                 if cfg.cuda_graphs { "ON" } else { "OFF" },
                 free_b as f64 / 1e9,
@@ -3810,6 +4093,9 @@ impl NemoChonkEngine {
         let mut r_i = if relu2 { 1i32 } else { 0i32 };
         let grid_n = ((rows + 3) / 4) as u32;
 
+        let mut sm_i = w.sc_mode;
+        let mut sb_u = w.sc_base;
+
         unsafe {
             match &w.kind {
                 GpuMxFp8Data::Huff { sm4, exp_data, row_offs } => {
@@ -3832,51 +4118,186 @@ impl NemoChonkEngine {
                     ];
                     self.ctx.launch(self.ctx.k.huff_mxfp8_gemm, (grid_n, grid_m, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
                 }
+                GpuMxFp8Data::E3Flip { w7, flip, row_offs } => {
+                    let mut w7_p = w7.ptr;
+                    let mut fl_p = flip.ptr;
+                    let mut ro_p = row_offs.ptr;
+                    if m <= 5 {
+                        let mut x16_p = self.ws.x16_tmp.ptr;
+                        let mut nel = (m * w.cols) as i32;
+                        let cgrid = ((m * w.cols + 511) / 512) as u32;
+                        let mut cargs: [*mut c_void; 3] = [
+                            &mut x_p as *mut _ as *mut c_void,
+                            &mut x16_p as *mut _ as *mut c_void,
+                            &mut nel as *mut _ as *mut c_void,
+                        ];
+                        self.ctx.launch(self.ctx.k.bf16_to_f16_scaled, (cgrid, 1, 1), (256, 1, 1), 0, self.ctx.compute_stream, &mut cargs)?;
+                        if m == 1 || m == 4 {
+                            let f = if m == 1 { self.ctx.k.e3flip_nosync_m1 } else { self.ctx.k.e3flip_nosync_m4 };
+                            let mut args: [*mut c_void; 11] = [
+                                &mut x16_p as *mut _ as *mut c_void,
+                                &mut w7_p as *mut _ as *mut c_void,
+                                &mut fl_p as *mut _ as *mut c_void,
+                                &mut ro_p as *mut _ as *mut c_void,
+                                &mut s_p as *mut _ as *mut c_void,
+                                &mut o_p as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                                &mut r_i as *mut _ as *mut c_void,
+                                &mut sm_i as *mut _ as *mut c_void,
+                                &mut sb_u as *mut _ as *mut c_void,
+                            ];
+                            self.ctx.launch(f, (grid_n, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+                        } else {
+                            let mut m_i = m as i32;
+                            let mut args: [*mut c_void; 12] = [
+                                &mut x16_p as *mut _ as *mut c_void,
+                                &mut w7_p as *mut _ as *mut c_void,
+                                &mut fl_p as *mut _ as *mut c_void,
+                                &mut ro_p as *mut _ as *mut c_void,
+                                &mut s_p as *mut _ as *mut c_void,
+                                &mut o_p as *mut _ as *mut c_void,
+                                &mut m_i as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                                &mut r_i as *mut _ as *mut c_void,
+                                &mut sm_i as *mut _ as *mut c_void,
+                                &mut sb_u as *mut _ as *mut c_void,
+                            ];
+                            self.ctx.launch(self.ctx.k.e3flip_nosync, (grid_n, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+                        }
+                    } else {
+                        // L2-hot strip decompress (~12.6 MB into idle ws.dsa_scores) + TC32 / prefill GEMM!
+                        let strip_n = (((12_800_000 / w.cols) & !63).max(64)).min(rows);
+                        let mut scratch_p = self.ws.dsa_scores.ptr;
+                        let use_tc32 = (w.cols & 63) == 0 && (m >= 16 || (m >= 8 && rows >= 2048 && rows <= 4608));
+                        let mut m_i = m as i32;
+                        let mut r0 = 0usize;
+                        while r0 < rows {
+                            let sn = strip_n.min(rows - r0);
+                            let mut r0_i = r0 as i32;
+                            let mut sn_i = sn as i32;
+                            let gn_s = ((sn + 3) / 4) as u32;
+                            let mut dargs: [*mut c_void; 7] = [
+                                &mut w7_p as *mut _ as *mut c_void,
+                                &mut fl_p as *mut _ as *mut c_void,
+                                &mut ro_p as *mut _ as *mut c_void,
+                                &mut scratch_p as *mut _ as *mut c_void,
+                                &mut r0_i as *mut _ as *mut c_void,
+                                &mut sn_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ];
+                            self.ctx.launch(self.ctx.k.e3flip_decomp_strip, (gn_s, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut dargs)?;
+                            let mut gargs: [*mut c_void; 12] = [
+                                &mut x_p as *mut _ as *mut c_void,
+                                &mut scratch_p as *mut _ as *mut c_void,
+                                &mut s_p as *mut _ as *mut c_void,
+                                &mut o_p as *mut _ as *mut c_void,
+                                &mut m_i as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut r0_i as *mut _ as *mut c_void,
+                                &mut sn_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                                &mut r_i as *mut _ as *mut c_void,
+                                &mut sm_i as *mut _ as *mut c_void,
+                                &mut sb_u as *mut _ as *mut c_void,
+                            ];
+                            if use_tc32 {
+                                let grid_m = ((m + 31) / 32) as u32;
+                                let grid_n64 = ((sn + 63) / 64) as u32;
+                                self.ctx.launch(self.ctx.k.mxfp8_gemm_tc32_strip, (grid_m, grid_n64, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut gargs)?;
+                            } else {
+                                let grid_m = ((m + 7) / 8) as u32;
+                                self.ctx.launch(self.ctx.k.mxfp8_gemm_prefill_strip, (gn_s, grid_m, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut gargs)?;
+                            }
+                            r0 += sn;
+                        }
+                        Ok(())
+                    }
+                }
                 GpuMxFp8Data::Raw { data } => {
                     let mut w_p = data.ptr;
-                    if m == 1 {
-                        let f = self.ctx.k.mxfp8_gemv;
-                        let mut args: [*mut c_void; 7] = [
+                    if m <= 5 {
+                        let mut x16_p = self.ws.x16_tmp.ptr;
+                        let mut nel = (m * w.cols) as i32;
+                        let cgrid = ((m * w.cols + 511) / 512) as u32;
+                        let mut cargs: [*mut c_void; 3] = [
                             &mut x_p as *mut _ as *mut c_void,
-                            &mut w_p as *mut _ as *mut c_void,
-                            &mut s_p as *mut _ as *mut c_void,
-                            &mut o_p as *mut _ as *mut c_void,
-                            &mut n_i as *mut _ as *mut c_void,
-                            &mut k_i as *mut _ as *mut c_void,
-                            &mut r_i as *mut _ as *mut c_void,
+                            &mut x16_p as *mut _ as *mut c_void,
+                            &mut nel as *mut _ as *mut c_void,
                         ];
-                        self.ctx.launch(f, (grid_n, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+                        self.ctx.launch(self.ctx.k.bf16_to_f16_scaled, (cgrid, 1, 1), (256, 1, 1), 0, self.ctx.compute_stream, &mut cargs)?;
+                        if m == 1 || m == 4 {
+                            let f = if m == 1 { self.ctx.k.mxfp8_nosync_m1 } else { self.ctx.k.mxfp8_nosync_m4 };
+                            let mut args: [*mut c_void; 9] = [
+                                &mut x16_p as *mut _ as *mut c_void,
+                                &mut w_p as *mut _ as *mut c_void,
+                                &mut s_p as *mut _ as *mut c_void,
+                                &mut o_p as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                                &mut r_i as *mut _ as *mut c_void,
+                                &mut sm_i as *mut _ as *mut c_void,
+                                &mut sb_u as *mut _ as *mut c_void,
+                            ];
+                            self.ctx.launch(f, (grid_n, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+                        } else {
+                            let mut m_i = m as i32;
+                            let mut args: [*mut c_void; 10] = [
+                                &mut x16_p as *mut _ as *mut c_void,
+                                &mut w_p as *mut _ as *mut c_void,
+                                &mut s_p as *mut _ as *mut c_void,
+                                &mut o_p as *mut _ as *mut c_void,
+                                &mut m_i as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                                &mut r_i as *mut _ as *mut c_void,
+                                &mut sm_i as *mut _ as *mut c_void,
+                                &mut sb_u as *mut _ as *mut c_void,
+                            ];
+                            self.ctx.launch(self.ctx.k.mxfp8_nosync, (grid_n, 1, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+                        }
                     } else if (w.cols & 63) == 0 && (m >= 16 || (m >= 8 && rows >= 2048 && rows <= 4608)) {
-                        let f = self.ctx.k.mxfp8_gemm_tc32_l2;
                         let mut m_i = m as i32;
+                        let mut r0_i = 0i32;
+                        let mut sn_i = rows as i32;
                         let grid_m = ((m + 31) / 32) as u32;
                         let grid_n64 = ((rows + 63) / 64) as u32;
-                        let mut args: [*mut c_void; 8] = [
+                        let mut args: [*mut c_void; 12] = [
                             &mut x_p as *mut _ as *mut c_void,
                             &mut w_p as *mut _ as *mut c_void,
                             &mut s_p as *mut _ as *mut c_void,
                             &mut o_p as *mut _ as *mut c_void,
                             &mut m_i as *mut _ as *mut c_void,
                             &mut n_i as *mut _ as *mut c_void,
+                            &mut r0_i as *mut _ as *mut c_void,
+                            &mut sn_i as *mut _ as *mut c_void,
                             &mut k_i as *mut _ as *mut c_void,
                             &mut r_i as *mut _ as *mut c_void,
+                            &mut sm_i as *mut _ as *mut c_void,
+                            &mut sb_u as *mut _ as *mut c_void,
                         ];
-                        self.ctx.launch(f, (grid_m, grid_n64, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+                        self.ctx.launch(self.ctx.k.mxfp8_gemm_tc32_strip, (grid_m, grid_n64, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
                     } else {
-                        let f = self.ctx.k.mxfp8_gemm_prefill;
                         let mut m_i = m as i32;
+                        let mut r0_i = 0i32;
+                        let mut sn_i = rows as i32;
                         let grid_m = ((m + 7) / 8) as u32;
-                        let mut args: [*mut c_void; 8] = [
+                        let mut args: [*mut c_void; 12] = [
                             &mut x_p as *mut _ as *mut c_void,
                             &mut w_p as *mut _ as *mut c_void,
                             &mut s_p as *mut _ as *mut c_void,
                             &mut o_p as *mut _ as *mut c_void,
                             &mut m_i as *mut _ as *mut c_void,
                             &mut n_i as *mut _ as *mut c_void,
+                            &mut r0_i as *mut _ as *mut c_void,
+                            &mut sn_i as *mut _ as *mut c_void,
                             &mut k_i as *mut _ as *mut c_void,
                             &mut r_i as *mut _ as *mut c_void,
+                            &mut sm_i as *mut _ as *mut c_void,
+                            &mut sb_u as *mut _ as *mut c_void,
                         ];
-                        self.ctx.launch(f, (grid_n, grid_m, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
+                        self.ctx.launch(self.ctx.k.mxfp8_gemm_prefill_strip, (grid_n, grid_m, 1), (128, 1, 1), 0, self.ctx.compute_stream, &mut args)
                     }
                 }
             }
@@ -10760,5 +11181,80 @@ mod sparse_w2_tests {
             eprintln!("[CPU AVX2 Warm vs GPU Parity] mode={} SQNR={:.2} dB", mode, db);
             assert!(db > 45.0, "CPU AVX2 warm mode {} mismatch vs GPU: {:.2} dB", mode, db);
         }
+    }
+
+    #[test]
+    fn e3flip_and_delta_e8m0_roundtrip_bit_exact() {
+        // Test E3FLIP-7B CPU encode -> GPU decompress + Delta-E8M0 (modes 2, 1, 0) bit-exactness
+        let rows = 512usize;
+        let cols = 3072usize;
+        let mut raw = vec![0u8; rows * cols];
+        let mut st = 0x123456789ABCDEFu64;
+        for b in &mut raw {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let r = ((st >> 33) as u32) % 1000;
+            // ~1.2% e<8 (bit 6 == 0), ~98.8% e>=8 (bit 6 == 1) matching real trunk distribution
+            let v = (st >> 24) as u8;
+            *b = if r < 12 { v & !0x40 } else { v | 0x40 };
+        }
+        let (w7_h, flip_h, ro_h, saved) = encode_e3flip_mxfp8_rows(&raw, rows, cols).expect("should compress");
+        assert!(saved > raw.len() * 8 / 100, "expected >8% E3FLIP-7B savings, got {}", saved);
+
+        // Verify Delta-E8M0 modes 2 (span<=3), 1 (span<=15), and 0 (span>15) bit-exactness
+        for (span_max, exp_mode) in [(3u8, 2i32), (12u8, 1i32), (40u8, 0i32)] {
+            let mut sc = vec![0u8; rows * (cols / 32)];
+            for (i, s) in sc.iter_mut().enumerate() {
+                *s = 120u8.wrapping_add((i as u8) % (span_max + 1));
+            }
+            let (packed, mode, base, sc_sv) = encode_delta_e8m0(&sc, rows, cols, true);
+            assert_eq!(mode, exp_mode);
+            if exp_mode == 2 { assert_eq!(sc_sv, sc.len() * 3 / 4); }
+            if exp_mode == 1 { assert_eq!(sc_sv, sc.len() / 2); }
+            let g_row = cols >> 5;
+            for r in 0..rows {
+                for g in 0..g_row {
+                    let dec = match mode {
+                        2 => (base + ((packed[r * (g_row >> 2) + (g >> 2)] >> ((g & 3) << 1)) & 3) as u32) as u8,
+                        1 => (base + ((packed[r * (g_row >> 1) + (g >> 1)] >> ((g & 1) << 2)) & 15) as u32) as u8,
+                        _ => packed[r * g_row + g],
+                    };
+                    assert_eq!(dec, sc[r * g_row + g], "Delta-E8M0 mismatch mode={}", mode);
+                }
+            }
+        }
+
+        // GPU bit-exact decompress verification of E3FLIP-7B
+        let ksrc = include_str!("../kernels/sm120_kernels.cu");
+        let ctx = CudaContext::new(0, ksrc, Path::new("model/.kernel_cache")).expect("CUDA ctx");
+        let d_w7 = ctx.alloc(w7_h.len() * 4).unwrap();
+        d_w7.copy_from_host(unsafe { std::slice::from_raw_parts(w7_h.as_ptr() as *const u8, w7_h.len() * 4) }).unwrap();
+        let d_fl = ctx.alloc(flip_h.len() * 2).unwrap();
+        d_fl.copy_from_host(unsafe { std::slice::from_raw_parts(flip_h.as_ptr() as *const u8, flip_h.len() * 2) }).unwrap();
+        let d_ro = ctx.alloc(ro_h.len() * 8).unwrap();
+        d_ro.copy_from_host(unsafe { std::slice::from_raw_parts(ro_h.as_ptr() as *const u8, ro_h.len() * 8) }).unwrap();
+        let d_out = ctx.alloc(raw.len()).unwrap();
+        let mut w7p = d_w7.ptr;
+        let mut flp = d_fl.ptr;
+        let mut rop = d_ro.ptr;
+        let mut outp = d_out.ptr;
+        let mut r0 = 0i32;
+        let mut sn = rows as i32;
+        let mut ki = cols as i32;
+        let mut args: [*mut c_void; 7] = [
+            &mut w7p as *mut _ as *mut c_void,
+            &mut flp as *mut _ as *mut c_void,
+            &mut rop as *mut _ as *mut c_void,
+            &mut outp as *mut _ as *mut c_void,
+            &mut r0 as *mut _ as *mut c_void,
+            &mut sn as *mut _ as *mut c_void,
+            &mut ki as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            ctx.launch(ctx.k.e3flip_decomp_strip, ((rows / 4) as u32, 1, 1), (128, 1, 1), 0, ctx.compute_stream, &mut args).unwrap();
+        }
+        ctx.sync_compute().unwrap();
+        let mut rec = vec![0u8; raw.len()];
+        d_out.copy_to_host(&mut rec).unwrap();
+        assert_eq!(rec, raw, "E3FLIP-7B GPU decompress must be 100% bit-exact!");
     }
 }

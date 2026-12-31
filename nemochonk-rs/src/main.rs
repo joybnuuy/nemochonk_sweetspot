@@ -135,9 +135,15 @@ struct CommonArgs {
     /// Disable direct CPU AVX2 execution of RAM-resident warm experts (default ON: bypasses OCuLink H2D & avoids VRAM eviction)
     #[arg(long)]
     no_cpu_ram_experts: bool,
-    /// Enable lossless Huff-MXFP8 resident trunk compression (opt-in; saves 437 MB VRAM)
+    /// Enable legacy lossless Huff-MXFP8 resident trunk compression (superseded by default E3FLIP-7B + Delta-E8M0)
     #[arg(long)]
     compress_trunk: bool,
+    /// Disable default lossless E3FLIP-7B resident trunk + lm_head compression (0.0000 KLD; saves ~377 MB VRAM)
+    #[arg(long)]
+    no_e3flip_trunk: bool,
+    /// Disable default lossless Delta-E8M0 2b/4b scale compression on resident trunk + lm_head (0.0000 KLD; saves ~60 MB VRAM)
+    #[arg(long)]
+    no_delta_e8m0: bool,
     /// Fraction of hot expert VRAM allocated to 2-bit E8P-512 experts (0.0 = off; superseded by on-GPU Q3 default)
     #[arg(long, default_value_t = 0.0)]
     e8p_vram_ratio: f64,
@@ -219,6 +225,8 @@ impl CommonArgs {
             cuda_graphs: !self.no_cuda_graphs,
             cpu_ram_experts: !self.no_cpu_ram_experts,
             compress_trunk: self.compress_trunk,
+            e3flip_trunk: !self.no_e3flip_trunk && !self.compress_trunk,
+            delta_e8m0: !self.no_delta_e8m0 && !self.compress_trunk,
             e8p_vram_ratio: self.e8p_vram_ratio,
             e8p_rank_thresh: self.e8p_rank_thresh,
             e8p_policy: E8pPolicy::from_str(&self.e8p_policy),
