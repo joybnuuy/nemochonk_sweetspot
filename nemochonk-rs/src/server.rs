@@ -804,6 +804,7 @@ pub fn run_server(
     default_thinking: bool,
 ) -> Result<()> {
     engine.default_thinking = default_thinking;
+    engine.sync_hud_mem();
     let addr = format!("{}:{}", host, port);
     let server = Server::http(&addr).map_err(|e| anyhow::anyhow!("Bind failed on {}: {}", addr, e))?;
     println!(
@@ -814,6 +815,52 @@ pub fn run_server(
         engine.cfg.max_seq_len,
         if engine.default_thinking { "ON" } else { "OFF" }
     );
+
+    // Non-blocking HTTP accept dispatcher: answers `GET /v1/hud` immediately from lock-free
+    // `Arc<HudMetrics>` even mid-prefill/decode/backup, and queues all other requests to the engine!
+    let (req_tx, req_rx) = crossbeam_channel::unbounded::<tiny_http::Request>();
+    let hud_shared = engine.hud.clone();
+    thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let url = req.url();
+            let path = url.split('?').next().unwrap_or(url);
+            if *req.method() == Method::Get && (path == "/v1/hud" || path == "/hud") {
+                let phase_id = hud_shared.phase.load(Ordering::Relaxed);
+                let kv_pos = hud_shared.kv_pos.load(Ordering::Relaxed);
+                let max_seq = hud_shared.max_seq_len.load(Ordering::Relaxed).max(1);
+                let pf_done = hud_shared.prefill_done.load(Ordering::Relaxed);
+                let pf_tot = hud_shared.prefill_total.load(Ordering::Relaxed);
+                let pf_tps = hud_shared.prefill_tps_x10.load(Ordering::Relaxed) as f64 * 0.1;
+                let dec_tps = hud_shared.decode_tps_x10.load(Ordering::Relaxed) as f64 * 0.1;
+                let ram_min_mb = hud_shared.ram_min_mb.load(Ordering::Relaxed);
+                let ram_used_mb = hud_shared.ram_cache_used_mb.load(Ordering::Relaxed);
+                let (sys_avail_mb, sys_total_mb) = crate::expert_cache::query_system_ram_bytes()
+                    .map(|(a, t)| ((a / 1_048_576) as u32, (t / 1_048_576) as u32))
+                    .unwrap_or((0, 0));
+                let body = json!({
+                    "phase_id": phase_id,
+                    "phase": crate::model::HudMetrics::phase_label(phase_id),
+                    "kv_pos": kv_pos,
+                    "max_seq_len": max_seq,
+                    "prefill_done": pf_done,
+                    "prefill_total": pf_tot,
+                    "prefill_tps": pf_tps,
+                    "decode_tps": dec_tps,
+                    "ram_min_mb": ram_min_mb,
+                    "ram_cache_used_mb": ram_used_mb,
+                    "sys_avail_mb": sys_avail_mb,
+                    "sys_total_mb": sys_total_mb,
+                    "gpu_lost": crate::cuda::is_ctx_poisoned(),
+                })
+                .to_string();
+                let _ = req.respond(make_json_response(body, 200));
+                continue;
+            }
+            if req_tx.send(req).is_err() {
+                break;
+            }
+        }
+    });
 
     let mut last_activity = Instant::now();
     let mut last_gpu_probe = Instant::now();
@@ -829,9 +876,9 @@ pub fn run_server(
             anyhow::bail!("Fatal CUDA context loss (error {})", code);
         }
 
-        let mut req = match server.recv_timeout(Duration::from_secs(2)) {
-            Ok(Some(r)) => r,
-            Ok(None) => {
+        let mut req = match req_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(r) => r,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 // Periodically probe GPU health while idle (~10s) to catch silent OCuLink drops immediately!
                 if last_gpu_probe.elapsed().as_secs() >= 10 {
                     last_gpu_probe = Instant::now();
@@ -847,6 +894,7 @@ pub fn run_server(
                 }
                 // Dynamically release spare expert RAM back to the OS within ~2s if another app needs memory!
                 engine.expert_cache.poll_dynamic_ram_budget();
+                engine.sync_hud_mem();
                 // Idle-only dirty KV backup: wait until no requests are coming (>= 45s idle) so active
                 // tool-calling loops and /compact are never stalled mid-flight!
                 if engine.kv_dirty && engine.cached_prefix_len() >= 256 {
@@ -869,9 +917,8 @@ pub fn run_server(
                 }
                 continue;
             }
-            Err(e) => {
-                eprintln!("[nemochonk-rs] HTTP accept error: {}", e);
-                continue;
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                break;
             }
         };
 

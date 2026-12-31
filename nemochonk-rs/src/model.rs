@@ -28,6 +28,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -1630,8 +1631,78 @@ fn apply_rep_and_escape_penalties(
     }
 }
 
+pub const HUD_PHASE_IDLE: u8 = 0;
+pub const HUD_PHASE_CHANGING: u8 = 1; // "Changing session..."
+pub const HUD_PHASE_PREFILL: u8 = 2;  // "Prefetching..."
+pub const HUD_PHASE_GENERATE: u8 = 3; // "Generating..."
+pub const HUD_PHASE_BACKUP: u8 = 4;   // "Backing up..."
+
+/// Lock-free live telemetry shared with the non-blocking `/v1/hud` endpoint.
+pub struct HudMetrics {
+    pub phase: AtomicU8,
+    pub kv_pos: AtomicU32,
+    pub max_seq_len: AtomicU32,
+    pub prefill_done: AtomicU32,
+    pub prefill_total: AtomicU32,
+    pub prefill_tps_x10: AtomicU32,
+    pub decode_tps_x10: AtomicU32,
+    pub ram_min_mb: AtomicU32,
+    pub ram_cache_used_mb: AtomicU32,
+}
+
+impl HudMetrics {
+    pub fn new(max_seq_len: usize, ram_min_gb: f64) -> Self {
+        Self {
+            phase: AtomicU8::new(HUD_PHASE_IDLE),
+            kv_pos: AtomicU32::new(0),
+            max_seq_len: AtomicU32::new(max_seq_len as u32),
+            prefill_done: AtomicU32::new(0),
+            prefill_total: AtomicU32::new(0),
+            prefill_tps_x10: AtomicU32::new(0),
+            decode_tps_x10: AtomicU32::new(0),
+            ram_min_mb: AtomicU32::new((ram_min_gb.max(0.0) * 1024.0) as u32),
+            ram_cache_used_mb: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn phase_label(p: u8) -> &'static str {
+        match p {
+            HUD_PHASE_CHANGING => "Changing session...",
+            HUD_PHASE_PREFILL => "Prefetching...",
+            HUD_PHASE_GENERATE => "Generating...",
+            HUD_PHASE_BACKUP => "Backing up...",
+            _ => "Idle",
+        }
+    }
+}
+
+struct HudPhaseGuard {
+    hud: Arc<HudMetrics>,
+    restore_to: u8,
+}
+
+impl HudPhaseGuard {
+    fn enter(hud: &Arc<HudMetrics>, phase: u8) -> Self {
+        let prev = hud.phase.swap(phase, Ordering::Relaxed);
+        Self {
+            hud: hud.clone(),
+            restore_to: prev,
+        }
+    }
+}
+
+impl Drop for HudPhaseGuard {
+    fn drop(&mut self) {
+        self.hud.phase.store(self.restore_to, Ordering::Relaxed);
+    }
+}
+
 pub struct NemoChonkEngine {
     pub ctx: Arc<CudaContext>,
+    pub hud: Arc<HudMetrics>,
+    hud_prefill_base: usize,
+    hud_prefill_t0: Option<Instant>,
     pack: Arc<SweetSpotPack>,
     pub tokenizer: TekkenTokenizer,
     pub expert_cache: TieredExpertCache,
@@ -2199,8 +2270,12 @@ impl NemoChonkEngine {
             );
         }
 
+        let hud = Arc::new(HudMetrics::new(cfg.max_seq_len, expert_cache.ram_min_gb));
         Ok(Self {
             ctx,
+            hud,
+            hud_prefill_base: 0,
+            hud_prefill_t0: None,
             pack,
             tokenizer,
             expert_cache,
@@ -2721,12 +2796,21 @@ impl NemoChonkEngine {
         Ok(self.get_policy())
     }
 
+    pub fn sync_hud_mem(&self) {
+        let (kv_ram_b, _) = self.kv_archive_stats();
+        let total_cache_b = self.expert_cache.ram_used_bytes() + kv_ram_b;
+        self.hud.kv_pos.store(self.cur_pos as u32, Ordering::Relaxed);
+        self.hud.ram_min_mb.store((self.expert_cache.ram_min_gb.max(0.0) * 1024.0) as u32, Ordering::Relaxed);
+        self.hud.ram_cache_used_mb.store((total_cache_b / 1_048_576) as u32, Ordering::Relaxed);
+    }
+
     /// Snapshot current active KV + GDP + MTP session to `.kv_backups/` on NVMe using
     /// zero-RAM-spike streaming Zstd (eliminates +3.4 GB transient allocation & Windows pagefile thrash!).
     pub fn backup_kv_session(&mut self, reason: &str) -> Result<Option<StashSlotInfo>> {
         if self.kv_tokens.len() < 16 {
             return Ok(None);
         }
+        let _hud_guard = HudPhaseGuard::enter(&self.hud, HUD_PHASE_BACKUP);
         // Fast O(1) pre-check: skip backup cleanly if any MQA layer has spilled to >~384K NVMe swap.
         for b in &self.blocks {
             if let MixerKind::Mqa(m) = &b.mixer {
@@ -2861,6 +2945,7 @@ impl NemoChonkEngine {
     /// pre-`[THINK]` turn-boundary checkpoint (`use_rewind = true`) so OpenCode turns revive even
     /// when `[THINK]...[/THINK]` was stripped from chat history!
     pub fn restore_kv_session_at(&mut self, id: Option<&str>, use_rewind: bool) -> Result<usize> {
+        let _hud_guard = HudPhaseGuard::enter(&self.hud, HUD_PHASE_CHANGING);
         let target_id = match id {
             Some(s) if !s.is_empty() => s.to_string(),
             _ => self
@@ -6191,6 +6276,9 @@ impl NemoChonkEngine {
                         keepalive,
                     )?;
                     off += done;
+                    self.hud_prefill_base += done;
+                    self.hud.prefill_done.store(self.hud_prefill_base as u32, Ordering::Relaxed);
+                    self.sync_hud_mem();
                     if done < win {
                         return Ok(off);
                     }
@@ -6409,7 +6497,19 @@ impl NemoChonkEngine {
 
         // Stage 1..M: For each MoE block: Pass 2 (single expert sweep across all N tokens) +
         // Fused Pass 3(bi) + intervening non-MoE blocks + Pass 1(next_bi) [or Final Readout + MTP sync]!
+        let n_moe_blks = moe_blocks.len().max(1);
         for (mi, &bi) in moe_blocks.iter().enumerate() {
+            if self.hud.phase.load(Ordering::Relaxed) == HUD_PHASE_PREFILL {
+                let est_done = self.hud_prefill_base + (mi * n) / n_moe_blks;
+                self.hud.prefill_done.store(est_done as u32, Ordering::Relaxed);
+                self.hud.kv_pos.store((base_pos + (mi * n) / n_moe_blks) as u32, Ordering::Relaxed);
+                if let Some(t0) = self.hud_prefill_t0 {
+                    let dt = t0.elapsed().as_secs_f64();
+                    if dt > 0.15 && est_done > 0 {
+                        self.hud.prefill_tps_x10.store(((est_done as f64 / dt) * 10.0) as u32, Ordering::Relaxed);
+                    }
+                }
+            }
             if mi > 0 && (mi % 4) == 0 {
                 let _ = keepalive(); // Emit SSE keepalive comment every ~5-10s during large 16K-32K cold windows!
             }
@@ -7505,6 +7605,7 @@ impl NemoChonkEngine {
         F: FnMut(u32, &str) -> bool,
         K: FnMut() -> bool,
     {
+        let _hud_idle = HudPhaseGuard::enter(&self.hud, HUD_PHASE_CHANGING);
         let (cached_tokens, prefill_slice): (usize, &[u32]) = match mode {
             PrefixMode::Reset => {
                 self.reset_state()?;
@@ -7573,6 +7674,12 @@ impl NemoChonkEngine {
         // follow-up turns, Regenerate clicks (with or without thinking), AND editing/undoing up to
         // 2-3 turns back all rewind in ~4 ms without starting from scratch!
         let t_start = Instant::now();
+        self.hud.phase.store(HUD_PHASE_PREFILL, Ordering::Relaxed);
+        self.hud.prefill_done.store(0, Ordering::Relaxed);
+        self.hud.prefill_total.store(prefill_slice.len() as u32, Ordering::Relaxed);
+        self.hud_prefill_base = 0;
+        self.hud_prefill_t0 = Some(t_start);
+        self.sync_hud_mem();
         let split_trailing_ckpt = mode == PrefixMode::AutoReuse && prefill_slice.len() >= 2;
         let mut prefill_aborted = false;
         let mut prefilled_now = 0usize;
@@ -7629,6 +7736,13 @@ impl NemoChonkEngine {
         }
         self.kv_dirty = true;
         let prefill_s = t_start.elapsed().as_secs_f64();
+        self.hud_prefill_t0 = None;
+        self.hud.prefill_done.store(prefilled_now as u32, Ordering::Relaxed);
+        if prefilled_now > 0 && prefill_s > 1e-4 {
+            let pf_tps = prefilled_now as f64 / prefill_s;
+            self.hud.prefill_tps_x10.store((pf_tps * 10.0) as u32, Ordering::Relaxed);
+        }
+        self.sync_hud_mem();
 
         if prefill_aborted {
             return Ok(GenerationStats {
@@ -7665,6 +7779,7 @@ impl NemoChonkEngine {
         //    Mode-Aware DRY keeps MTP 100% enabled (`0%` speed loss on normal tokens) and only steps down
         //    to 1-token DRY sampling on the rare tokens where a verbatim prose loop streak starts!
         let t_dec = Instant::now();
+        self.hud.phase.store(HUD_PHASE_GENERATE, Ordering::Relaxed);
         let use_mtp = self.mtp.is_some()
             && self.cfg.mtp_draft_k > 0
             && sp.repetition_penalty == 1.0
@@ -7736,6 +7851,12 @@ impl NemoChonkEngine {
                 }
                 self.forward_chunk(&[next_tid], true)?;
                 self.kv_tokens.push(next_tid);
+                let dt_d = t_dec.elapsed().as_secs_f64();
+                if dt_d > 0.05 {
+                    let cur_tps = ((generated.len() as f64) / dt_d) * 10.0;
+                    self.hud.decode_tps_x10.store(cur_tps as u32, Ordering::Relaxed);
+                }
+                self.sync_hud_mem();
                 let t_s = if self.cfg.profile { Some(Instant::now()) } else { None };
                 let dry_pen = dry.compute_penalties();
                 if escape_rem > 0 {
@@ -8127,6 +8248,12 @@ impl NemoChonkEngine {
                 if self.cfg.profile {
                     self.profile.tokens += emitted_count;
                 }
+                let dt_d = t_dec.elapsed().as_secs_f64();
+                if dt_d > 0.05 {
+                    let cur_tps = (((generated.len() + n_acc + 1) as f64) / dt_d) * 10.0;
+                    self.hud.decode_tps_x10.store(cur_tps as u32, Ordering::Relaxed);
+                }
+                self.sync_hud_mem();
 
                 // E. Emit all `n_acc` accepted drafts (chain OR 2nd-rank fork) + `bonus_tok`!
                 for &tok in emitted_prefix.iter().chain(std::iter::once(&bonus_tok)) {

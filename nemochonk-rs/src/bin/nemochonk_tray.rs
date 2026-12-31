@@ -11,6 +11,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+#[path = "../hud_window.rs"]
+mod hud_window;
+
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -53,6 +57,8 @@ pub struct TrayConfig {
     pub control_vector_scale: f32,
     #[serde(default)]
     pub control_vector_threshold: Option<f32>,
+    #[serde(default = "default_show_hud")]
+    pub show_hud: bool,
     #[serde(default)]
     pub extra_args: Vec<String>,
 }
@@ -77,6 +83,7 @@ fn default_kv_ram() -> usize { 1800 }
 fn default_ram_min_gb() -> f64 { 2.0 }
 fn default_ram_headroom_gb() -> f64 { 2.0 }
 fn default_cv_scale() -> f32 { 1.0 }
+fn default_show_hud() -> bool { true }
 
 impl Default for TrayConfig {
     fn default() -> Self {
@@ -97,6 +104,7 @@ impl Default for TrayConfig {
             control_vector: String::new(),
             control_vector_scale: default_cv_scale(),
             control_vector_threshold: None,
+            show_hud: default_show_hud(),
             extra_args: Vec::new(),
         }
     }
@@ -113,19 +121,38 @@ pub fn matches_watched_process(proc_name: &str, watchlist: &[String]) -> bool {
     })
 }
 
+fn is_valid_repo_root(d: &Path) -> bool {
+    let m = d.join("model");
+    m.join("manifest.json").is_file()
+        || m.join("manifest_ans.json").is_file()
+        || m.join("params.json").is_file()
+}
+
 fn find_repo_root() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         let mut cur = exe.parent().map(|p| p.to_path_buf());
-        for _ in 0..5 {
+        for _ in 0..6 {
             if let Some(ref d) = cur {
-                if d.join("model").is_dir() {
+                if is_valid_repo_root(d) {
                     return d.clone();
                 }
                 cur = d.parent().map(|p| p.to_path_buf());
             }
         }
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd.clone());
+        for _ in 0..4 {
+            if let Some(ref d) = cur {
+                if is_valid_repo_root(d) {
+                    return d.clone();
+                }
+                cur = d.parent().map(|p| p.to_path_buf());
+            }
+        }
+        return cwd;
+    }
+    PathBuf::from(".")
 }
 
 fn find_nemochonk_exe(root: &Path) -> PathBuf {
@@ -267,6 +294,7 @@ mod win_tray {
     const WM_TRAY: u32 = WM_USER + 1;
     const TIMER_ID: usize = 1;
 
+    const IDM_TOGGLE_HUD: usize = 1000;
     const IDM_OPEN_UI: usize = 1001;
     const IDM_MODE_AUTO: usize = 1002;
     const IDM_MODE_PIN: usize = 1003;
@@ -317,6 +345,7 @@ mod win_tray {
         last_tokens: usize,
         last_vram_free: f64,
         gpu_recovering: bool,
+        start_failed: bool,
         icon_gray: HICON,
         icon_amber: HICON,
         icon_green: HICON,
@@ -420,7 +449,7 @@ mod win_tray {
     impl TrayApp {
         fn update_tray_icon(&mut self, add: bool) {
             let icon = match self.state {
-                EngineState::Unloaded if self.gpu_recovering => self.icon_red,
+                EngineState::Unloaded if self.gpu_recovering || self.start_failed => self.icon_red,
                 EngineState::Unloaded => self.icon_gray,
                 EngineState::Loading | EngineState::Cooldown => self.icon_amber,
                 EngineState::Ready => self.icon_green,
@@ -428,6 +457,9 @@ mod win_tray {
             let tip = match self.state {
                 EngineState::Unloaded if self.gpu_recovering => {
                     "NemoChonk: GPU lost (OCuLink/TDR) — auto-recovering when eGPU returns...".to_string()
+                }
+                EngineState::Unloaded if self.start_failed => {
+                    "NemoChonk: Engine failed to start — retrying (check Open Engine Log)".to_string()
                 }
                 EngineState::Unloaded => format!(
                     "NemoChonk: Unloaded ({}) — 0 MB VRAM",
@@ -450,6 +482,15 @@ mod win_tray {
                     format!("NemoChonk: Cooldown — flushing KV & unloading in {}s", rem)
                 }
             };
+            let hud_fb = match self.state {
+                EngineState::Unloaded if self.gpu_recovering => "GPU Recovery...",
+                EngineState::Unloaded if self.start_failed => "Start failed (see log)",
+                EngineState::Unloaded => "Idle (unloaded)",
+                EngineState::Loading => "Starting...",
+                EngineState::Cooldown => "Cooldown...",
+                EngineState::Ready => "Idle",
+            };
+            super::hud_window::set_fallback_status(hud_fb);
             if !add && icon == self.cur_icon && tip == self.last_tip {
                 return;
             }
@@ -609,12 +650,18 @@ mod win_tray {
                     self.state = EngineState::Unloaded;
                     self.cooldown_start = None;
                     if was_ready || !status.success() {
-                        self.gpu_recovering = true;
-                        let backoff_s = if self
+                        let fast_fail = self
                             .last_start_attempt
-                            .map_or(false, |t| t.elapsed() < Duration::from_secs(6))
-                        {
-                            // Fast startup failure (e.g. eGPU still re-attaching / cuInit 100): back off 12s
+                            .map_or(false, |t| t.elapsed() < Duration::from_secs(6));
+                        if was_ready {
+                            self.gpu_recovering = true;
+                            self.start_failed = false;
+                        } else {
+                            self.gpu_recovering = false;
+                            self.start_failed = true;
+                        }
+                        let backoff_s = if fast_fail {
+                            // Fast startup failure (e.g. missing file or eGPU still re-attaching): back off 12s
                             12
                         } else {
                             // Runtime GPU crash (e.g. TDR / OCuLink drop): quick 5s recovery attempt
@@ -645,6 +692,7 @@ mod win_tray {
                 self.state = EngineState::Unloaded;
                 self.cooldown_start = None;
                 self.gpu_recovering = true;
+                self.start_failed = false;
                 self.start_backoff_until = Some(Instant::now() + Duration::from_secs(5));
                 self.update_tray_icon(false);
                 return;
@@ -657,6 +705,7 @@ mod win_tray {
                         // An external nemochonk server is already running on this port!
                         self.state = EngineState::Ready;
                         self.gpu_recovering = false;
+                        self.start_failed = false;
                         self.start_backoff_until = None;
                     } else if target_active {
                         let in_backoff = self
@@ -667,12 +716,14 @@ mod win_tray {
                         }
                     } else {
                         self.gpu_recovering = false;
+                        self.start_failed = false;
                     }
                 }
                 EngineState::Loading => {
                     if healthy {
                         self.state = EngineState::Ready;
                         self.gpu_recovering = false;
+                        self.start_failed = false;
                         if !self.applied_default_preset && self.cfg.default_preset != "balanced" {
                             let body = format!("{{\"preset\":\"{}\"}}", self.cfg.default_preset);
                             let _ = http_request(
@@ -750,6 +801,15 @@ mod win_tray {
 
                 add_item(0, &header, MF_STRING | MF_GRAYED);
                 add_item(
+                    IDM_TOGGLE_HUD,
+                    if super::hud_window::is_visible() {
+                        "Hide Floating Status HUD"
+                    } else {
+                        "Show Floating Status HUD"
+                    },
+                    MF_STRING | if super::hud_window::is_visible() { MF_CHECKED } else { 0 },
+                );
+                add_item(
                     IDM_OPEN_UI,
                     "Open Control Panel (/ui)",
                     if matches!(self.state, EngineState::Ready | EngineState::Cooldown) {
@@ -825,6 +885,10 @@ mod win_tray {
 
         fn handle_command(&mut self, id: usize) {
             match id {
+                IDM_TOGGLE_HUD => {
+                    let vis = super::hud_window::is_visible();
+                    super::hud_window::set_visible(!vis);
+                }
                 IDM_OPEN_UI => {
                     shell_open(&format!("http://{}:{}/ui", self.cfg.host, self.cfg.port));
                 }
@@ -888,6 +952,7 @@ mod win_tray {
                     self.on_tick();
                 }
                 IDM_QUIT => {
+                    super::hud_window::shutdown();
                     self.stop_engine_gracefully();
                     unsafe {
                         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -982,23 +1047,27 @@ mod win_tray {
                 if ev == WM_RBUTTONUP {
                     show_popup_menu_safe(hwnd);
                 } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                    let open_ui = APP.with(|cell| {
-                        cell.try_borrow().ok().map_or(false, |g| {
-                            g.as_ref().map_or(false, |app| {
-                                matches!(app.state, EngineState::Ready | EngineState::Cooldown)
-                            })
-                        })
-                    });
-                    if open_ui {
-                        APP.with(|cell| {
-                            if let Ok(mut g) = cell.try_borrow_mut() {
-                                if let Some(ref mut app) = *g {
-                                    app.handle_command(IDM_OPEN_UI);
-                                }
-                            }
-                        });
+                    if !super::hud_window::is_visible() {
+                        super::hud_window::set_visible(true);
                     } else {
-                        show_popup_menu_safe(hwnd);
+                        let open_ui = APP.with(|cell| {
+                            cell.try_borrow().ok().map_or(false, |g| {
+                                g.as_ref().map_or(false, |app| {
+                                    matches!(app.state, EngineState::Ready | EngineState::Cooldown)
+                                })
+                            })
+                        });
+                        if open_ui {
+                            APP.with(|cell| {
+                                if let Ok(mut g) = cell.try_borrow_mut() {
+                                    if let Some(ref mut app) = *g {
+                                        app.handle_command(IDM_OPEN_UI);
+                                    }
+                                }
+                            });
+                        } else {
+                            show_popup_menu_safe(hwnd);
+                        }
                     }
                 }
                 0
@@ -1091,6 +1160,7 @@ mod win_tray {
                 last_tokens: 0,
                 last_vram_free: 0.0,
                 gpu_recovering: false,
+                start_failed: false,
                 icon_gray,
                 icon_amber,
                 icon_green,
@@ -1100,6 +1170,7 @@ mod win_tray {
             };
             app.update_tray_icon(true);
             app.on_tick();
+            super::hud_window::init(&app.cfg.host, app.cfg.port, app.cfg.ram_min_gb, app.cfg.show_hud);
 
             APP.with(|cell| {
                 *cell.borrow_mut() = Some(app);

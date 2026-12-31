@@ -18,5 +18,6 @@
   "ram_headroom_gb": 2.0,
   "control_vector": "",
   "control_vector_scale": 1.0,
+  "show_hud": true,
   "extra_args": []
 }
