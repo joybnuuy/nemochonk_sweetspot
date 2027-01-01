@@ -1281,8 +1281,15 @@ impl KvShardStore {
         self.prune_protecting(None);
     }
 
-    /// Leaf-safe bottom-up LRU + TTL pruning: NEVER deletes a parent while any child still references it,
-    /// and never deletes the actively protected chain!
+    /// Tree-preserving shard pruning:
+    /// 1. At most ONE partial (`"tail"`) leaf per parent branch (replaces older sibling `"tail"`
+    ///    leaves from rerolls/regenerations while keeping all full-shard leaves `"sys"` / `"sys_tools"`
+    ///    / `"chunk10k"` and any `"tail"` that has children!).
+    /// 2. TTL expiry (`max_age_secs`) applies only to stale partial `"tail"` leaves; full shard
+    ///    branches stay reusable indefinitely until the total size cap needs space.
+    /// 3. Over-budget (`max_total_bytes`) pruning evicts unprotected `"tail"` leaves first, then
+    ///    peels back the stalest unused full-shard branch bottom-up (never deleting any parent with
+    ///    live children or anything on the active protected chain).
     fn prune_protecting(&mut self, protect_leaf: Option<&str>) {
         let mut protected: HashSet<String> = HashSet::new();
         if let Some(leaf) = protect_leaf {
@@ -1300,19 +1307,59 @@ impl KvShardStore {
         let now = now_unix();
         let mut removed_any = false;
 
-        // 1. Bottom-up TTL expiry of expired leaf shards
-        loop {
+        // 1. Keep at most ONE partial ("tail") leaf per parent branch!
+        {
             let mut child_counts: HashMap<String, usize> = HashMap::new();
             for sh in self.shards.values() {
                 if let Some(ref pid) = sh.header.parent_id {
                     *child_counts.entry(pid.clone()).or_insert(0) += 1;
                 }
             }
-            let expired_leaves: Vec<String> = self
+            let mut tail_leaves_by_parent: HashMap<Option<String>, Vec<String>> = HashMap::new();
+            for (id, sh) in &self.shards {
+                if sh.header.kind == "tail" && child_counts.get(id).copied().unwrap_or(0) == 0 {
+                    tail_leaves_by_parent
+                        .entry(sh.header.parent_id.clone())
+                        .or_default()
+                        .push(id.clone());
+                }
+            }
+            for (_, mut leaves) in tail_leaves_by_parent {
+                if leaves.len() <= 1 {
+                    continue;
+                }
+                // Keep the protected leaf (if any), else the most recently updated (tie-break by longest end_pos)
+                leaves.sort_by_key(|id| {
+                    let sh = &self.shards[id];
+                    let is_prot = if protected.contains(id) { 1u8 } else { 0u8 };
+                    (is_prot, sh.header.updated_unix, sh.header.end_pos)
+                });
+                let _keep = leaves.pop();
+                for stale_id in leaves {
+                    if !protected.contains(&stale_id) {
+                        if let Some(sh) = self.shards.remove(&stale_id) {
+                            let _ = fs::remove_file(&sh.path);
+                            removed_any = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. TTL expiry of old partial ("tail") leaves only (full shard branches stay warm!)
+        {
+            let mut child_counts: HashMap<String, usize> = HashMap::new();
+            for sh in self.shards.values() {
+                if let Some(ref pid) = sh.header.parent_id {
+                    *child_counts.entry(pid.clone()).or_insert(0) += 1;
+                }
+            }
+            let expired_tails: Vec<String> = self
                 .shards
                 .iter()
                 .filter_map(|(id, sh)| {
                     if !protected.contains(id)
+                        && sh.header.kind == "tail"
                         && child_counts.get(id).copied().unwrap_or(0) == 0
                         && now.saturating_sub(sh.header.updated_unix) > self.max_age_secs
                     {
@@ -1322,10 +1369,7 @@ impl KvShardStore {
                     }
                 })
                 .collect();
-            if expired_leaves.is_empty() {
-                break;
-            }
-            for id in expired_leaves {
+            for id in expired_tails {
                 if let Some(sh) = self.shards.remove(&id) {
                     let _ = fs::remove_file(&sh.path);
                     removed_any = true;
@@ -1333,7 +1377,7 @@ impl KvShardStore {
             }
         }
 
-        // 2. Bottom-up LRU size cap enforcement
+        // 3. Over-budget LRU pruning: evict partial ("tail") leaves first, then oldest full-shard branch leaves
         while self.total_bytes() > self.max_total_bytes && self.shards.len() > 1 {
             let mut child_counts: HashMap<String, usize> = HashMap::new();
             for sh in self.shards.values() {
@@ -1347,7 +1391,10 @@ impl KvShardStore {
                 .filter(|(id, _)| {
                     !protected.contains(*id) && child_counts.get(*id).copied().unwrap_or(0) == 0
                 })
-                .min_by_key(|(_, sh)| (sh.header.updated_unix, sh.header.end_pos))
+                .min_by_key(|(_, sh)| {
+                    let tier = if sh.header.kind == "tail" { 0u8 } else { 1u8 };
+                    (tier, sh.header.updated_unix, sh.header.end_pos)
+                })
                 .map(|(id, _)| id.clone());
             let Some(vid) = victim else {
                 break;
@@ -1615,13 +1662,108 @@ mod tests {
             .unwrap();
         assert_eq!(kv_buf, b"KV_DELTA_C2");
 
-        // G. Leaf-safe LRU prune: shrink budget to 1 byte while protecting sh_c1 -> deletes leaf sh_c2 ONLY, never sh_sys!
+        // G. Partial ("tail") leaf policy:
+        //    - Keep ONLY 1 "tail" leaf per parent branch (reroll replaces previous sibling tail leaf!)
+        //    - Keep ALL full-shard ("chunk10k") sibling leaves!
+        //    - Never delete a "tail" shard that already has a child!
         let mut store3 = store2;
+        let (sh_c2_alt, _) = store3
+            .save_shard_streaming(
+                Some(sh_c1.id.clone()),
+                "chunk10k",
+                1300,
+                2300,
+                (3000..4000).collect(),
+                vec![],
+                write_dummy_state(0x31, 2300),
+                write_dummy_kv(b"KV_DELTA_C2_ALT".to_vec()),
+            )
+            .unwrap();
+        // Both full-shard sibling leaves exist under sh_c1!
+        assert!(store3.has_shard(&sh_c2.id));
+        assert!(store3.has_shard(&sh_c2_alt.id));
+
+        // Save tail_a under sh_c1, then reroll tail_b under sh_c1 -> tail_a replaced, tail_b kept!
+        let (sh_tail_a, _) = store3
+            .save_shard_streaming(
+                Some(sh_c1.id.clone()),
+                "tail",
+                1300,
+                1600,
+                (4000..4300).collect(),
+                vec![],
+                write_dummy_state(0x40, 1600),
+                write_dummy_kv(b"TAIL_A".to_vec()),
+            )
+            .unwrap();
+        assert!(store3.has_shard(&sh_tail_a.id));
+
+        let (sh_tail_b, _) = store3
+            .save_shard_streaming(
+                Some(sh_c1.id.clone()),
+                "tail",
+                1300,
+                1650,
+                (5000..5350).collect(),
+                vec![],
+                write_dummy_state(0x41, 1650),
+                write_dummy_kv(b"TAIL_B".to_vec()),
+            )
+            .unwrap();
+        assert!(!store3.has_shard(&sh_tail_a.id), "Older sibling tail leaf should be replaced!");
+        assert!(store3.has_shard(&sh_tail_b.id));
+        // Full-shard sibling leaves remain completely untouched!
+        assert!(store3.has_shard(&sh_c2.id));
+        assert!(store3.has_shard(&sh_c2_alt.id));
+
+        // Promote sh_tail_b into an interior node by adding a child chunk10k, then add sibling sh_tail_c:
+        // sh_tail_b MUST survive because it has a child!
+        let (sh_tail_b_child, _) = store3
+            .save_shard_streaming(
+                Some(sh_tail_b.id.clone()),
+                "chunk10k",
+                1650,
+                2650,
+                (6000..7000).collect(),
+                vec![],
+                write_dummy_state(0x42, 2650),
+                write_dummy_kv(b"CHILD_OF_TAIL_B".to_vec()),
+            )
+            .unwrap();
+        let (sh_tail_c, _) = store3
+            .save_shard_streaming(
+                Some(sh_c1.id.clone()),
+                "tail",
+                1300,
+                1700,
+                (7000..7400).collect(),
+                vec![],
+                write_dummy_state(0x43, 1700),
+                write_dummy_kv(b"TAIL_C".to_vec()),
+            )
+            .unwrap();
+        assert!(store3.has_shard(&sh_tail_b.id), "Tail with child must NOT be deleted!");
+        assert!(store3.has_shard(&sh_tail_b_child.id));
+        assert!(store3.has_shard(&sh_tail_c.id));
+
+        // H. Tail-first over-budget branch prune: cap budget just below total so ONLY sh_tail_c is evicted first!
+        let cur_total = store3.total_bytes();
+        let tail_c_sz = store3.get_file_bytes(&sh_tail_c.id).unwrap();
+        store3.max_total_bytes = cur_total - 1;
+        store3.prune_protecting(Some(&sh_c1.id));
+        assert!(!store3.has_shard(&sh_tail_c.id), "Over-budget prune should evict tail leaf before full shards!");
+        assert!(store3.has_shard(&sh_c2.id));
+        assert!(store3.has_shard(&sh_c2_alt.id));
+        assert_eq!(store3.total_bytes(), cur_total - tail_c_sz);
+
+        // Extreme budget cap while protecting sh_c1 -> prunes all unprotected branches bottom-up, never sh_sys/sh_c1!
         store3.max_total_bytes = 1;
         store3.prune_protecting(Some(&sh_c1.id));
         assert!(store3.has_shard(&sh_sys.id));
         assert!(store3.has_shard(&sh_c1.id));
         assert!(!store3.has_shard(&sh_c2.id));
+        assert!(!store3.has_shard(&sh_c2_alt.id));
+        assert!(!store3.has_shard(&sh_tail_b_child.id));
 
         let _ = fs::remove_dir_all(&dir);
     }

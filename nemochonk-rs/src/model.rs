@@ -3614,13 +3614,6 @@ impl NemoChonkEngine {
         if end_pos <= start_pos || self.kv_tokens.len() < end_pos {
             return Ok(false);
         }
-        for b in &self.blocks {
-            if let MixerKind::Mqa(m) = &b.mixer {
-                if m.kv.has_swap_pages() {
-                    return Ok(false);
-                }
-            }
-        }
 
         let delta_tokens = self.kv_tokens[start_pos..end_pos].to_vec();
         let delta_img_sigs: Vec<(usize, u64)> = self
@@ -3730,13 +3723,6 @@ impl NemoChonkEngine {
     pub fn flush_kv_shard_tail(&mut self, reason: &str) -> Result<Option<StashSlotInfo>> {
         if self.kv_tokens.len() < 16 {
             return Ok(None);
-        }
-        for b in &self.blocks {
-            if let MixerKind::Mqa(m) = &b.mixer {
-                if m.kv.has_swap_pages() {
-                    return Ok(None);
-                }
-            }
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)

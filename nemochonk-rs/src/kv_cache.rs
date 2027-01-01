@@ -2547,6 +2547,58 @@ impl MqaLayerKv {
         let mut k_scratch = Vec::with_capacity(140 * 1024);
         let mut vsc_scratch = Vec::with_capacity(s_len * 2);
 
+        let write_archived_page = |pid: usize,
+                                   page: &ArchivedKvPage,
+                                   k_scratch: &mut Vec<u8>,
+                                   vsc_scratch: &mut Vec<u8>,
+                                   w: &mut dyn Write|
+         -> Result<()> {
+            k_scratch.clear();
+            let is_fp8 = match &page.k {
+                ArchivedK::SplitZip(sz) => {
+                    k_scratch.extend_from_slice(&sz.lut);
+                    k_scratch.extend_from_slice(&(sz.escapes.len() as u32).to_le_bytes());
+                    k_scratch.extend_from_slice(&sz.exp_codes);
+                    k_scratch.extend_from_slice(&sz.sm_bytes);
+                    for &eo in &sz.esc_offsets {
+                        k_scratch.extend_from_slice(&eo.to_le_bytes());
+                    }
+                    k_scratch.extend_from_slice(&sz.escapes);
+                    false
+                }
+                ArchivedK::Fp8(fp) => {
+                    k_scratch.extend_from_slice(&fp.k_fp8);
+                    for &sc in &fp.k_sc {
+                        k_scratch.extend_from_slice(&sc.to_le_bytes());
+                    }
+                    true
+                }
+            };
+            vsc_scratch.clear();
+            let (v_is_i4, v_data): (bool, &[u8]) = match &page.v {
+                ArchivedV::Fp8 { v_fp8, v_sc } => {
+                    for &sc in v_sc {
+                        vsc_scratch.extend_from_slice(&sc.to_le_bytes());
+                    }
+                    (false, v_fp8.as_slice())
+                }
+                ArchivedV::Int4(i4) => {
+                    for &sc in &i4.v_sc {
+                        vsc_scratch.extend_from_slice(&sc.to_le_bytes());
+                    }
+                    (true, i4.v_q4.as_slice())
+                }
+            };
+            let flags = (if is_fp8 { 1u8 } else { 0u8 }) | (if v_is_i4 { 2u8 } else { 0u8 });
+            w_u8(w, 1)?; // kind=1: RamPage (SplitZip/FP8 K + FP8/INT4 V)
+            w_u32(w, pid as u32)?;
+            w_u8(w, flags)?;
+            w_bytes(w, k_scratch)?;
+            w_bytes(w, v_data)?;
+            w_bytes(w, vsc_scratch)?;
+            Ok(())
+        };
+
         for pid in first_pid..=last_pid {
             let slot = pid % HOT_KV_PAGES;
             if self.hot_slot_page[slot] == pid as i32 {
@@ -2559,52 +2611,15 @@ impl MqaLayerKv {
                 w_bytes(w, &v_fp8)?;
                 w_bytes(w, &v_sc)?;
             } else if let Some(PageLoc::Ram(page)) = self.archived.get(&pid) {
-                k_scratch.clear();
-                let is_fp8 = match &page.k {
-                    ArchivedK::SplitZip(sz) => {
-                        k_scratch.extend_from_slice(&sz.lut);
-                        k_scratch.extend_from_slice(&(sz.escapes.len() as u32).to_le_bytes());
-                        k_scratch.extend_from_slice(&sz.exp_codes);
-                        k_scratch.extend_from_slice(&sz.sm_bytes);
-                        for &eo in &sz.esc_offsets {
-                            k_scratch.extend_from_slice(&eo.to_le_bytes());
-                        }
-                        k_scratch.extend_from_slice(&sz.escapes);
-                        false
-                    }
-                    ArchivedK::Fp8(fp) => {
-                        k_scratch.extend_from_slice(&fp.k_fp8);
-                        for &sc in &fp.k_sc {
-                            k_scratch.extend_from_slice(&sc.to_le_bytes());
-                        }
-                        true
-                    }
-                };
-                vsc_scratch.clear();
-                let (v_is_i4, v_data): (bool, &[u8]) = match &page.v {
-                    ArchivedV::Fp8 { v_fp8, v_sc } => {
-                        for &sc in v_sc {
-                            vsc_scratch.extend_from_slice(&sc.to_le_bytes());
-                        }
-                        (false, v_fp8.as_slice())
-                    }
-                    ArchivedV::Int4(i4) => {
-                        for &sc in &i4.v_sc {
-                            vsc_scratch.extend_from_slice(&sc.to_le_bytes());
-                        }
-                        (true, i4.v_q4.as_slice())
-                    }
-                };
-                let flags = (if is_fp8 { 1u8 } else { 0u8 }) | (if v_is_i4 { 2u8 } else { 0u8 });
-                w_u8(w, 1)?; // kind=1: RamPage (SplitZip/FP8 K + FP8/INT4 V)
-                w_u32(w, pid as u32)?;
-                w_u8(w, flags)?;
-                w_bytes(w, &k_scratch)?;
-                w_bytes(w, v_data)?;
-                w_bytes(w, &vsc_scratch)?;
+                write_archived_page(pid, page, &mut k_scratch, &mut vsc_scratch, w)?;
+            } else if let Some(PageLoc::SwapFp8 { base_offset }) = self.archived.get(&pid) {
+                // Tier 4 (>~550K) NVMe swap fallback: read fixed-width FP8 page and stream cleanly!
+                let blob = self.swap.read_full_page(*base_offset)?;
+                let page = ArchivedKvPage::deserialize_fixed_fp8(&blob)?;
+                write_archived_page(pid, &page, &mut k_scratch, &mut vsc_scratch, w)?;
             } else {
                 anyhow::bail!(
-                    "KV shard export failed: page {} (range {}..{}) not in GPU hot ring or RAM archive",
+                    "KV shard export failed: page {} (range {}..{}) not in GPU hot ring, RAM archive, or swap",
                     pid,
                     start_pos,
                     end_pos
