@@ -643,10 +643,11 @@ pub struct TieredExpertCache {
     access_counts: HashMap<(u16, u16), u16>,
     core_hits: HashMap<(u16, u16), u16>,
 
-    // Exact 14,336-expert Multi-Scale RS-LRFU global metadata table (~112 KB, CPU L2, ZERO exp() calls!)
+    // Exact 14,336-expert Multi-Scale RS-LRFU global metadata table (~168 KB, CPU L2, ZERO exp() calls!)
     layer_to_dense: [u8; 72],
     lrfu_m: Vec<f32>,
     lrfu_slow: Vec<f32>,
+    lrfu_rd_w: Vec<f32>, // Rate-Distortion 4-bit hot-slab weight: EMA(p_i^2 * k_IPR)^beta * w_L^gamma
     lrfu_scale: f32,
     lrfu_scale_slow: f32,
 
@@ -1405,6 +1406,7 @@ impl TieredExpertCache {
             layer_to_dense,
             lrfu_m: vec![0.0f32; n_lrfu],
             lrfu_slow: vec![0.0f32; n_lrfu],
+            lrfu_rd_w: vec![1.0f32; n_lrfu],
             lrfu_scale: 1.0f32,
             lrfu_scale_slow: 1.0f32,
             slot4_key: vec![(u16::MAX, u16::MAX); vram_lru_cap],
@@ -2173,7 +2175,7 @@ impl TieredExpertCache {
     #[inline]
     fn lrfu_fast_score(&self, key: (u16, u16)) -> f32 {
         let idx = self.lrfu_idx(key);
-        self.lrfu_m[idx] / self.lrfu_scale
+        (self.lrfu_m[idx] / self.lrfu_scale) * self.lrfu_rd_w[idx]
     }
 
     #[inline]
@@ -2488,7 +2490,7 @@ impl TieredExpertCache {
                 if self.slot4_busy[sl] == 0 {
                     let idx = self.slot4_idx[sl] as usize;
                     let mut sc = if idx < n_lrfu {
-                        self.lrfu_m[idx] * inv_f
+                        self.lrfu_m[idx] * inv_f * self.lrfu_rd_w[idx]
                     } else {
                         f32::INFINITY
                     };
@@ -3024,9 +3026,35 @@ impl TieredExpertCache {
 
         let sum_all: f32 = sigs.iter().sum::<f32>() + 1e-20;
 
+        // Optional pure-4b extreme early-layer bullying sweep (`NEMOCHONK_BULLY_EARLY_SPEC="max_ord:cap_k"`).
+        static BULLY_EARLY: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+        let bully_spec = *BULLY_EARLY.get_or_init(|| {
+            let s = std::env::var("NEMOCHONK_BULLY_EARLY_SPEC").ok()?;
+            let mut it = s.split(':');
+            let max_ord = it.next()?.parse::<usize>().ok()?;
+            let cap_k = it.next()?.parse::<usize>().ok()?;
+            Some((max_ord, cap_k.clamp(1, 10)))
+        });
+
         // Offline empirical sensitivity probe: drop lowest 2 experts in `probe_layer` ONLY (exact k=10 elsewhere).
         let mut kept_sum = sum_all;
-        if let Some(probe_l) = self.gc_probe_drop_layer {
+        if let Some((max_ord, cap_k)) = bully_spec {
+            if is_decode && li < max_ord && cap_k < 10 {
+                let mut order = [0usize; 10];
+                for i in 0..10 {
+                    order[i] = i;
+                }
+                order.sort_by(|&a, &b| sigs[b].total_cmp(&sigs[a]));
+                kept_sum = 0.0;
+                for (rank_i, &idx) in order.iter().enumerate() {
+                    if rank_i < cap_k {
+                        kept_sum += sigs[idx];
+                    } else {
+                        sigs[idx] = 0.0;
+                    }
+                }
+            }
+        } else if let Some(probe_l) = self.gc_probe_drop_layer {
             if is_decode && li == probe_l {
                 let mut order = [0usize; 10];
                 for i in 0..10 {
@@ -3154,10 +3182,57 @@ impl TieredExpertCache {
                 }
             }
 
-            // Cache-Aware Early-Layer Tail-Miss Drop (L5-L21, li < 8, low exp_norm 1.88-3.89x):
-            // Ranks >= early_miss_k that are ALREADY resident in VRAM/RAM/inflight/batch run for free
-            // (full k=10 fidelity); pure NVMe tail misses are skipped so routed_expert_norm (RMSNorm 768)
-            // self-balances on S^767 with <0.0015 nats KLD and zero NVMe stall / cold cache pollution!
+            // Rate-Distortion Split-Objective RS-LRFU-Q (4-bit Hot-Slab Quantization Priority):
+            // Updates per-expert EMA of (p_i^2 * k_IPR / 0.10)^beta * w_L^gamma so the 4-bit hot slab
+            // preferentially protects high-weight core + sensitive deep experts without hurting warm hit rate!
+            static RD_PARAMS: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+            let (rd_beta, rd_gamma) = *RD_PARAMS.get_or_init(|| {
+                let b = std::env::var("NEMOCHONK_RD_BETA")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.5);
+                let g = std::env::var("NEMOCHONK_RD_GAMMA")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(1.0);
+                (b, g)
+            });
+            if self.use_rs_lrfu && (rd_beta != 0.0 || rd_gamma != 0.0) {
+                let wl_g = w_l.max(0.25).powf(rd_gamma);
+                for &idx in &order {
+                    if sigs[idx] <= 0.0 {
+                        continue;
+                    }
+                    let s_i = (sigs[idx] / sum_all).max(1e-4);
+                    let p2_rel = (s_i * s_i * k_ipr / 0.10f32).clamp(0.05, 10.0);
+                    let target = (p2_rel.powf(rd_beta) * wl_g).clamp(0.15, 6.0);
+                    let lidx = self.lrfu_idx((layer_idx, chosen[idx]));
+                    self.lrfu_rd_w[lidx] = 0.75 * self.lrfu_rd_w[lidx] + 0.25 * target;
+                }
+            }
+
+            // Grand Canonical Two-Chemical-Potential Law (with PI Loop-Dampener Coupling alpha_L(t)):
+            //   - Fast/resident hit:  drop iff w_L * p_i^2 * k_IPR < lambda_t
+            //   - Cold NVMe miss:     drop iff rank >= k_core(L) && w_L * p_i^2 * k_IPR < lambda_t + mu_nvme * alpha_t
+            //   When NEMOCHONK_GC_MU_NVME > 0, uses the continuous two-chemical-potential rule across all 28 layers
+            //   and feeds dropped miss mass into `pi_layers[li]` so repetition loops smoothly shut off miss-dropping!
+            //   Otherwise falls back to the verified cache-aware early tail-miss drop (`li < 8, rank >= 6`).
+            static GC_MU_CFG: std::sync::OnceLock<(f32, usize, usize)> = std::sync::OnceLock::new();
+            let (mu_nvme, kcore_early, kcore_deep) = *GC_MU_CFG.get_or_init(|| {
+                let mu = std::env::var("NEMOCHONK_GC_MU_NVME")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.12);
+                let ke = std::env::var("NEMOCHONK_GC_KCORE_EARLY")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(4);
+                let kd = std::env::var("NEMOCHONK_GC_KCORE_DEEP")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(6);
+                (mu, ke.clamp(2, 10), kd.clamp(4, 10))
+            });
             static EARLY_MISS_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let early_miss_k = *EARLY_MISS_K.get_or_init(|| {
                 std::env::var("NEMOCHONK_EARLY_MISS_DROP_K")
@@ -3165,7 +3240,49 @@ impl TieredExpertCache {
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(6)
             });
-            if li < 8 && early_miss_k < 10 {
+
+            if mu_nvme > 0.0 {
+                let eff_lambda = if self.gc_target_k > 0.0 {
+                    self.baro_log_lambda.exp()
+                } else {
+                    self.gc_lambda
+                };
+                // Smoothly throttle NVMe chemical potential by per-layer Jaccard PI Dampener alpha_t!
+                let miss_thresh = eff_lambda + mu_nvme * alpha_t;
+                let k_core = if li < 8 { kcore_early } else { kcore_deep };
+                let mut miss_dropped_mass = 0.0f32;
+                for (rank_i, &idx) in order.iter().enumerate() {
+                    if rank_i < k_core || sigs[idx] <= 0.0 {
+                        continue;
+                    }
+                    let s_i = (sigs[idx] / sum_all).max(0.0);
+                    let score = w_l * s_i * s_i * k_ipr;
+                    if score >= miss_thresh {
+                        continue;
+                    }
+                    let eid = chosen[idx];
+                    let key = (layer_idx, eid);
+                    let in_batch = batch_chosen.map_or(false, |bc| {
+                        let e = eid as usize;
+                        (bc[e >> 6] & (1u64 << (e & 63))) != 0
+                    });
+                    let is_fast = in_batch
+                        || self.is_resident_vram(&key)
+                        || self.inflight.contains_key(&key)
+                        || self.ram_lru.as_ref().map_or(false, |r| r.contains(&key));
+                    if !is_fast {
+                        kept_sum = (kept_sum - sigs[idx]).max(1e-12);
+                        dropped_mass += s_i;
+                        miss_dropped_mass += s_i;
+                        sigs[idx] = 0.0;
+                        dropped += 1;
+                    }
+                }
+                if miss_dropped_mass > 0.0 {
+                    // Feed miss-drop bias into per-layer PI debt so sustained attractors trigger alpha_t -> 0!
+                    sub_mass_this_step += miss_dropped_mass * 0.50;
+                }
+            } else if li < 8 && early_miss_k < 10 {
                 for (rank_i, &idx) in order.iter().enumerate() {
                     if rank_i < early_miss_k || sigs[idx] <= 0.0 {
                         continue;

@@ -87,3 +87,50 @@ Comparing:
 | **D (`k=5`)** | **3-Domain Avg** | `0.0088` | `0.0361` | `97.4% / 100.0%` | `42.1` | `38.01 tok/s` (`10.33 ms`) | `40.87 tok/s` (`8.38 ms`) |
 
 **Why `C (earlyMissDrop_k6)` improves BOTH quality AND speed simultaneously:** skipping cold 1-hit tail NVMe misses in the 8 high-entropy / low-`exp_norm` early layers (`L5–L21`) cuts `1.2 ms/tok` of NVMe wait AND stops cold early lexical experts from evicting hot deep `L45–L66` (`7.0–13.7×` `exp_norm`) experts out of the 4-bit VRAM slab — reducing overall KLD by `-19.1%` while accelerating Turn-2 decode by `+8.9%` (`+15.8%` on Code!).
+
+---
+
+## 5. Deep Dive: Bullying `L5–L21` Harder, Two-Chemical-Potential Law & Rate-Distortion `RS-LRFU-Q`
+
+### 5.1 True 28-Layer Drop-2 Sensitivity (`layer_to_dense` Fixed, 3-Domain Pure-4b Avg)
+- **Ultra-flat early valley (`L5, L7, L9, L12, L14, L16`, `ord 0..5`):** `0.79×–0.85×` (`Avg KL = 0.00230–0.00248`, indistinguishable from `0.00280` baseline floor!).
+- **Transition / Band-2 top-up spike:** `L18–L21` (`1.21–1.30×`) and `L27` (`2.49×`, Code `0.0171` right before the `L29–L41` Band-2 silence).
+- **Deep output calibration:** `L64–L66` (`1.09–1.14×`).
+
+### 5.2 Extreme Pure-4b Early-Layer Bullying Cliff (3-Domain Avg)
+| Cap | `Avg KL` (`p95`) | `Top1 / Top5` | Code | Math | CJK |
+|---|---:|---:|---:|---:|---:|
+| **`L5–L16 top-6`** | `0.0035` (`0.0109`) | `97.4% / 100.0%` | `0.0048` | `0.0006` | `0.0050` |
+| **`L5–L16 top-4`** (60% cut!) | **`0.0042` (`0.0126`)** | `97.9% / 100.0%` | `0.0040` | `0.0009` | `0.0076` |
+| **`L5–L16 top-2`** (80% cut!) | `0.0066` (`0.0273`) | `96.9% / 100.0%` | `0.0076` | `0.0029` | `0.0092` |
+| **`L5–L21 top-5`** | `0.0041` (`0.0170`) | `97.4% / 100.0%` | `0.0045` | `0.0014` | `0.0064` |
+| **`L5–L21 top-4`** (60% cut!) | **`0.0053` (`0.0247`)** | `98.4% / 100.0%` | `0.0083` | `0.0014` | `0.0061` |
+| **`L5–L21 top-3`** (70% cut!) | `0.0083` (`0.0410`) | `98.4% / 100.0%` | `0.0125` | `0.0018` | `0.0106` |
+| **`L5–L21 top-2`** (80% cut!) | `0.0117` (`0.0573`) | `96.4% / 100.0%` | `0.0141` | `0.0038` | `0.0172` |
+
+### 5.3 Unified Grand Canonical Two-Chemical-Potential Law (PI-Coupled, Default ON!)
+Drop cold NVMe miss $i$ iff $\text{rank}_i \ge k_{\text{core}}(L)$ (`4` for `L5–L21`, `6` for `L23–L66`) and:
+$$w_L \cdot p_i^2 \cdot k_{\text{IPR}}(x) \;<\; \lambda_t + \mu_{\text{NVMe}} \cdot \alpha_L(t)$$
+with `sub_mass_this_step += dropped_miss_mass * 0.50` feeding into the per-layer Jaccard PI Dampener `pi_layers[li]` so any loop smoothly drives $\alpha_L(t) \to 0$ and disables miss-dropping automatically!
+
+| Live Balanced 3-Domain Avg | `KL_mean` (`p95`) | Turn-1 (`fetch_wait`) | Turn-2 (`fetch_wait`) | Code / Math / CJK T2 | `4b Hit%` |
+|---|---:|---:|---:|---|---:|
+| `ref_hardcoded_k6` | `0.0105` (`0.0515`) | `37.39` (`10.8 ms`) | `37.48` (`9.8 ms`) | `32.8 / 45.4 / 34.2` | `50.1%` |
+| `mu=0.06, ke=4, kd=6` | **`0.0096` (`0.0355`)** | `38.09` (`10.5 ms`) | `40.00` (`8.8 ms`) | `37.5 / 46.1 / 36.4` | `50.8%` |
+| **`mu=0.12, ke=4, kd=6` (DEFAULT)** | **`0.0104` (`0.0473`)** | **`40.09` (`9.1 ms`)** | **`46.08` (`6.1 ms`, `+23%`!)** | **`45.6 / 46.8 / 45.9`** | **`50.9%`** |
+| `mu=0.16, ke=4, kd=6` | `0.0115` (`0.0475`) | `40.53` (`9.0 ms`) | `45.42` (`6.5 ms`) | `45.0 / 48.9 / 42.4` | `50.9%` |
+
+### 5.4 Rate-Distortion Split-Objective `RS-LRFU-Q` (Quantization Modeling, Default `beta=0.5, gamma=1.0`)
+Splits eviction objectives cleanly between the two VRAM slabs:
+- **Hot 4-bit slab (`lrfu_fast_score`):** `freq_fast * EMA((p_i^2 * k_IPR / 0.10)^beta * w_L^gamma)` — protects high-weight core + sensitive deep experts from quantization error without hurting warm hit rate.
+- **Warm `2D-Abs8` / `Q2` / RAM slabs (`lrfu_score`):** 100% pure frequency — preserves maximum VRAM hit rate and minimum NVMe stalls.
+
+| Config (`mu=0.12, ke=4`) | `KL_mean` (`p95`) | Code KL | Turn-1 (`fw`) | Turn-2 (`fw`) | `4b Hit%` |
+|---|---:|---:|---:|---:|---:|
+| `Q3 (b=0, g=0)` (`2.34 MiB`, `14.7 dB`) | `0.0131` (`0.0604`) | `0.0174` | `36.65` (`10.6 ms`) | `38.35` (`8.4 ms`) | `50.9%` |
+| `2D8 (b=0, g=0)` (`2.16 MiB`, unweighted) | `0.0115` (`0.0402`) | `0.0199` | `41.23` (`8.6 ms`) | `42.76` (`6.9 ms`) | `51.0%` |
+| **`2D8 + RS-LRFU-Q (b=0.5, g=1.0, DEFAULT)`** | **`0.0097` (`0.0406`)** | **`0.0132` (`-33.7%`!)** | `38.51` (`9.5 ms`) | **`43.08` (`7.1 ms`)** | **`50.7%`** |
+| `2D8 + RS-LRFU-Q (b=1.0, g=1.5)` | `0.0099` (`0.0382`) | `0.0143` | `40.30` (`9.1 ms`) | `41.60` (`7.4 ms`) | `50.5%` |
+| `Q2 (b=0, g=0)` (`1.97 MiB`, unweighted) | `0.0130` (`0.0588`) | `0.0233` | `42.81` (`8.0 ms`) | `45.47` (`6.6 ms`) | `50.5%` |
+| **`Q2 + RS-LRFU-Q (b=0.5, g=1.0)`** | `0.0135` (**`0.0474`, `-19.4%`**) | `0.0237` | `41.62` (`8.8 ms`) | **`47.49` (`5.4 ms`, Math `52.4`!)** | `50.1%` |
+
