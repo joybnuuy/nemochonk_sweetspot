@@ -1242,6 +1242,8 @@ struct DenseFfnLayer {
 struct MoeSubLayer {
     layer_idx: u16,
     sc_read_logit: DeviceBuf,
+    la1_read_logit: Option<DeviceBuf>, // Exact-retention (prod ret_s) precomputed L+1 lookahead read_logit (0 extra FLOPs!)
+    la2_read_logit: Option<DeviceBuf>, // Exact-retention (prod ret_s) precomputed L+2 lookahead read_logit (0 extra FLOPs!)
     sc_pre_norm: DeviceBuf,
     conn: WideConn,
     w_gate_down: GpuMxFp8, // (1280, 3072) = [gate(512), down_proj(768)]
@@ -2108,6 +2110,8 @@ impl NemoChonkEngine {
                 FfnKind::Moe(MoeSubLayer {
                     layer_idx: lid,
                     sc_read_logit,
+                    la1_read_logit: None,
+                    la2_read_logit: None,
                     sc_pre_norm,
                     conn,
                     w_gate_down,
@@ -2159,6 +2163,93 @@ impl NemoChonkEngine {
             }
             if pos + 2 < moe_positions.len() {
                 next2_moe_block[bi] = Some(moe_positions[pos + 2]);
+            }
+        }
+
+        // Precompute Exact-Retention (prod ret_s) static 6-byte BF16 read_logit vectors for L+1 / L+2 lookahead!
+        // Because wide_read immediately runs RMSNorm, scaling S_s by R_s = prod ret_s is algebraically
+        // identical to replacing target.sc_read_logit with logit(normalize(sigmoid(r_target) * R_s)) -> 0 extra FLOPs!
+        {
+            let read_bf16_3 = |buf: &DeviceBuf| -> Result<[f32; 3]> {
+                let mut raw = [0u8; 6];
+                buf.copy_to_host(&mut raw)?;
+                let mut out = [0.0f32; 3];
+                for s in 0..3 {
+                    let u = u16::from_le_bytes([raw[s * 2], raw[s * 2 + 1]]);
+                    out[s] = f32::from_bits((u as u32) << 16);
+                }
+                Ok(out)
+            };
+            let ret_from = |v: [f32; 3]| -> [f32; 3] {
+                [
+                    1.0 - 0.1 / (1.0 + v[0].exp()),
+                    1.0 - 0.1 / (1.0 + v[1].exp()),
+                    1.0 - 0.1 / (1.0 + v[2].exp()),
+                ]
+            };
+            let n_b = blocks.len();
+            let mut m_ret = vec![[1.0f32; 3]; n_b];
+            let mut f_ret = vec![[1.0f32; 3]; n_b];
+            let mut sc_sig = vec![[0.5f32; 3]; n_b];
+            for bi in 0..n_b {
+                match &blocks[bi].mixer {
+                    MixerKind::Gdp(g) => m_ret[bi] = ret_from(read_bf16_3(&g.conn.ret_logit)?),
+                    MixerKind::Mqa(m) => m_ret[bi] = ret_from(read_bf16_3(&m.conn.ret_logit)?),
+                    MixerKind::None => {}
+                }
+                match &blocks[bi].ffn {
+                    FfnKind::Dense(d) => f_ret[bi] = ret_from(read_bf16_3(&d.conn.ret_logit)?),
+                    FfnKind::Moe(m) => {
+                        f_ret[bi] = ret_from(read_bf16_3(&m.conn.ret_logit)?);
+                        let rl = read_bf16_3(&m.sc_read_logit)?;
+                        for s in 0..3 {
+                            sc_sig[bi][s] = 1.0 / (1.0 + (-rl[s]).exp());
+                        }
+                    }
+                    FfnKind::None => {}
+                }
+            }
+            let make_ret_logit_buf = |src_bi: usize, dst_bi: usize| -> Result<DeviceBuf> {
+                let mut r_prod = [1.0f32; 3];
+                for k in src_bi..dst_bi {
+                    for s in 0..3 {
+                        r_prod[s] *= m_ret[k][s] * f_ret[k][s];
+                    }
+                }
+                let mut fs = [0.0f32; 3];
+                let mut mx = 1e-6f32;
+                for s in 0..3 {
+                    fs[s] = sc_sig[dst_bi][s] * r_prod[s];
+                    if fs[s] > mx {
+                        mx = fs[s];
+                    }
+                }
+                let mut raw = [0u8; 6];
+                for s in 0..3 {
+                    let g = (fs[s] / mx * 0.98).clamp(1e-5, 1.0 - 1e-5);
+                    let lg = (g / (1.0 - g)).ln();
+                    let u = (lg.to_bits() >> 16) as u16;
+                    raw[s * 2..s * 2 + 2].copy_from_slice(&u.to_le_bytes());
+                }
+                let db = ctx.alloc(6)?;
+                db.copy_from_host(&raw)?;
+                Ok(db)
+            };
+            for &bi in &moe_positions {
+                let la1 = if let Some(nbi) = next_moe_block[bi] {
+                    Some(make_ret_logit_buf(bi, nbi)?)
+                } else {
+                    None
+                };
+                let la2 = if let Some(nbi2) = next2_moe_block[bi] {
+                    Some(make_ret_logit_buf(bi, nbi2)?)
+                } else {
+                    None
+                };
+                if let FfnKind::Moe(ref mut moe) = blocks[bi].ffn {
+                    moe.la1_read_logit = la1;
+                    moe.la2_read_logit = la2;
+                }
             }
         }
 
@@ -4170,8 +4261,9 @@ impl NemoChonkEngine {
         if la_mode >= 1 {
             if let Some(nbi) = self.next_moe_block[bi] {
                 if let FfnKind::Moe(nmoe) = &self.blocks[nbi].ffn {
-                    // Unsteered lookahead read: never project future block `nbi`'s steering vector onto block `bi`'s streams!
-                    self.launch_wide_read(&nmoe.sc_read_logit, &nmoe.sc_pre_norm, self.ws.tmp_d1.ptr, 1)?;
+                    // Unsteered exact-retention lookahead read (0 extra FLOPs, 0.0000 KLD!)
+                    let la1_rl = moe.la1_read_logit.as_ref().unwrap_or(&nmoe.sc_read_logit);
+                    self.launch_wide_read(la1_rl, &nmoe.sc_pre_norm, self.ws.tmp_d1.ptr, 1)?;
                     self.launch_mxfp8_rows(self.ws.tmp_d1.ptr, &nmoe.w_gate_down, self.ws.d_la_logits.ptr, 512, 1, false)?;
                     let f_la = self.ctx.k.router_topk16_la;
                     let mut lg_p = self.ws.d_la_logits.ptr;
@@ -4192,7 +4284,8 @@ impl NemoChonkEngine {
         if la_mode >= 2 {
             if let Some(n2bi) = self.next2_moe_block[bi] {
                 if let FfnKind::Moe(n2moe) = &self.blocks[n2bi].ffn {
-                    self.launch_wide_read(&n2moe.sc_read_logit, &n2moe.sc_pre_norm, self.ws.tmp_d1.ptr, 1)?;
+                    let la2_rl = moe.la2_read_logit.as_ref().unwrap_or(&n2moe.sc_read_logit);
+                    self.launch_wide_read(la2_rl, &n2moe.sc_pre_norm, self.ws.tmp_d1.ptr, 1)?;
                     self.launch_mxfp8_rows(self.ws.tmp_d1.ptr, &n2moe.w_gate_down, self.ws.d_la_logits.ptr, 512, 1, false)?;
                     let f_la = self.ctx.k.router_topk16_la;
                     let mut lg_p = self.ws.d_la_logits.ptr;
@@ -4428,8 +4521,9 @@ impl NemoChonkEngine {
         if la_mode >= 1 {
             if let Some(nbi) = self.next_moe_block[bi] {
                 if let FfnKind::Moe(nmoe) = &self.blocks[nbi].ffn {
-                    // Unsteered lookahead read: never project future block `nbi`'s steering vector onto block `bi`'s streams!
-                    self.launch_wide_read(&nmoe.sc_read_logit, &nmoe.sc_pre_norm, self.ws.tmp_d1.ptr, t)?;
+                    // Unsteered exact-retention lookahead read (0 extra FLOPs, 0.0000 KLD!)
+                    let la1_rl = moe.la1_read_logit.as_ref().unwrap_or(&nmoe.sc_read_logit);
+                    self.launch_wide_read(la1_rl, &nmoe.sc_pre_norm, self.ws.tmp_d1.ptr, t)?;
                     self.launch_mxfp8_rows(self.ws.tmp_d1.ptr, &nmoe.w_gate_down, self.ws.d_ver_la_logits.ptr, 512, t, false)?;
                     let mut lg_p = self.ws.d_ver_la_logits.ptr;
                     let mut nrb_p = nmoe.router_bias.ptr;
@@ -4448,7 +4542,8 @@ impl NemoChonkEngine {
         if la_mode >= 2 && has_la1 {
             if let Some(nbi2) = self.next2_moe_block[bi] {
                 if let FfnKind::Moe(nmoe2) = &self.blocks[nbi2].ffn {
-                    self.launch_wide_read(&nmoe2.sc_read_logit, &nmoe2.sc_pre_norm, self.ws.tmp_d1.ptr, t)?;
+                    let la2_rl = moe.la2_read_logit.as_ref().unwrap_or(&nmoe2.sc_read_logit);
+                    self.launch_wide_read(la2_rl, &nmoe2.sc_pre_norm, self.ws.tmp_d1.ptr, t)?;
                     self.launch_mxfp8_rows(self.ws.tmp_d1.ptr, &nmoe2.w_gate_down, self.ws.d_ver_la_logits.ptr, 512, t, false)?;
                     let mut lg_p = self.ws.d_ver_la_logits.ptr;
                     let mut nrb_p = nmoe2.router_bias.ptr;
@@ -4470,7 +4565,11 @@ impl NemoChonkEngine {
         Ok(())
     }
 
-    fn record_ver_body(&self, bi: usize, t: usize, fork_idx: i32) -> Result<()> {
+    fn record_ver_mixer_only(&self, bi: usize, t: usize) -> Result<()> {
+        self.record_ver_mixer_fork(bi, t, -1)
+    }
+
+    fn record_ver_mixer_fork(&self, bi: usize, t: usize, fork_idx: i32) -> Result<()> {
         let st = self.ctx.compute_stream;
         match &self.blocks[bi].mixer {
             MixerKind::Gdp(g) => {
@@ -4572,6 +4671,11 @@ impl NemoChonkEngine {
             }
             MixerKind::None => {}
         }
+        Ok(())
+    }
+
+    fn record_ver_body(&self, bi: usize, t: usize, fork_idx: i32) -> Result<()> {
+        self.record_ver_mixer_fork(bi, t, fork_idx)?;
         match &self.blocks[bi].ffn {
             FfnKind::Dense(d) => {
                 self.launch_wide_read_blk(bi, &d.conn.read_logit, &d.conn.norm_w, self.ws.tmp_d1.ptr, t)?;
@@ -9657,7 +9761,7 @@ impl NemoChonkEngine {
 
         struct RefStep {
             in_tok: u32,
-            margin: f32,
+            _margin: f32,
             lse: f32,
             top_ids: [u32; TOPK],
             top_logits: [f32; TOPK],
@@ -9667,7 +9771,7 @@ impl NemoChonkEngine {
             r.read_exact(&mut b4)?;
             let in_tok = u32::from_le_bytes(b4);
             r.read_exact(&mut b4)?;
-            let margin = f32::from_le_bytes(b4);
+            let _margin = f32::from_le_bytes(b4);
             r.read_exact(&mut b4)?;
             let lse = f32::from_le_bytes(b4);
             let mut top_ids = [0u32; TOPK];
@@ -9678,7 +9782,7 @@ impl NemoChonkEngine {
                 r.read_exact(&mut b4)?;
                 top_logits[k] = f32::from_le_bytes(b4);
             }
-            steps.push(RefStep { in_tok, margin, lse, top_ids, top_logits });
+            steps.push(RefStep { in_tok, _margin, lse, top_ids, top_logits });
         }
 
         self.reset_state()?;
@@ -9697,7 +9801,7 @@ impl NemoChonkEngine {
         while idx < n_steps {
             let b = (n_steps - idx).min(4);
             let toks: Vec<u32> = (0..b).map(|j| steps[idx + j].in_tok).collect();
-            let margins: Vec<f32> = (0..b).map(|j| steps[idx + j].margin).collect();
+            let margins: Vec<f32> = (0..b).map(|j| steps[idx + j]._margin).collect();
             self.forward_verify(&toks, &margins, -1)?;
             self.ctx.sync_compute()?;
             self.ws.logits_bf16.copy_to_host(unsafe {
@@ -9859,7 +9963,7 @@ impl NemoChonkEngine {
 
         struct RefStep {
             in_tok: u32,
-            margin: f32,
+            _margin: f32,
             lse: f32,
             top_ids: [u32; TOPK],
             top_logits: [f32; TOPK],
@@ -9869,7 +9973,7 @@ impl NemoChonkEngine {
             r.read_exact(&mut b4)?;
             let in_tok = u32::from_le_bytes(b4);
             r.read_exact(&mut b4)?;
-            let margin = f32::from_le_bytes(b4);
+            let _margin = f32::from_le_bytes(b4);
             r.read_exact(&mut b4)?;
             let lse = f32::from_le_bytes(b4);
             let mut top_ids = [0u32; TOPK];
@@ -9880,7 +9984,7 @@ impl NemoChonkEngine {
                 r.read_exact(&mut b4)?;
                 top_logits[k] = f32::from_le_bytes(b4);
             }
-            steps.push(RefStep { in_tok, margin, lse, top_ids, top_logits });
+            steps.push(RefStep { in_tok, _margin, lse, top_ids, top_logits });
         }
 
         // Prefill ONCE and snapshot checkpoint 0!
@@ -9902,7 +10006,7 @@ impl NemoChonkEngine {
             while idx < n_steps {
                 let b = (n_steps - idx).min(4);
                 let toks: Vec<u32> = (0..b).map(|j| steps[idx + j].in_tok).collect();
-                let margins: Vec<f32> = (0..b).map(|j| steps[idx + j].margin).collect();
+                let margins: Vec<f32> = (0..b).map(|j| steps[idx + j]._margin).collect();
                 self.forward_verify(&toks, &margins, -1)?;
                 self.ctx.sync_compute()?;
                 self.ws.logits_bf16.copy_to_host(unsafe {
@@ -9949,6 +10053,1259 @@ impl NemoChonkEngine {
         self.expert_cache.gc_probe_drop_layer = None;
         self.expert_cache.psr_suppressed = false;
         Ok(out)
+    }
+
+    /// Comprehensive 3-stream Wide-Residual decoupling & lookahead experiment suite:
+    ///   Part 1: Exact-Retention (prod ret_s) Lookahead Recall (L+1..L+4, L27..L43 -> L45 Belady,
+    ///           and Superposition Prefetching on top-2 split-confidence candidate embeddings)
+    ///   Part 2: 17 pure-4b exact KLD/Top-1/Top-5/min_p ablations reusing ONE prefill checkpoint:
+    ///           L71/L69 Dense skip, L5-L21 top-k caps, L5-L18 Super-Block (Full & Partial-Hit Split
+    ///           with exact Band-2 prod(ret_2) merge before L36), L45 Grace Period -> L52,
+    ///           and L48-L59 1-block Ping-Pong!
+    pub fn probe_stream_decoupling(&mut self, prompt_ids: &[u32], ref_path: &Path) -> Result<()> {
+        let mut r = BufReader::new(File::open(ref_path)?);
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != b"NKLR" {
+            return Err(anyhow!("Invalid KL reference magic"));
+        }
+        let mut b4 = [0u8; 4];
+        r.read_exact(&mut b4)?;
+        let n_steps = (u32::from_le_bytes(b4) as usize).min(64);
+        const TOPK: usize = 128;
+
+        struct RefStep {
+            in_tok: u32,
+            _margin: f32,
+            lse: f32,
+            top_ids: [u32; TOPK],
+            top_logits: [f32; TOPK],
+        }
+        let mut steps = Vec::with_capacity(n_steps);
+        for _ in 0..n_steps {
+            r.read_exact(&mut b4)?;
+            let in_tok = u32::from_le_bytes(b4);
+            r.read_exact(&mut b4)?;
+            let _margin = f32::from_le_bytes(b4);
+            r.read_exact(&mut b4)?;
+            let lse = f32::from_le_bytes(b4);
+            let mut top_ids = [0u32; TOPK];
+            let mut top_logits = [0.0f32; TOPK];
+            for k in 0..TOPK {
+                r.read_exact(&mut b4)?;
+                top_ids[k] = u32::from_le_bytes(b4);
+                r.read_exact(&mut b4)?;
+                top_logits[k] = f32::from_le_bytes(b4);
+            }
+            steps.push(RefStep { in_tok, _margin, lse, top_ids, top_logits });
+        }
+
+        // Helper: read tiny 3-element BF16 logit vector from GPU
+        let read_bf16_3 = |buf: &DeviceBuf| -> Result<[f32; 3]> {
+            let mut raw = [0u8; 6];
+            buf.copy_to_host(&mut raw)?;
+            let mut out = [0.0f32; 3];
+            for s in 0..3 {
+                let u = u16::from_le_bytes([raw[s * 2], raw[s * 2 + 1]]);
+                out[s] = f32::from_bits((u as u32) << 16);
+            }
+            Ok(out)
+        };
+        let ret_from = |v: [f32; 3]| -> [f32; 3] {
+            [
+                1.0 - 0.1 / (1.0 + v[0].exp()),
+                1.0 - 0.1 / (1.0 + v[1].exp()),
+                1.0 - 0.1 / (1.0 + v[2].exp()),
+            ]
+        };
+        let wr_from = |v: [f32; 3]| -> [f32; 3] {
+            [
+                2.0 / (1.0 + (-v[0]).exp()),
+                2.0 / (1.0 + (-v[1]).exp()),
+                2.0 / (1.0 + (-v[2]).exp()),
+            ]
+        };
+
+        // Pre-fetch per-block static ret_s, wr_s, and MoE router biases on host (<1 ms!)
+        let n_blk = self.blocks.len();
+        let mut mix_ret = vec![[1.0f32; 3]; n_blk];
+        let mut ffn_ret = vec![[1.0f32; 3]; n_blk];
+        let mut ffn_wr = vec![[0.0f32; 3]; n_blk];
+        let mut moe_bis: Vec<usize> = Vec::with_capacity(28);
+        let mut moe_biases: Vec<[f32; 512]> = Vec::with_capacity(28);
+        let mut bi_to_moe_ord = vec![None; n_blk];
+
+        for bi in 0..n_blk {
+            match &self.blocks[bi].mixer {
+                MixerKind::Gdp(g) => mix_ret[bi] = ret_from(read_bf16_3(&g.conn.ret_logit)?),
+                MixerKind::Mqa(m) => mix_ret[bi] = ret_from(read_bf16_3(&m.conn.ret_logit)?),
+                MixerKind::None => {}
+            }
+            match &self.blocks[bi].ffn {
+                FfnKind::Dense(d) => {
+                    ffn_ret[bi] = ret_from(read_bf16_3(&d.conn.ret_logit)?);
+                    ffn_wr[bi] = wr_from(read_bf16_3(&d.conn.write_logit)?);
+                }
+                FfnKind::Moe(m) => {
+                    ffn_ret[bi] = ret_from(read_bf16_3(&m.conn.ret_logit)?);
+                    ffn_wr[bi] = wr_from(read_bf16_3(&m.conn.write_logit)?);
+                    let ord = moe_bis.len();
+                    bi_to_moe_ord[bi] = Some(ord);
+                    moe_bis.push(bi);
+                    let mut rb = [0.0f32; 512];
+                    let rb_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(rb.as_mut_ptr() as *mut u8, 512 * 4)
+                    };
+                    m.router_bias.copy_to_host(rb_bytes)?;
+                    moe_biases.push(rb);
+                }
+                FfnKind::None => {}
+            }
+        }
+
+        // Exact cumulative retention product between entry of block `src_bi` and entry of block `dst_bi`
+        let cum_ret_between = |src_bi: usize, dst_bi: usize| -> [f32; 3] {
+            let mut r = [1.0f32; 3];
+            for bi in src_bi..dst_bi {
+                for s in 0..3 {
+                    r[s] *= mix_ret[bi][s] * ffn_ret[bi][s];
+                }
+            }
+            r
+        };
+
+        // Helper: evaluate target MoE block `target_bi`'s router on host `streams_f32` (`t * 3 * DIM`)
+        // returning top-16 expert IDs per token!
+        let eval_router_top16 = |eng: &Self,
+                                 target_bi: usize,
+                                 t_ord: usize,
+                                 streams_f32: &[f32],
+                                 t: usize|
+         -> Result<Vec<[u16; 16]>> {
+            let st = eng.ctx.compute_stream;
+            let s_bytes = unsafe {
+                std::slice::from_raw_parts(streams_f32.as_ptr() as *const u8, streams_f32.len() * 4)
+            };
+            eng.ws.streams.copy_from_host_async_at(0, s_bytes.as_ptr(), s_bytes.len(), st)?;
+            let tmoe = match &eng.blocks[target_bi].ffn {
+                FfnKind::Moe(m) => m,
+                _ => return Err(anyhow!("Target block {} is not MoE", target_bi)),
+            };
+            eng.launch_wide_read(&tmoe.sc_read_logit, &tmoe.sc_pre_norm, eng.ws.tmp_d1.ptr, t)?;
+            eng.launch_mxfp8_rows(
+                eng.ws.tmp_d1.ptr,
+                &tmoe.w_gate_down,
+                eng.ws.moe_gd.ptr,
+                512,
+                t,
+                false,
+            )?;
+            eng.ctx.sync_compute()?;
+            let mut raw = vec![0u16; t * 512];
+            let r_bytes = unsafe {
+                std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut u8, t * 512 * 2)
+            };
+            eng.ws.moe_gd.copy_to_host_at(0, r_bytes)?;
+            let bias = &moe_biases[t_ord];
+            let mut out = Vec::with_capacity(t);
+            for ti in 0..t {
+                let mut scored: [(f32, u16); 512] = [(0.0, 0); 512];
+                for e in 0..512 {
+                    let lg = f32::from_bits((raw[ti * 512 + e] as u32) << 16);
+                    let sig = 1.0f32 / (1.0f32 + (-lg).exp());
+                    scored[e] = (sig + bias[e], e as u16);
+                }
+                scored.select_nth_unstable_by(16, |a, b| b.0.total_cmp(&a.0));
+                scored[..16].sort_by(|a, b| b.0.total_cmp(&a.0));
+                let mut top = [0u16; 16];
+                for k in 0..16 {
+                    top[k] = scored[k].1;
+                }
+                out.push(top);
+            }
+            Ok(out)
+        };
+
+        #[derive(Clone, Copy)]
+        enum DeferMode {
+            None,
+            /// Defer Band-2 writes (or Band-2 delta for `rank_mask`) from `lo_lid..=hi_lid` and merge before `merge_lid`.
+            BandMerge {
+                lo_lid: u16,
+                hi_lid: u16,
+                only_four_clean: bool, // true => L7, L9, L14, L16 only
+                target_band: usize,
+                merge_lid: u16,
+                defer_rank_mask: u16, // 0x3FF = full routed deferral, else partial-hit split!
+            },
+            /// Deep 1-block Ping-Pong: defer routed (or miss mask) on L48, L50, L54, L57, L59 across
+            /// next block's Router + Mixer, merging Band 0+1 right before next block's Shared FFN!
+            DeepPingPong {
+                defer_rank_mask: u16,
+            },
+        }
+
+        #[derive(Clone, Copy)]
+        struct AblationCfg {
+            name: &'static str,
+            skip_l69: bool,
+            skip_l71: bool,
+            skip_l71_ret: bool,
+            early_cap_max_lid: u16, // 0 = disabled
+            early_cap_k: usize,     // 10 = disabled
+            early_drop_mask_lid: u16,
+            early_drop_mask: u16,
+            defer: DeferMode,
+            record_lookahead: bool,
+        }
+
+        impl AblationCfg {
+            fn base(name: &'static str) -> Self {
+                Self {
+                    name,
+                    skip_l69: false,
+                    skip_l71: false,
+                    skip_l71_ret: false,
+                    early_cap_max_lid: 0,
+                    early_cap_k: 10,
+                    early_drop_mask_lid: 0,
+                    early_drop_mask: 0,
+                    defer: DeferMode::None,
+                    record_lookahead: false,
+                }
+            }
+        }
+
+        // Prefill ONCE and snapshot checkpoint 0!
+        let saved_graphs = self.cfg.cuda_graphs;
+        self.cfg.cuda_graphs = false;
+        self.reset_state()?;
+        self.expert_cache.psr_suppressed = true;
+        self.prefill_prompt(prompt_ids, false)?;
+        self.kv_tokens.extend_from_slice(prompt_ids);
+        self.ctx.sync_compute()?;
+        self.save_prefix_checkpoint()?;
+
+        // Build full 17-case ablation suite
+        let mut suites: Vec<AblationCfg> = Vec::new();
+        {
+            let mut c = AblationCfg::base("00_baseline_exact");
+            c.record_lookahead = true;
+            suites.push(c);
+        }
+        {
+            let mut c = AblationCfg::base("01_skip_L71_keep_ret");
+            c.skip_l71 = true;
+            suites.push(c);
+        }
+        {
+            let mut c = AblationCfg::base("02_skip_L71_full");
+            c.skip_l71 = true;
+            c.skip_l71_ret = true;
+            suites.push(c);
+        }
+        {
+            let mut c = AblationCfg::base("03_skip_L69_keep_ret");
+            c.skip_l69 = true;
+            suites.push(c);
+        }
+        {
+            let mut c = AblationCfg::base("04_skip_L69_L71_keep_ret");
+            c.skip_l69 = true;
+            c.skip_l71 = true;
+            suites.push(c);
+        }
+        for (tag, k) in [("05_early_L5_21_top6", 6), ("06_early_L5_21_top7", 7), ("07_early_L5_21_top8", 8)] {
+            let mut c = AblationCfg::base(tag);
+            c.early_cap_max_lid = 21;
+            c.early_cap_k = k;
+            suites.push(c);
+        }
+        {
+            // Sec 3.1: pure tail-3 drop in L5-L18 (no Band-2 merge)
+            let mut c = AblationCfg::base("08_drop_L5_18_tail3_nomerge");
+            c.early_drop_mask_lid = 18;
+            c.early_drop_mask = (1 << 7) | (1 << 8) | (1 << 9);
+            suites.push(c);
+        }
+        {
+            // Sec 2.1 Way 2: Partial-Hit Split (tail 3 misses #7,#8,#9 deferred to Band 2 -> L36)
+            let mut c = AblationCfg::base("09_sb_L5_18_tail3_b2merge");
+            c.defer = DeferMode::BandMerge {
+                lo_lid: 5,
+                hi_lid: 18,
+                only_four_clean: false,
+                target_band: 2,
+                merge_lid: 36,
+                defer_rank_mask: (1 << 7) | (1 << 8) | (1 << 9),
+            };
+            suites.push(c);
+        }
+        {
+            // Sec 2.1 Way 2: Partial-Hit Split (high-rank misses #1,#4,#8 deferred to Band 2 -> L36!)
+            let mut c = AblationCfg::base("10_sb_L5_18_mid3_b2merge");
+            c.defer = DeferMode::BandMerge {
+                lo_lid: 5,
+                hi_lid: 18,
+                only_four_clean: false,
+                target_band: 2,
+                merge_lid: 36,
+                defer_rank_mask: (1 << 1) | (1 << 4) | (1 << 8),
+            };
+            suites.push(c);
+        }
+        {
+            // Sec 2.1 Way 1: Full Routed Deferral on the 4 cleanest Band-2 dumpers (L7, L9, L14, L16 -> L36)
+            let mut c = AblationCfg::base("11_sb_L7_9_14_16_full_b2");
+            c.defer = DeferMode::BandMerge {
+                lo_lid: 7,
+                hi_lid: 16,
+                only_four_clean: true,
+                target_band: 2,
+                merge_lid: 36,
+                defer_rank_mask: 0x3FF,
+            };
+            suites.push(c);
+        }
+        {
+            // Sec 2.1 Way 1: Full Routed Deferral on ALL 7 early MoE layers (L5..L18 -> L36)
+            let mut c = AblationCfg::base("12_sb_L5_18_full_b2");
+            c.defer = DeferMode::BandMerge {
+                lo_lid: 5,
+                hi_lid: 18,
+                only_four_clean: false,
+                target_band: 2,
+                merge_lid: 36,
+                defer_rank_mask: 0x3FF,
+            };
+            suites.push(c);
+        }
+        {
+            // Sec 2.3: L45 Phase-Jump Grace Period (Full routed deferred across L47-L50 -> Band 1 before L52)
+            let mut c = AblationCfg::base("13_grace_L45_full_to_L52");
+            c.defer = DeferMode::BandMerge {
+                lo_lid: 45,
+                hi_lid: 45,
+                only_four_clean: false,
+                target_band: 1,
+                merge_lid: 52,
+                defer_rank_mask: 0x3FF,
+            };
+            suites.push(c);
+        }
+        {
+            // Sec 2.3: L45 Grace Period Partial-Hit Split (3 high-rank misses #1,#4,#8 -> Band 1 before L52)
+            let mut c = AblationCfg::base("14_grace_L45_mid3_to_L52");
+            c.defer = DeferMode::BandMerge {
+                lo_lid: 45,
+                hi_lid: 45,
+                only_four_clean: false,
+                target_band: 1,
+                merge_lid: 52,
+                defer_rank_mask: (1 << 1) | (1 << 4) | (1 << 8),
+            };
+            suites.push(c);
+        }
+        {
+            // Sec 2.3: Deep L48-L59 1-Block Ping-Pong (Full routed deferred across next Router+Mixer -> next Shared)
+            let mut c = AblationCfg::base("15_pingpong_L48_59_full");
+            c.defer = DeferMode::DeepPingPong {
+                defer_rank_mask: 0x3FF,
+            };
+            suites.push(c);
+        }
+        {
+            // Sec 2.3: Deep L48-L59 1-Block Ping-Pong (3 high-rank misses #1,#4,#8 deferred)
+            let mut c = AblationCfg::base("16_pingpong_L48_59_mid3");
+            c.defer = DeferMode::DeepPingPong {
+                defer_rank_mask: (1 << 1) | (1 << 4) | (1 << 8),
+            };
+            suites.push(c);
+        }
+
+        // Accumulators for Part 1 (Lookahead Recall & Belady & Superposition)
+        // [dist 1..=4][regime: 0=All, 1=Early(L5-18), 2=Mid(L21-43), 3=Deep(L48-66)]
+        let mut la_raw_h10 = [[0u64; 4]; 4];
+        let mut la_raw_h16 = [[0u64; 4]; 4];
+        let mut la_ret_h10 = [[0u64; 4]; 4];
+        let mut la_ret_h16 = [[0u64; 4]; 4];
+        let mut la_tot = [[0u64; 4]; 4];
+
+        // Belady pinning -> L45 from [L27, L30, L34, L39, L43]
+        let belady_srcs: [u16; 5] = [27, 30, 34, 39, 43];
+        let mut bel_raw10 = [0u64; 5];
+        let mut bel_raw16 = [0u64; 5];
+        let mut bel_ret10 = [0u64; 5];
+        let mut bel_ret16 = [0u64; 5];
+        let mut bel_tot = [0u64; 5];
+
+        // Superposition prefetching on split-confidence steps (p2 >= 0.15) at L5-L18
+        let mut sup_hits_c1 = 0u64;
+        let mut sup_hits_c2 = 0u64;
+        let mut sup_tot = 0u64;
+        let mut sup_n_pairs = 0u64;
+
+        println!("\n=== STREAM DECOUPLING & LOOKAHEAD ABLATION SUITE ({} eval tokens, Pure 4-bit Exact) ===", n_steps);
+        println!("{:<28} | {:>8} | {:>8} | {:>8} | {:>6} | {:>6} | {:>7} | {:>7}",
+            "Ablation", "KL_mean", "KL_p95", "KL_max", "Top1%", "Top5%", "minp_kp", "minp_jk");
+        println!("{}", "-".repeat(100));
+
+        for cfg in &suites {
+            self.restore_prefix_checkpoint(0)?;
+            self.expert_cache.psr_suppressed = true;
+            let mut kls: Vec<f64> = Vec::with_capacity(n_steps);
+            let mut top1_ok = 0usize;
+            let mut top5_ok = 0usize;
+            let mut minp_kept_sum = 0.0f64;
+            let mut minp_junk_sum = 0.0f64;
+
+            let mut idx = 0usize;
+            while idx < n_steps {
+                let t = (n_steps - idx).min(4);
+                let toks: Vec<u32> = (0..t).map(|j| steps[idx + j].in_tok).collect();
+                let st = self.ctx.compute_stream;
+
+                // Upload 3-stream FP32 embeddings
+                self.tok_embeddings.lookup_rows_f32(&toks, &mut self.host_streams_tmp);
+                let emb_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        self.host_streams_tmp.as_ptr() as *const u8,
+                        self.host_streams_tmp.len() * 4,
+                    )
+                };
+                self.ws.streams.copy_from_host_async_at(0, emb_bytes.as_ptr(), emb_bytes.len(), st)?;
+                unsafe { *(self.ws.h_cur_pos_pin.ptr as *mut i32) = self.cur_pos as i32; }
+                self.ws.d_cur_pos.copy_from_host_async_at(0, self.ws.h_cur_pos_pin.ptr, 4, st)?;
+
+                // Staging buffers for deferred writes
+                let mut staged_band = vec![0.0f32; t * DIM];
+                let mut staged_active = false;
+                let mut staged_band_idx = 2usize;
+                let mut staged_merge_lid = 0u16;
+
+                let mut pp_buf0 = vec![0.0f32; t * DIM];
+                let mut pp_buf1 = vec![0.0f32; t * DIM];
+                let mut pp_pending = false;
+
+                // Lookahead recorder (only during baseline!)
+                let mut entry_streams: Vec<Vec<f32>> = if cfg.record_lookahead {
+                    vec![Vec::new(); 28]
+                } else {
+                    Vec::new()
+                };
+                let mut true_top10: Vec<Vec<[u16; 10]>> = if cfg.record_lookahead {
+                    vec![Vec::new(); 28]
+                } else {
+                    Vec::new()
+                };
+
+                let mut streams_host = vec![0.0f32; t * 3 * DIM];
+                let mut bf16_a = vec![0u16; t * DIM];
+                let mut bf16_b = vec![0u16; t * DIM];
+
+                let mut unique_eids = [0u16; MAX_VERIFY_EXPERTS];
+                let mut min_ranks = [9u8; MAX_VERIFY_EXPERTS];
+                let mut tok_cnt = [0i32; MAX_VERIFY_EXPERTS];
+                let mut tok_ids = [0i32; MAX_VERIFY_EXPERTS * MAX_SPEC_VERIFY];
+                let mut tok_ws = [0.0f32; MAX_VERIFY_EXPERTS * MAX_SPEC_VERIFY];
+
+                for bi in 0..n_blk {
+                    let lid = self.blocks[bi]._idx;
+
+                    // Merge staged Band-2 or Band-1 buffer right before `staged_merge_lid`!
+                    if staged_active && lid >= staged_merge_lid {
+                        self.ctx.sync_compute()?;
+                        let sb = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                streams_host.as_mut_ptr() as *mut u8,
+                                streams_host.len() * 4,
+                            )
+                        };
+                        self.ws.streams.copy_to_host_at(0, sb)?;
+                        for ti in 0..t {
+                            let dst = ti * 3 * DIM + staged_band_idx * DIM;
+                            let src = ti * DIM;
+                            for d in 0..DIM {
+                                streams_host[dst + d] += staged_band[src + d];
+                            }
+                        }
+                        self.ws.streams.copy_from_host_at(0, sb)?;
+                        staged_band.fill(0.0);
+                        staged_active = false;
+                    }
+
+                    let moe_ord_opt = bi_to_moe_ord[bi];
+                    let moe_layer_idx_opt: Option<u16> = match &self.blocks[bi].ffn {
+                        FfnKind::Moe(m) => Some(m.layer_idx),
+                        _ => None,
+                    };
+
+                    // Record entry streams for Part 1 lookahead analysis
+                    if cfg.record_lookahead {
+                        if let Some(mord) = moe_ord_opt {
+                            self.ctx.sync_compute()?;
+                            let mut es = vec![0.0f32; t * 3 * DIM];
+                            let eb = unsafe {
+                                std::slice::from_raw_parts_mut(es.as_mut_ptr() as *mut u8, es.len() * 4)
+                            };
+                            self.ws.streams.copy_to_host_at(0, eb)?;
+                            entry_streams[mord] = es;
+                        }
+                    }
+
+                    // 1. Shortcut-MoE Router (runs BEFORE mixer, and BEFORE ping-pong merge!)
+                    let mut chosen_eids = [[0u16; 10]; MAX_SPEC_VERIFY];
+                    let mut chosen_ws = [[0.0f32; 10]; MAX_SPEC_VERIFY];
+                    if let Some(moe_layer_idx) = moe_layer_idx_opt {
+                        self.record_ver_router(bi, t, 0)?;
+                        self.ctx.sync_compute()?;
+                        let hptr = self.ws.h_ver_r_pin.ptr;
+                        for ti in 0..t {
+                            let (ids32, sel32, sig32) = unsafe {
+                                let ids = *(hptr.add(ti * 128) as *const [i32; 32]);
+                                let sel = *(hptr.add(t * 128 + ti * 128) as *const [f32; 32]);
+                                let sig = *(hptr.add(t * 256 + ti * 128) as *const [f32; 32]);
+                                (ids, sel, sig)
+                            };
+                            let (eids10, ws10) = self.expert_cache.select_experts_with_psr(
+                                moe_layer_idx,
+                                &ids32,
+                                &sel32,
+                                &sig32,
+                                false,
+                                None,
+                                None,
+                            );
+                            chosen_eids[ti] = eids10;
+                            chosen_ws[ti] = ws10;
+                        }
+                        if cfg.record_lookahead {
+                            if let Some(mord) = moe_ord_opt {
+                                true_top10[mord] = chosen_eids[..t].to_vec();
+                            }
+                        }
+                    }
+
+                    // 2. Execute Mixer ONLY (without Shared/Dense FFN yet so we can cleanly hook Dense skip & Ping-Pong merge!)
+                    let is_mqa = matches!(self.blocks[bi].mixer, MixerKind::Mqa(_));
+                    if is_mqa {
+                        let can_fast = self.cur_pos + t <= HOT_KV_TOKENS && self.cur_pos + t <= self.cfg.dsa_thresh;
+                        if can_fast {
+                            if let MixerKind::Mqa(m) = &mut self.blocks[bi].mixer {
+                                m.kv.prepare_hot_write(self.cur_pos, t)?;
+                            }
+                            // Run MQA mixer part of record_ver_body
+                            self.record_ver_mixer_only(bi, t)?;
+                        } else {
+                            self.run_mqa_dynamic_fork(bi, t, self.cur_pos, -1)?;
+                        }
+                    } else if matches!(self.blocks[bi].mixer, MixerKind::Gdp(_)) {
+                        self.record_ver_mixer_only(bi, t)?;
+                    }
+
+                    // Scale active deferred buffers by this block's mixer retention!
+                    if staged_active {
+                        let r_s = mix_ret[bi][staged_band_idx];
+                        if r_s != 1.0 {
+                            for v in &mut staged_band {
+                                *v *= r_s;
+                            }
+                        }
+                    }
+                    if pp_pending {
+                        let r0 = mix_ret[bi][0];
+                        let r1 = mix_ret[bi][1];
+                        for v in &mut pp_buf0 {
+                            *v *= r0;
+                        }
+                        for v in &mut pp_buf1 {
+                            *v *= r1;
+                        }
+                        // Merge Ping-Pong Band 0+1 right AFTER this block's Mixer and BEFORE its Shared FFN!
+                        self.ctx.sync_compute()?;
+                        let sb = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                streams_host.as_mut_ptr() as *mut u8,
+                                streams_host.len() * 4,
+                            )
+                        };
+                        self.ws.streams.copy_to_host_at(0, sb)?;
+                        for ti in 0..t {
+                            let dst0 = ti * 3 * DIM;
+                            let dst1 = ti * 3 * DIM + DIM;
+                            let src = ti * DIM;
+                            for d in 0..DIM {
+                                streams_host[dst0 + d] += pp_buf0[src + d];
+                                streams_host[dst1 + d] += pp_buf1[src + d];
+                            }
+                        }
+                        self.ws.streams.copy_from_host_at(0, sb)?;
+                        pp_buf0.fill(0.0);
+                        pp_buf1.fill(0.0);
+                        pp_pending = false;
+                    }
+
+                    // 3. Execute FFN (Dense or MoE) with ablation hooks!
+                    match &self.blocks[bi].ffn {
+                        FfnKind::Dense(d) => {
+                            let skip_gemm = (lid == 69 && cfg.skip_l69) || (lid == 71 && cfg.skip_l71);
+                            let skip_ret = lid == 71 && cfg.skip_l71_ret;
+                            if skip_gemm {
+                                if !skip_ret {
+                                    // Apply exact diagonal retention scaling only (zero FFN write!)
+                                    self.ctx.sync_compute()?;
+                                    let sb = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            streams_host.as_mut_ptr() as *mut u8,
+                                            streams_host.len() * 4,
+                                        )
+                                    };
+                                    self.ws.streams.copy_to_host_at(0, sb)?;
+                                    for ti in 0..t {
+                                        for s in 0..3 {
+                                            let rs = ffn_ret[bi][s];
+                                            let base = ti * 3 * DIM + s * DIM;
+                                            for d_i in 0..DIM {
+                                                streams_host[base + d_i] *= rs;
+                                            }
+                                        }
+                                    }
+                                    self.ws.streams.copy_from_host_at(0, sb)?;
+                                }
+                            } else {
+                                self.launch_wide_read_blk(bi, &d.conn.read_logit, &d.conn.norm_w, self.ws.tmp_d1.ptr, t)?;
+                                self.launch_mxfp8(self.ws.tmp_d1.ptr, &d.w1, self.ws.dense_h.ptr, t, true)?;
+                                self.launch_mxfp8(self.ws.dense_h.ptr, &d.w2, self.ws.tmp_d2.ptr, t, false)?;
+                                self.launch_wide_write(self.ws.tmp_d2.ptr, &d.conn, t)?;
+                            }
+                        }
+                        FfnKind::Moe(_) => {
+                            let moe_layer_idx = moe_layer_idx_opt.unwrap();
+                            // Run resident Shared Expert into `ws.tmp_d2`
+                            self.run_block_ffn_body(bi, t)?;
+
+                            // Helper closure to execute a subset of ranks (`mask: u16`) into `ws.moe_acc`
+                            // (optionally zeroing `ws.moe_acc` first!)
+                            let mut run_rank_subset = |eng: &mut Self,
+                                                       rank_mask: u16,
+                                                       renorm_to_full: bool,
+                                                       zero_acc: bool|
+                             -> Result<()> {
+                                let mut n_unique = 0usize;
+                                let mut eid_to_u = [0xFFu8; 512];
+                                for ti in 0..t {
+                                    let s_all: f32 = chosen_ws[ti].iter().sum();
+                                    let mut s_keep = 0.0f32;
+                                    for k in 0..10 {
+                                        if (rank_mask & (1u16 << k)) != 0 {
+                                            s_keep += chosen_ws[ti][k];
+                                        }
+                                    }
+                                    let scale = if renorm_to_full && s_keep > 1e-8 {
+                                        s_all / s_keep
+                                    } else {
+                                        1.0
+                                    };
+                                    for k in 0..10 {
+                                        if (rank_mask & (1u16 << k)) == 0 {
+                                            continue;
+                                        }
+                                        let w = chosen_ws[ti][k] * scale;
+                                        if w <= 0.0 {
+                                            continue;
+                                        }
+                                        let eid = chosen_eids[ti][k];
+                                        let e_idx = eid as usize;
+                                        let u = if eid_to_u[e_idx] != 0xFF {
+                                            let eu = eid_to_u[e_idx] as usize;
+                                            if (k as u8) < min_ranks[eu] {
+                                                min_ranks[eu] = k as u8;
+                                            }
+                                            eu
+                                        } else {
+                                            let nu = n_unique;
+                                            n_unique += 1;
+                                            unique_eids[nu] = eid;
+                                            min_ranks[nu] = k as u8;
+                                            eid_to_u[e_idx] = nu as u8;
+                                            tok_cnt[nu] = 0;
+                                            let bs = nu * MAX_SPEC_VERIFY;
+                                            tok_ids[bs..bs + MAX_SPEC_VERIFY].fill(0);
+                                            tok_ws[bs..bs + MAX_SPEC_VERIFY].fill(0.0);
+                                            nu
+                                        };
+                                        let slot_i = tok_cnt[u] as usize;
+                                        if slot_i < MAX_SPEC_VERIFY {
+                                            tok_ids[u * MAX_SPEC_VERIFY + slot_i] = ti as i32;
+                                            tok_ws[u * MAX_SPEC_VERIFY + slot_i] = w;
+                                            tok_cnt[u] += 1;
+                                        }
+                                    }
+                                }
+                                if zero_acc {
+                                    unsafe {
+                                        let _ = (eng.ctx.api.cu_memset_d8_async)(
+                                            eng.ws.moe_acc.ptr,
+                                            0,
+                                            t * 768 * 4,
+                                            st,
+                                        );
+                                    }
+                                }
+                                if n_unique == 0 {
+                                    return Ok(());
+                                }
+                                eng.expert_cache.start_fetch_async_ranked(
+                                    moe_layer_idx,
+                                    &unique_eids[..n_unique],
+                                    &min_ranks[..n_unique],
+                                    false,
+                                )?;
+                                eng.expert_cache.split_pin_vram_and_cpu_ram(
+                                    moe_layer_idx,
+                                    &unique_eids[..n_unique],
+                                    &min_ranks[..n_unique],
+                                    true,
+                                    false,
+                                    &mut eng.ver_hits,
+                                    &mut eng.ver_cpu_ram,
+                                    &mut eng.ver_misses,
+                                )?;
+                                let ring_idx = bi % 28;
+                                let base_off = ring_idx * VER_META_LAYER_BYTES;
+                                let pending_nvme = if !eng.ver_misses.is_empty() {
+                                    Some(eng.expert_cache.enqueue_verify_misses(
+                                        moe_layer_idx,
+                                        &eng.ver_misses,
+                                        true,
+                                        &mut eng.ver_miss_slots,
+                                    )?)
+                                } else {
+                                    None
+                                };
+                                eng.launch_verify_wave_mixed(
+                                    &eng.ver_hits,
+                                    &tok_cnt[..n_unique],
+                                    &tok_ids[..n_unique * MAX_SPEC_VERIFY],
+                                    &tok_ws[..n_unique * MAX_SPEC_VERIFY],
+                                    base_off,
+                                    base_off + VER_META_WAVE_BYTES,
+                                )?;
+                                if let Some((pending_arr, n_pend)) = pending_nvme {
+                                    eng.expert_cache.wait_verify_misses_and_unpin(
+                                        moe_layer_idx,
+                                        &eng.ver_misses,
+                                        &pending_arr[..n_pend],
+                                        &eng.ver_hits,
+                                        true,
+                                        &mut eng.ver_miss_slots,
+                                    )?;
+                                    eng.launch_verify_wave_mixed(
+                                        &eng.ver_miss_slots,
+                                        &tok_cnt[..n_unique],
+                                        &tok_ids[..n_unique * MAX_SPEC_VERIFY],
+                                        &tok_ws[..n_unique * MAX_SPEC_VERIFY],
+                                        base_off + VER_META_WAVE_BYTES * 2,
+                                        base_off + VER_META_WAVE_BYTES * 3,
+                                    )?;
+                                } else {
+                                    eng.expert_cache.unpin_hit_slots(&eng.ver_hits);
+                                }
+                                Ok(())
+                            };
+
+                            // Helper: run RMSNorm(768) + up_proj(768->3072) into `ws.tmp_d3`
+                            let run_routed_up = |eng: &Self| -> Result<()> {
+                                let moe = match &eng.blocks[bi].ffn {
+                                    FfnKind::Moe(m) => m,
+                                    _ => unreachable!(),
+                                };
+                                let mut acc_p = eng.ws.moe_acc.ptr;
+                                let mut en_p = moe.exp_norm.ptr;
+                                let mut mn_p = eng.ws.moe_normed.ptr;
+                                let mut d768 = 768i32;
+                                let mut arn: [*mut c_void; 4] = [
+                                    &mut acc_p as *mut _ as *mut c_void,
+                                    &mut en_p as *mut _ as *mut c_void,
+                                    &mut mn_p as *mut _ as *mut c_void,
+                                    &mut d768 as *mut _ as *mut c_void,
+                                ];
+                                unsafe {
+                                    eng.ctx.launch(
+                                        eng.ctx.k.rms_norm_bf16,
+                                        (t as u32, 1, 1),
+                                        (256, 1, 1),
+                                        0,
+                                        st,
+                                        &mut arn,
+                                    )?;
+                                }
+                                eng.launch_mxfp8(eng.ws.moe_normed.ptr, &moe.up_proj, eng.ws.tmp_d3.ptr, t, false)?;
+                                Ok(())
+                            };
+
+                            // Check if this MoE block participates in deferred write!
+                            let mut did_defer = false;
+                            match cfg.defer {
+                                DeferMode::BandMerge {
+                                    lo_lid,
+                                    hi_lid,
+                                    only_four_clean,
+                                    target_band,
+                                    merge_lid,
+                                    defer_rank_mask,
+                                } => {
+                                    let active_here = lid >= lo_lid
+                                        && lid <= hi_lid
+                                        && (!only_four_clean
+                                            || matches!(lid, 7 | 9 | 14 | 16));
+                                    if active_here {
+                                        did_defer = true;
+                                        let imm_mask = 0x3FFu16 & !defer_rank_mask;
+                                        if imm_mask == 0 {
+                                            // Way 1: Full Routed Deferral -> Shared immediate, full routed stashed!
+                                            if let FfnKind::Moe(moe) = &self.blocks[bi].ffn {
+                                                self.launch_wide_write(self.ws.tmp_d2.ptr, &moe.conn, t)?;
+                                            }
+                                            run_rank_subset(self, 0x3FF, false, true)?;
+                                            run_routed_up(self)?;
+                                            self.ctx.sync_compute()?;
+                                            let b_sl = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    bf16_b.as_mut_ptr() as *mut u8,
+                                                    t * DIM * 2,
+                                                )
+                                            };
+                                            self.ws.tmp_d3.copy_to_host_at(0, b_sl)?;
+                                            let w_b = ffn_wr[bi][target_band];
+                                            // Scale any prior staged content by this FFN's ret FIRST, then add new!
+                                            if staged_active {
+                                                let r_s = ffn_ret[bi][target_band];
+                                                for v in &mut staged_band {
+                                                    *v *= r_s;
+                                                }
+                                            }
+                                            for i in 0..(t * DIM) {
+                                                let v = f32::from_bits((bf16_b[i] as u32) << 16);
+                                                staged_band[i] += w_b * v;
+                                            }
+                                        } else {
+                                            // Way 2: Partial-Hit Split -> Shared + Hits immediate, exact (Full - Hits) delta stashed!
+                                            run_rank_subset(self, imm_mask, false, true)?;
+                                            run_routed_up(self)?;
+                                            if let FfnKind::Moe(moe) = &self.blocks[bi].ffn {
+                                                self.launch_add_wide_write(
+                                                    self.ws.tmp_d3.ptr,
+                                                    self.ws.tmp_d2.ptr,
+                                                    &moe.conn,
+                                                    t,
+                                                )?;
+                                            }
+                                            self.ctx.sync_compute()?;
+                                            let a_sl = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    bf16_a.as_mut_ptr() as *mut u8,
+                                                    t * DIM * 2,
+                                                )
+                                            };
+                                            self.ws.tmp_d3.copy_to_host_at(0, a_sl)?;
+
+                                            // Now accumulate deferred misses into the SAME `ws.moe_acc` and compute exact full routed!
+                                            run_rank_subset(self, defer_rank_mask, false, false)?;
+                                            run_routed_up(self)?;
+                                            self.ctx.sync_compute()?;
+                                            let b_sl = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    bf16_b.as_mut_ptr() as *mut u8,
+                                                    t * DIM * 2,
+                                                )
+                                            };
+                                            self.ws.tmp_d3.copy_to_host_at(0, b_sl)?;
+
+                                            let w_b = ffn_wr[bi][target_band];
+                                            if staged_active {
+                                                let r_s = ffn_ret[bi][target_band];
+                                                for v in &mut staged_band {
+                                                    *v *= r_s;
+                                                }
+                                            }
+                                            for i in 0..(t * DIM) {
+                                                let va = f32::from_bits((bf16_a[i] as u32) << 16);
+                                                let vb = f32::from_bits((bf16_b[i] as u32) << 16);
+                                                staged_band[i] += w_b * (vb - va);
+                                            }
+                                        }
+                                        staged_active = true;
+                                        staged_band_idx = target_band;
+                                        staged_merge_lid = merge_lid;
+                                    }
+                                }
+                                DeferMode::DeepPingPong { defer_rank_mask } => {
+                                    if matches!(lid, 48 | 50 | 54 | 57 | 59) {
+                                        did_defer = true;
+                                        let imm_mask = 0x3FFu16 & !defer_rank_mask;
+                                        if imm_mask == 0 {
+                                            if let FfnKind::Moe(moe) = &self.blocks[bi].ffn {
+                                                self.launch_wide_write(self.ws.tmp_d2.ptr, &moe.conn, t)?;
+                                            }
+                                            run_rank_subset(self, 0x3FF, false, true)?;
+                                            run_routed_up(self)?;
+                                            self.ctx.sync_compute()?;
+                                            let b_sl = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    bf16_b.as_mut_ptr() as *mut u8,
+                                                    t * DIM * 2,
+                                                )
+                                            };
+                                            self.ws.tmp_d3.copy_to_host_at(0, b_sl)?;
+                                            let w0 = ffn_wr[bi][0];
+                                            let w1 = ffn_wr[bi][1];
+                                            for i in 0..(t * DIM) {
+                                                let v = f32::from_bits((bf16_b[i] as u32) << 16);
+                                                pp_buf0[i] = w0 * v;
+                                                pp_buf1[i] = w1 * v;
+                                            }
+                                        } else {
+                                            run_rank_subset(self, imm_mask, false, true)?;
+                                            run_routed_up(self)?;
+                                            if let FfnKind::Moe(moe) = &self.blocks[bi].ffn {
+                                                self.launch_add_wide_write(
+                                                    self.ws.tmp_d3.ptr,
+                                                    self.ws.tmp_d2.ptr,
+                                                    &moe.conn,
+                                                    t,
+                                                )?;
+                                            }
+                                            self.ctx.sync_compute()?;
+                                            let a_sl = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    bf16_a.as_mut_ptr() as *mut u8,
+                                                    t * DIM * 2,
+                                                )
+                                            };
+                                            self.ws.tmp_d3.copy_to_host_at(0, a_sl)?;
+                                            run_rank_subset(self, defer_rank_mask, false, false)?;
+                                            run_routed_up(self)?;
+                                            self.ctx.sync_compute()?;
+                                            let b_sl = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    bf16_b.as_mut_ptr() as *mut u8,
+                                                    t * DIM * 2,
+                                                )
+                                            };
+                                            self.ws.tmp_d3.copy_to_host_at(0, b_sl)?;
+                                            let w0 = ffn_wr[bi][0];
+                                            let w1 = ffn_wr[bi][1];
+                                            for i in 0..(t * DIM) {
+                                                let va = f32::from_bits((bf16_a[i] as u32) << 16);
+                                                let vb = f32::from_bits((bf16_b[i] as u32) << 16);
+                                                let dv = vb - va;
+                                                pp_buf0[i] = w0 * dv;
+                                                pp_buf1[i] = w1 * dv;
+                                            }
+                                        }
+                                        pp_pending = true;
+                                    }
+                                }
+                                DeferMode::None => {}
+                            }
+
+                            if !did_defer {
+                                let mut mask = 0x3FFu16;
+                                let mut renorm = false;
+                                if cfg.early_cap_max_lid > 0 && lid <= cfg.early_cap_max_lid && cfg.early_cap_k < 10 {
+                                    mask = (1u16 << cfg.early_cap_k) - 1;
+                                    renorm = true;
+                                } else if cfg.early_drop_mask_lid > 0 && lid <= cfg.early_drop_mask_lid {
+                                    mask = 0x3FFu16 & !cfg.early_drop_mask;
+                                    renorm = false; // Pure RMSNorm self-balancing!
+                                }
+                                run_rank_subset(self, mask, renorm, true)?;
+                                self.record_ver_moe_epi(bi, t)?;
+                            }
+                        }
+                        FfnKind::None => {}
+                    }
+
+                    // Scale staged buffer by this block's FFN ret (if we didn't ALREADY scale & add inside did_defer!)
+                    if staged_active {
+                        let already_scaled = match cfg.defer {
+                            DeferMode::BandMerge { lo_lid, hi_lid, only_four_clean, .. } => {
+                                lid >= lo_lid && lid <= hi_lid && (!only_four_clean || matches!(lid, 7 | 9 | 14 | 16))
+                            }
+                            _ => false,
+                        };
+                        if !already_scaled {
+                            let r_s = ffn_ret[bi][staged_band_idx];
+                            if r_s != 1.0 {
+                                for v in &mut staged_band {
+                                    *v *= r_s;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Final LM head
+                self.record_ver_lm(t)?;
+                self.cur_pos += t;
+                self.ctx.sync_compute()?;
+                self.ws.logits_bf16.copy_to_host(unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.host_logits_bf16.as_mut_ptr() as *mut u8,
+                        t * VOCAB_SIZE * 2,
+                    )
+                })?;
+
+                // Score KL / Top1 / Top5 / min_p
+                for j in 0..t {
+                    let rs = &steps[idx + j];
+                    let row = &self.host_logits_bf16[j * VOCAB_SIZE..(j + 1) * VOCAB_SIZE];
+                    let mut max_q = f32::NEG_INFINITY;
+                    let mut argmax_q = 0u32;
+                    for (vi, &h) in row.iter().enumerate() {
+                        let v = f32::from_bits((h as u32) << 16);
+                        if v > max_q {
+                            max_q = v;
+                            argmax_q = vi as u32;
+                        }
+                    }
+                    let mut sum_exp_q = 0.0f64;
+                    for &h in row {
+                        let v = f32::from_bits((h as u32) << 16);
+                        sum_exp_q += ((v - max_q) as f64).exp();
+                    }
+                    let lse_q = max_q as f64 + sum_exp_q.ln();
+                    let mut kl = 0.0f64;
+                    let ref_max = rs.top_logits[0];
+                    let ref_minp_cut = ref_max + (0.005f32).ln();
+                    let mut ref_minp_set: Vec<u32> = Vec::new();
+                    for k in 0..TOPK {
+                        let id = rs.top_ids[k];
+                        let log_p = (rs.top_logits[k] - rs.lse) as f64;
+                        let p = log_p.exp();
+                        let lq = f32::from_bits((row[id as usize] as u32) << 16) as f64;
+                        kl += p * (log_p - (lq - lse_q));
+                        if rs.top_logits[k] >= ref_minp_cut {
+                            ref_minp_set.push(id);
+                        }
+                    }
+                    kls.push(kl.max(0.0));
+                    if argmax_q == rs.top_ids[0] {
+                        top1_ok += 1;
+                    }
+                    if rs.top_ids[..5].contains(&argmax_q) {
+                        top5_ok += 1;
+                    }
+                    let opt_minp_cut = max_q + (0.005f32).ln();
+                    let mut kept_p = 0.0f64;
+                    let mut tot_ref_minp = 0.0f64;
+                    for k in 0..TOPK {
+                        if rs.top_logits[k] >= ref_minp_cut {
+                            let p = ((rs.top_logits[k] - rs.lse) as f64).exp();
+                            tot_ref_minp += p;
+                            let lq = f32::from_bits((row[rs.top_ids[k] as usize] as u32) << 16);
+                            if lq >= opt_minp_cut {
+                                kept_p += p;
+                            }
+                        }
+                    }
+                    minp_kept_sum += if tot_ref_minp > 0.0 { kept_p / tot_ref_minp } else { 1.0 };
+                    let mut junk_q = 0.0f64;
+                    let mut tot_opt_minp = 0.0f64;
+                    for (vi, &h) in row.iter().enumerate() {
+                        let v = f32::from_bits((h as u32) << 16);
+                        if v >= opt_minp_cut {
+                            let q = ((v as f64) - lse_q).exp();
+                            tot_opt_minp += q;
+                            if !ref_minp_set.contains(&(vi as u32)) {
+                                junk_q += q;
+                            }
+                        }
+                    }
+                    minp_junk_sum += if tot_opt_minp > 0.0 { junk_q / tot_opt_minp } else { 0.0 };
+                }
+
+                // Part 1 Lookahead & Belady & Superposition evaluation (runs ONCE during baseline!)
+                if cfg.record_lookahead {
+                    let mut scaled_s = vec![0.0f32; t * 3 * DIM];
+                    for src_ord in 0..28 {
+                        let src_bi = moe_bis[src_ord];
+                        let src_lid = self.blocks[src_bi]._idx;
+                        for dist in 1..=4usize {
+                            let dst_ord = src_ord + dist;
+                            if dst_ord >= 28 {
+                                continue;
+                            }
+                            let dst_bi = moe_bis[dst_ord];
+                            let dst_lid = self.blocks[dst_bi]._idx;
+                            let regime = if dst_lid <= 18 {
+                                1
+                            } else if dst_lid <= 43 {
+                                2
+                            } else {
+                                3
+                            };
+                            let pred_raw = eval_router_top16(self, dst_bi, dst_ord, &entry_streams[src_ord], t)?;
+                            let r_prod = cum_ret_between(src_bi, dst_bi);
+                            scaled_s.copy_from_slice(&entry_streams[src_ord]);
+                            for ti in 0..t {
+                                for s in 0..3 {
+                                    let rs = r_prod[s];
+                                    let base = ti * 3 * DIM + s * DIM;
+                                    for d_i in 0..DIM {
+                                        scaled_s[base + d_i] *= rs;
+                                    }
+                                }
+                            }
+                            let pred_ret = eval_router_top16(self, dst_bi, dst_ord, &scaled_s, t)?;
+                            for ti in 0..t {
+                                let tr = &true_top10[dst_ord][ti];
+                                let r10 = tr.iter().filter(|id| pred_raw[ti][..10].contains(id)).count() as u64;
+                                let r16 = tr.iter().filter(|id| pred_raw[ti].contains(id)).count() as u64;
+                                let t10 = tr.iter().filter(|id| pred_ret[ti][..10].contains(id)).count() as u64;
+                                let t16 = tr.iter().filter(|id| pred_ret[ti].contains(id)).count() as u64;
+                                for rg in [0usize, regime] {
+                                    la_raw_h10[dist - 1][rg] += r10;
+                                    la_raw_h16[dist - 1][rg] += r16;
+                                    la_ret_h10[dist - 1][rg] += t10;
+                                    la_ret_h16[dist - 1][rg] += t16;
+                                    la_tot[dist - 1][rg] += 10;
+                                }
+                            }
+                        }
+
+                        // Belady pinning -> L45
+                        if let Some(bs_i) = belady_srcs.iter().position(|&l| l == src_lid) {
+                            let l45_ord = moe_bis.iter().position(|&b| self.blocks[b]._idx == 45).unwrap();
+                            let l45_bi = moe_bis[l45_ord];
+                            let pred_raw = eval_router_top16(self, l45_bi, l45_ord, &entry_streams[src_ord], t)?;
+                            let r_prod = cum_ret_between(src_bi, l45_bi);
+                            scaled_s.copy_from_slice(&entry_streams[src_ord]);
+                            for ti in 0..t {
+                                for s in 0..3 {
+                                    let rs = r_prod[s];
+                                    let base = ti * 3 * DIM + s * DIM;
+                                    for d_i in 0..DIM {
+                                        scaled_s[base + d_i] *= rs;
+                                    }
+                                }
+                            }
+                            let pred_ret = eval_router_top16(self, l45_bi, l45_ord, &scaled_s, t)?;
+                            for ti in 0..t {
+                                let tr = &true_top10[l45_ord][ti];
+                                bel_raw10[bs_i] += tr.iter().filter(|id| pred_raw[ti][..10].contains(id)).count() as u64;
+                                bel_raw16[bs_i] += tr.iter().filter(|id| pred_raw[ti].contains(id)).count() as u64;
+                                bel_ret10[bs_i] += tr.iter().filter(|id| pred_ret[ti][..10].contains(id)).count() as u64;
+                                bel_ret16[bs_i] += tr.iter().filter(|id| pred_ret[ti].contains(id)).count() as u64;
+                                bel_tot[bs_i] += 10;
+                            }
+                        }
+                    }
+
+                    // Superposition Prefetching (Sec 3.4): on split-confidence steps where p2 >= 0.15,
+                    // compare L5-L18 routers on e_bar = p1*E[c1] + p2*E[c2] vs E[c1] & E[c2] individually!
+                    for j in 0..t {
+                        let rs = &steps[idx + j];
+                        let p1 = ((rs.top_logits[0] - rs.lse) as f64).exp() as f32;
+                        let p2 = ((rs.top_logits[1] - rs.lse) as f64).exp() as f32;
+                        if p2 >= 0.15 && p1 + p2 > 0.0 {
+                            let c1 = rs.top_ids[0];
+                            let c2 = rs.top_ids[1];
+                            let w1 = p1 / (p1 + p2);
+                            let w2 = p2 / (p1 + p2);
+                            let mut e3 = Vec::new();
+                            self.tok_embeddings.lookup_rows_f32(&[c1, c2], &mut e3);
+                            // Build 3-token batch: [E[c1], E[c2], w1*E[c1] + w2*E[c2]]
+                            let mut s3 = vec![0.0f32; 3 * 3 * DIM];
+                            s3[..3 * DIM].copy_from_slice(&e3[..3 * DIM]);
+                            s3[3 * DIM..6 * DIM].copy_from_slice(&e3[3 * DIM..6 * DIM]);
+                            for k in 0..(3 * DIM) {
+                                s3[6 * DIM + k] = w1 * e3[k] + w2 * e3[3 * DIM + k];
+                            }
+                            for mord in 0..7usize {
+                                // L5..L18
+                                let p16 = eval_router_top16(self, moe_bis[mord], mord, &s3, 3)?;
+                                let t_c1 = &p16[0][..10];
+                                let t_c2 = &p16[1][..10];
+                                let sup16 = &p16[2];
+                                sup_hits_c1 += t_c1.iter().filter(|id| sup16.contains(id)).count() as u64;
+                                sup_hits_c2 += t_c2.iter().filter(|id| sup16.contains(id)).count() as u64;
+                                sup_tot += 10;
+                            }
+                            sup_n_pairs += 1;
+                        }
+                    }
+                }
+
+                idx += t;
+            }
+
+            kls.sort_by(|a, b| a.total_cmp(b));
+            let mean_kl = kls.iter().sum::<f64>() / kls.len().max(1) as f64;
+            let p95_kl = kls[((kls.len() as f64 * 0.95) as usize).min(kls.len().saturating_sub(1))];
+            let max_kl = *kls.last().unwrap_or(&0.0);
+            println!(
+                "{:<28} | {:>8.5} | {:>8.5} | {:>8.5} | {:>5.1}% | {:>5.1}% | {:>6.2}% | {:>6.2}%",
+                cfg.name,
+                mean_kl,
+                p95_kl,
+                max_kl,
+                top1_ok as f64 / n_steps as f64 * 100.0,
+                top5_ok as f64 / n_steps as f64 * 100.0,
+                minp_kept_sum / n_steps as f64 * 100.0,
+                minp_junk_sum / n_steps as f64 * 100.0,
+            );
+        }
+
+        // Print Part 1 Lookahead & Belady & Superposition tables!
+        println!("\n=== PART 1A: RAW vs EXACT-RETENTION (prod ret_s) LOOKAHEAD RECALL ===");
+        let reg_names = ["ALL(28)", "Early(L5-18)", "Mid(L21-43)", "Deep(L48-66)"];
+        println!("{:<6} | {:<14} | {:>10} | {:>10} | {:>10} | {:>10}",
+            "Dist", "Regime", "Raw@10", "Ret@10", "Raw@16", "Ret@16");
+        println!("{}", "-".repeat(74));
+        for d in 0..4 {
+            for rg in 0..4 {
+                let tot = la_tot[d][rg].max(1) as f64;
+                println!(
+                    "L+{:<4} | {:<14} | {:>9.2}% | {:>9.2}% | {:>9.2}% | {:>9.2}%",
+                    d + 1,
+                    reg_names[rg],
+                    la_raw_h10[d][rg] as f64 / tot * 100.0,
+                    la_ret_h10[d][rg] as f64 / tot * 100.0,
+                    la_raw_h16[d][rg] as f64 / tot * 100.0,
+                    la_ret_h16[d][rg] as f64 / tot * 100.0,
+                );
+            }
+        }
+
+        println!("\n=== PART 1B: BELADY PINNING LOOKAHEAD TO L45 (PHASE JUMP) ===");
+        println!("{:<12} | {:>10} | {:>10} | {:>10} | {:>10}", "Source->L45", "Raw@10", "Ret@10", "Raw@16", "Ret@16");
+        println!("{}", "-".repeat(62));
+        for (i, &src_l) in belady_srcs.iter().enumerate() {
+            let tot = bel_tot[i].max(1) as f64;
+            println!(
+                "L{:<2} -> L45   | {:>9.2}% | {:>9.2}% | {:>9.2}% | {:>9.2}%",
+                src_l,
+                bel_raw10[i] as f64 / tot * 100.0,
+                bel_ret10[i] as f64 / tot * 100.0,
+                bel_raw16[i] as f64 / tot * 100.0,
+                bel_ret16[i] as f64 / tot * 100.0,
+            );
+        }
+
+        if sup_n_pairs > 0 && sup_tot > 0 {
+            println!(
+                "\n=== PART 1C: SUPERPOSITION PREFETCHING (L5-L18, {} split-conf pairs with p2>=0.15) ===\n  Top-16(p1*E[c1]+p2*E[c2]) recall: Rank-1 token={:.2}% | Rank-2 token={:.2}%",
+                sup_n_pairs,
+                sup_hits_c1 as f64 / sup_tot as f64 * 100.0,
+                sup_hits_c2 as f64 / sup_tot as f64 * 100.0,
+            );
+        }
+
+        self.cfg.cuda_graphs = saved_graphs;
+        self.expert_cache.psr_suppressed = false;
+        Ok(())
     }
 
     /// 4K -> 1,048,576 (1M) Context Scaling Benchmark!

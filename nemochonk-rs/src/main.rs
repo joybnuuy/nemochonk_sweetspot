@@ -362,6 +362,9 @@ enum Command {
         /// Run 28-layer empirical sensitivity probe (drops 2 tail experts per layer individually against --eval-kl-ref)
         #[arg(long)]
         probe_layer_kl: bool,
+        /// Run comprehensive 3-stream decoupling, retention-lookahead, Belady, Super-Block & Dense-skip ablation suite
+        #[arg(long)]
+        probe_stream_decoupling: bool,
         #[arg(long, default_value_t = 96)]
         kl_steps: usize,
         #[arg(long)]
@@ -726,6 +729,7 @@ fn main() -> Result<()> {
             save_kl_ref,
             eval_kl_ref,
             probe_layer_kl,
+            probe_stream_decoupling,
             kl_steps,
             skip_turns,
         } => {
@@ -754,6 +758,17 @@ fn main() -> Result<()> {
                     .map(|x| format!("{:.4}", (x.1 / mean_kl.max(1e-9)).max(0.05)))
                     .collect();
                 println!("[LayerProbe] Done in {:.1}s | Normalized w_L CSV: {}", t0.elapsed().as_secs_f64(), csv.join(","));
+                if skip_turns {
+                    return Ok(());
+                }
+            }
+            if probe_stream_decoupling {
+                let ref_p = eval_kl_ref
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("--probe-stream-decoupling requires --eval-kl-ref <path>"))?;
+                let t0 = std::time::Instant::now();
+                engine.probe_stream_decoupling(&prompt_ids, ref_p)?;
+                println!("[StreamProbe] Done in {:.1}s", t0.elapsed().as_secs_f64());
                 if skip_turns {
                     return Ok(());
                 }
