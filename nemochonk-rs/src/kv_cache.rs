@@ -2673,16 +2673,18 @@ impl MqaLayerKv {
         Ok(())
     }
 
-    /// Import one incremental KV delta shard into this MQA layer (called in ascending chain order
-    /// after a single `self.reset()`). Routes each page directly to the GPU hot ring if
-    /// `pid >= final_hot_first_page` or to the host RAM archive (SplitZip/FP8) otherwise, cleanly
-    /// replacing any partial boundary page written by the parent shard!
-    pub fn import_shard_delta(
-        &mut self,
+    pub fn fp8_k_demote_tokens(&self) -> usize {
+        self.swap.fp8_k_demote_tokens()
+    }
+
+    /// Parse & CPU-compress/decompress one incremental KV delta shard from `r` without touching
+    /// GPU/CUDA or `&mut MqaLayerKv` state — safe to run in parallel across shards via Rayon!
+    pub fn parse_shard_delta(
         r: &mut dyn std::io::Read,
         final_end_pos: usize,
-        is_last_shard: bool,
-    ) -> Result<()> {
+        use_fp8_k: bool,
+        parallel_pages: bool,
+    ) -> Result<ParsedMqaShardDelta> {
         fn r_u8(r: &mut dyn std::io::Read) -> Result<u8> {
             let mut b = [0u8; 1];
             r.read_exact(&mut b)?;
@@ -2710,13 +2712,238 @@ impl MqaLayerKv {
 
         let final_keep_pages = (final_end_pos + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
         let final_hot_first_page = final_keep_pages.saturating_sub(HOT_KV_PAGES);
-        let use_fp8_k = final_end_pos > self.swap.fp8_k_demote_tokens();
 
+        enum RawShardPage {
+            Kind0 {
+                pid: usize,
+                go_hot: bool,
+                k_bf16: Vec<u8>,
+                v_fp8: Vec<u8>,
+                v_sc_bytes: Vec<u8>,
+            },
+            Kind1 {
+                pid: usize,
+                go_hot: bool,
+                flags: u8,
+                k_bytes: Vec<u8>,
+                v_data: Vec<u8>,
+                v_sc_bytes: Vec<u8>,
+            },
+        }
+
+        let mut raw_pages = Vec::with_capacity(n_pages);
         for _ in 0..n_pages {
             let kind = r_u8(r)?;
             let pid = r_u32(r)? as usize;
             let go_hot = pid >= final_hot_first_page && pid < final_keep_pages;
+            if kind == 0 {
+                let k_bf16 = r_bytes(r)?;
+                let v_fp8 = r_bytes(r)?;
+                let v_sc_bytes = r_bytes(r)?;
+                raw_pages.push(RawShardPage::Kind0 {
+                    pid,
+                    go_hot,
+                    k_bf16,
+                    v_fp8,
+                    v_sc_bytes,
+                });
+            } else if kind == 1 {
+                let flags = r_u8(r)?;
+                let k_bytes = r_bytes(r)?;
+                let v_data = r_bytes(r)?;
+                let v_sc_bytes = r_bytes(r)?;
+                raw_pages.push(RawShardPage::Kind1 {
+                    pid,
+                    go_hot,
+                    flags,
+                    k_bytes,
+                    v_data,
+                    v_sc_bytes,
+                });
+            } else {
+                anyhow::bail!("Unknown KV shard page kind {}", kind);
+            }
+        }
 
+        let vram_start = r_u32(r)? as usize;
+        let vram_cnt = r_u32(r)? as usize;
+        let vram_q4 = r_bytes(r)?;
+        let vram_sc = r_bytes(r)?;
+
+        let ram_start = r_u32(r)? as usize;
+        let ram_cnt = r_u32(r)? as usize;
+        let ram_q4 = r_bytes(r)?;
+        let ram_sc = r_bytes(r)?;
+
+        let convert = |raw: RawShardPage| -> (usize, ParsedShardPageData) {
+            match raw {
+                RawShardPage::Kind0 {
+                    pid,
+                    go_hot,
+                    k_bf16,
+                    v_fp8,
+                    v_sc_bytes,
+                } => {
+                    if go_hot {
+                        (
+                            pid,
+                            ParsedShardPageData::Hot {
+                                k_bf16,
+                                v_fp8,
+                                v_sc: v_sc_bytes,
+                            },
+                        )
+                    } else {
+                        let mut k_u16 = Vec::with_capacity(k_len);
+                        for ch in k_bf16.chunks_exact(2) {
+                            k_u16.push(u16::from_le_bytes([ch[0], ch[1]]));
+                        }
+                        let mut v_sc = Vec::with_capacity(s_len);
+                        for ch in v_sc_bytes.chunks_exact(2) {
+                            v_sc.push(u16::from_le_bytes([ch[0], ch[1]]));
+                        }
+                        let arch_k = if use_fp8_k {
+                            ArchivedK::Fp8(Fp8KPage::from_bf16(&k_u16))
+                        } else {
+                            ArchivedK::SplitZip(SplitZipKPage::compress(&k_u16))
+                        };
+                        let page = ArchivedKvPage {
+                            k: arch_k,
+                            v: ArchivedV::Fp8 { v_fp8, v_sc },
+                        };
+                        (pid, ParsedShardPageData::Archived(page))
+                    }
+                }
+                RawShardPage::Kind1 {
+                    pid,
+                    go_hot,
+                    flags,
+                    k_bytes,
+                    v_data,
+                    v_sc_bytes,
+                } => {
+                    let is_fp8 = (flags & 1) != 0;
+                    let v_is_i4 = (flags & 2) != 0;
+                    let arch_k = if is_fp8 {
+                        let k_fp8 = k_bytes[..k_len].to_vec();
+                        let sc_raw = &k_bytes[k_len..];
+                        let mut k_sc = Vec::with_capacity(s_len);
+                        for ch in sc_raw.chunks_exact(2) {
+                            k_sc.push(u16::from_le_bytes([ch[0], ch[1]]));
+                        }
+                        ArchivedK::Fp8(Fp8KPage { k_fp8, k_sc })
+                    } else {
+                        let b = &k_bytes;
+                        let mut lut = [0u8; 15];
+                        lut.copy_from_slice(&b[0..15]);
+                        let esc_len = u32::from_le_bytes([b[15], b[16], b[17], b[18]]) as usize;
+                        let mut off = 19usize;
+                        let ec_len = k_len / 2;
+                        let exp_codes = b[off..off + ec_len].to_vec();
+                        off += ec_len;
+                        let sm_bytes = b[off..off + k_len].to_vec();
+                        off += k_len;
+                        let mut esc_offsets = Vec::with_capacity(KV_PAGE_TOKENS);
+                        for i in 0..KV_PAGE_TOKENS {
+                            esc_offsets.push(u16::from_le_bytes([
+                                b[off + i * 2],
+                                b[off + i * 2 + 1],
+                            ]));
+                        }
+                        off += KV_PAGE_TOKENS * 2;
+                        let escapes = b[off..off + esc_len].to_vec();
+                        ArchivedK::SplitZip(SplitZipKPage {
+                            lut,
+                            exp_codes,
+                            sm_bytes,
+                            esc_offsets,
+                            escapes,
+                        })
+                    };
+                    let mut v_sc = Vec::with_capacity(s_len);
+                    for ch in v_sc_bytes.chunks_exact(2) {
+                        v_sc.push(u16::from_le_bytes([ch[0], ch[1]]));
+                    }
+                    let arch_v = if v_is_i4 {
+                        ArchivedV::Int4(Int4VPage {
+                            v_q4: v_data,
+                            v_sc,
+                        })
+                    } else {
+                        ArchivedV::Fp8 {
+                            v_fp8: v_data,
+                            v_sc,
+                        }
+                    };
+                    let mut page = ArchivedKvPage {
+                        k: arch_k,
+                        v: arch_v,
+                    };
+                    if go_hot {
+                        let mut tmp_k = vec![0u16; k_len];
+                        let mut tmp_v = vec![0u8; v_len];
+                        let mut tmp_vsc = vec![0u16; s_len];
+                        page.k.decompress_full(&mut tmp_k);
+                        page.v.unpack_full_to_fp8(&mut tmp_v, &mut tmp_vsc);
+                        let mut k_bf16 = Vec::with_capacity(k_len * 2);
+                        for &u in &tmp_k {
+                            k_bf16.extend_from_slice(&u.to_le_bytes());
+                        }
+                        let mut v_sc_out = Vec::with_capacity(s_len * 2);
+                        for &u in &tmp_vsc {
+                            v_sc_out.extend_from_slice(&u.to_le_bytes());
+                        }
+                        (
+                            pid,
+                            ParsedShardPageData::Hot {
+                                k_bf16,
+                                v_fp8: tmp_v,
+                                v_sc: v_sc_out,
+                            },
+                        )
+                    } else {
+                        // In >256K FP8-K mode, demote SplitZip->FP8 immediately inside worker thread!
+                        if use_fp8_k {
+                            page.demote_k_to_fp8();
+                        }
+                        (pid, ParsedShardPageData::Archived(page))
+                    }
+                }
+            }
+        };
+
+        let pages = if parallel_pages && raw_pages.len() >= 4 {
+            raw_pages.into_par_iter().map(convert).collect()
+        } else {
+            raw_pages.into_iter().map(convert).collect()
+        };
+
+        Ok(ParsedMqaShardDelta {
+            pages,
+            vram_start,
+            vram_cnt,
+            vram_q4,
+            vram_sc,
+            ram_start,
+            ram_cnt,
+            ram_q4,
+            ram_sc,
+        })
+    }
+
+    /// Apply a pre-parsed/pre-compressed shard delta into this MQA layer in ascending chain order.
+    pub fn apply_parsed_shard_delta(
+        &mut self,
+        delta: ParsedMqaShardDelta,
+        final_end_pos: usize,
+        is_last_shard: bool,
+    ) -> Result<()> {
+        let k_len = KV_PAGE_TOKENS * KV_HEAD_DIM;
+        let v_len = KV_PAGE_TOKENS * KV_HEAD_DIM;
+        let s_len = KV_PAGE_TOKENS * KV_V_GROUPS;
+        let use_fp8_k = final_end_pos > self.swap.fp8_k_demote_tokens();
+
+        for (pid, pdata) in delta.pages {
             // Cleanly evict any partial boundary page written by an earlier shard in this chain!
             if let Some(PageLoc::Ram(old_p)) = self.archived.remove(&pid) {
                 self.swap.note_ram_free(old_p.byte_size());
@@ -2724,152 +2951,45 @@ impl MqaLayerKv {
                 self.ram_v_fp8_order.retain(|&p| p != pid);
                 self.ram_v_i4_order.retain(|&p| p != pid);
             }
-
-            if kind == 0 {
-                let k_bf16 = r_bytes(r)?;
-                let v_fp8 = r_bytes(r)?;
-                let v_sc_bytes = r_bytes(r)?;
-                if go_hot {
+            match pdata {
+                ParsedShardPageData::Hot { k_bf16, v_fp8, v_sc } => {
                     let slot = pid % HOT_KV_PAGES;
                     self.k_hot.copy_from_host_at(slot * k_len * 2, &k_bf16)?;
                     self.v_hot_fp8.copy_from_host_at(slot * v_len, &v_fp8)?;
-                    self.v_hot_sc.copy_from_host_at(slot * s_len * 2, &v_sc_bytes)?;
+                    self.v_hot_sc.copy_from_host_at(slot * s_len * 2, &v_sc)?;
                     self.hot_slot_page[slot] = pid as i32;
-                } else {
-                    let mut k_u16 = Vec::with_capacity(k_len);
-                    for ch in k_bf16.chunks_exact(2) {
-                        k_u16.push(u16::from_le_bytes([ch[0], ch[1]]));
-                    }
-                    let mut v_sc = Vec::with_capacity(s_len);
-                    for ch in v_sc_bytes.chunks_exact(2) {
-                        v_sc.push(u16::from_le_bytes([ch[0], ch[1]]));
-                    }
-                    let arch_k = if use_fp8_k {
-                        ArchivedK::Fp8(Fp8KPage::from_bf16(&k_u16))
-                    } else {
-                        ArchivedK::SplitZip(SplitZipKPage::compress(&k_u16))
-                    };
-                    let page = ArchivedKvPage {
-                        k: arch_k,
-                        v: ArchivedV::Fp8 { v_fp8, v_sc },
-                    };
+                }
+                ParsedShardPageData::Archived(page) => {
                     self.insert_archived_page(pid, page, use_fp8_k)?;
                 }
-            } else if kind == 1 {
-                let flags = r_u8(r)?;
-                let is_fp8 = (flags & 1) != 0;
-                let v_is_i4 = (flags & 2) != 0;
-                let k_bytes = r_bytes(r)?;
-                let v_data = r_bytes(r)?;
-                let v_sc_bytes = r_bytes(r)?;
-                let arch_k = if is_fp8 {
-                    let k_fp8 = k_bytes[..k_len].to_vec();
-                    let sc_raw = &k_bytes[k_len..];
-                    let mut k_sc = Vec::with_capacity(s_len);
-                    for ch in sc_raw.chunks_exact(2) {
-                        k_sc.push(u16::from_le_bytes([ch[0], ch[1]]));
-                    }
-                    ArchivedK::Fp8(Fp8KPage { k_fp8, k_sc })
-                } else {
-                    let b = &k_bytes;
-                    let mut lut = [0u8; 15];
-                    lut.copy_from_slice(&b[0..15]);
-                    let esc_len = u32::from_le_bytes([b[15], b[16], b[17], b[18]]) as usize;
-                    let mut off = 19usize;
-                    let ec_len = k_len / 2;
-                    let exp_codes = b[off..off + ec_len].to_vec();
-                    off += ec_len;
-                    let sm_bytes = b[off..off + k_len].to_vec();
-                    off += k_len;
-                    let mut esc_offsets = Vec::with_capacity(KV_PAGE_TOKENS);
-                    for i in 0..KV_PAGE_TOKENS {
-                        esc_offsets.push(u16::from_le_bytes([b[off + i * 2], b[off + i * 2 + 1]]));
-                    }
-                    off += KV_PAGE_TOKENS * 2;
-                    let escapes = b[off..off + esc_len].to_vec();
-                    ArchivedK::SplitZip(SplitZipKPage {
-                        lut,
-                        exp_codes,
-                        sm_bytes,
-                        esc_offsets,
-                        escapes,
-                    })
-                };
-                let mut v_sc = Vec::with_capacity(s_len);
-                for ch in v_sc_bytes.chunks_exact(2) {
-                    v_sc.push(u16::from_le_bytes([ch[0], ch[1]]));
-                }
-                let arch_v = if v_is_i4 {
-                    ArchivedV::Int4(Int4VPage {
-                        v_q4: v_data,
-                        v_sc,
-                    })
-                } else {
-                    ArchivedV::Fp8 {
-                        v_fp8: v_data,
-                        v_sc,
-                    }
-                };
-                let page = ArchivedKvPage { k: arch_k, v: arch_v };
-                if go_hot {
-                    if self.tmp_k_page.len() < k_len {
-                        self.tmp_k_page.resize(k_len, 0);
-                        self.tmp_v_page.resize(v_len, 0);
-                        self.tmp_vsc_page.resize(s_len, 0);
-                    }
-                    page.k.decompress_full(&mut self.tmp_k_page);
-                    page.v.unpack_full_to_fp8(&mut self.tmp_v_page, &mut self.tmp_vsc_page);
-                    let slot = pid % HOT_KV_PAGES;
-                    let k_sl = unsafe {
-                        std::slice::from_raw_parts(self.tmp_k_page.as_ptr() as *const u8, k_len * 2)
-                    };
-                    let sc_sl = unsafe {
-                        std::slice::from_raw_parts(self.tmp_vsc_page.as_ptr() as *const u8, s_len * 2)
-                    };
-                    self.k_hot.copy_from_host_at(slot * k_len * 2, k_sl)?;
-                    self.v_hot_fp8.copy_from_host_at(slot * v_len, &self.tmp_v_page)?;
-                    self.v_hot_sc.copy_from_host_at(slot * s_len * 2, sc_sl)?;
-                    self.hot_slot_page[slot] = pid as i32;
-                } else {
-                    self.insert_archived_page(pid, page, use_fp8_k)?;
-                }
-            } else {
-                anyhow::bail!("Unknown KV shard page kind {}", kind);
             }
         }
 
-        // Import delta DSA INT4(g32) k_idx
-        let vram_start = r_u32(r)? as usize;
-        let vram_cnt = r_u32(r)? as usize;
-        let vram_q4 = r_bytes(r)?;
-        let vram_sc = r_bytes(r)?;
-        if vram_cnt > 0 {
+        if delta.vram_cnt > 0 {
             let st = self.ctx.compute_stream;
             self.ensure_k_idx_vram(final_end_pos.min(DSA_VRAM_MAX_TOKENS), st)?;
             self.ctx.sync_compute()?;
             self.k_idx_q4
-                .copy_from_host_at(vram_start * DSA_IDX_Q4_BYTES, &vram_q4)?;
+                .copy_from_host_at(delta.vram_start * DSA_IDX_Q4_BYTES, &delta.vram_q4)?;
             self.k_idx_sc
-                .copy_from_host_at(vram_start * DSA_IDX_GROUPS * 2, &vram_sc)?;
+                .copy_from_host_at(delta.vram_start * DSA_IDX_GROUPS * 2, &delta.vram_sc)?;
         }
 
-        let ram_start = r_u32(r)? as usize;
-        let ram_cnt = r_u32(r)? as usize;
-        let ram_q4 = r_bytes(r)?;
-        let ram_sc = r_bytes(r)?;
-        if ram_cnt > 0 {
-            let need_q4 = (ram_start + ram_cnt) * DSA_IDX_Q4_BYTES;
+        if delta.ram_cnt > 0 {
+            let need_q4 = (delta.ram_start + delta.ram_cnt) * DSA_IDX_Q4_BYTES;
             if self.k_idx_ram_q4.len() < need_q4 {
                 self.k_idx_ram_q4.resize(need_q4, 0);
             }
-            self.k_idx_ram_q4[ram_start * DSA_IDX_Q4_BYTES..need_q4].copy_from_slice(&ram_q4);
+            self.k_idx_ram_q4[delta.ram_start * DSA_IDX_Q4_BYTES..need_q4]
+                .copy_from_slice(&delta.ram_q4);
 
-            let need_sc = (ram_start + ram_cnt) * DSA_IDX_GROUPS;
+            let need_sc = (delta.ram_start + delta.ram_cnt) * DSA_IDX_GROUPS;
             if self.k_idx_ram_sc.len() < need_sc {
                 self.k_idx_ram_sc.resize(need_sc, 0);
             }
-            for (i, ch) in ram_sc.chunks_exact(2).enumerate() {
-                self.k_idx_ram_sc[ram_start * DSA_IDX_GROUPS + i] = u16::from_le_bytes([ch[0], ch[1]]);
+            for (i, ch) in delta.ram_sc.chunks_exact(2).enumerate() {
+                self.k_idx_ram_sc[delta.ram_start * DSA_IDX_GROUPS + i] =
+                    u16::from_le_bytes([ch[0], ch[1]]);
             }
         }
 
@@ -2885,6 +3005,42 @@ impl MqaLayerKv {
         }
         Ok(())
     }
+
+    /// Import one incremental KV delta shard into this MQA layer (called in ascending chain order
+    /// after a single `self.reset()`). Routes each page directly to the GPU hot ring if
+    /// `pid >= final_hot_first_page` or to the host RAM archive (SplitZip/FP8) otherwise, cleanly
+    /// replacing any partial boundary page written by the parent shard!
+    pub fn import_shard_delta(
+        &mut self,
+        r: &mut dyn std::io::Read,
+        final_end_pos: usize,
+        is_last_shard: bool,
+    ) -> Result<()> {
+        let use_fp8_k = final_end_pos > self.swap.fp8_k_demote_tokens();
+        let delta = Self::parse_shard_delta(r, final_end_pos, use_fp8_k, true)?;
+        self.apply_parsed_shard_delta(delta, final_end_pos, is_last_shard)
+    }
+}
+
+enum ParsedShardPageData {
+    Hot {
+        k_bf16: Vec<u8>,
+        v_fp8: Vec<u8>,
+        v_sc: Vec<u8>,
+    },
+    Archived(ArchivedKvPage),
+}
+
+pub struct ParsedMqaShardDelta {
+    pages: Vec<(usize, ParsedShardPageData)>,
+    vram_start: usize,
+    vram_cnt: usize,
+    vram_q4: Vec<u8>,
+    vram_sc: Vec<u8>,
+    ram_start: usize,
+    ram_cnt: usize,
+    ram_q4: Vec<u8>,
+    ram_sc: Vec<u8>,
 }
 
 pub struct HotSlotSnap {

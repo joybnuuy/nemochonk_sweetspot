@@ -3934,27 +3934,64 @@ impl NemoChonkEngine {
             }
         }
 
-        // Stream Frame 2 (KV delta) for each shard in ascending order (Frame 1 skipped via seek!)
+        // Stream Frame 2 (KV delta) for each shard in ascending order (Frame 1 skipped via seek!),
+        // parallelizing NVMe read + zstd decompression + cold SplitZip/FP8 conversion across CPU cores
+        // in bounded batches (6 shards/batch keeps peak transient RAM low while saturating all threads!).
         {
             let kv_shards = &self.kv_shards;
             let blocks = &mut self.blocks;
-            for (idx, sid) in chain.iter().enumerate() {
-                let is_last = idx + 1 == chain.len();
-                kv_shards.stream_shard_kv_delta(sid, |r| {
-                    let mut b4 = [0u8; 4];
-                    r.read_exact(&mut b4)?;
-                    let n_mqa = u32::from_le_bytes(b4) as usize;
-                    let mut mi = 0usize;
+            let use_fp8_k = blocks
+                .iter()
+                .find_map(|b| {
+                    if let MixerKind::Mqa(m) = &b.mixer {
+                        Some(final_end_pos > m.kv.fp8_k_demote_tokens())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(false);
+            let n_mqa_blocks = blocks
+                .iter()
+                .filter(|b| matches!(b.mixer, MixerKind::Mqa(_)))
+                .count();
+            let batch_size = 6usize;
+            let mut global_idx = 0usize;
+            for chunk in chain.chunks(batch_size) {
+                let par_pages = chunk.len() <= 2;
+                let parsed_batch: Result<Vec<Vec<_>>> = chunk
+                    .par_iter()
+                    .map(|sid| {
+                        let mut per_mqa = Vec::with_capacity(n_mqa_blocks);
+                        kv_shards.stream_shard_kv_delta(sid, |r| {
+                            let mut b4 = [0u8; 4];
+                            r.read_exact(&mut b4)?;
+                            let n_mqa = u32::from_le_bytes(b4) as usize;
+                            let count = n_mqa.min(n_mqa_blocks);
+                            for _ in 0..count {
+                                per_mqa.push(MqaLayerKv::parse_shard_delta(
+                                    r,
+                                    final_end_pos,
+                                    use_fp8_k,
+                                    par_pages,
+                                )?);
+                            }
+                            Ok(())
+                        })?;
+                        Ok(per_mqa)
+                    })
+                    .collect();
+                for per_mqa in parsed_batch? {
+                    let is_last = global_idx + 1 == chain.len();
+                    let mut it = per_mqa.into_iter();
                     for b in blocks.iter_mut() {
                         if let MixerKind::Mqa(m) = &mut b.mixer {
-                            if mi < n_mqa {
-                                m.kv.import_shard_delta(r, final_end_pos, is_last)?;
+                            if let Some(delta) = it.next() {
+                                m.kv.apply_parsed_shard_delta(delta, final_end_pos, is_last)?;
                             }
-                            mi += 1;
                         }
                     }
-                    Ok(())
-                })?;
+                    global_idx += 1;
+                }
             }
         }
 

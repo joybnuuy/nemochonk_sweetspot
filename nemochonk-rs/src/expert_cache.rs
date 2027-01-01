@@ -462,9 +462,13 @@ struct LayerPiDampener {
 impl LayerPiDampener {
     const J0: f32 = 0.35;
     const BETA_J: f32 = 0.15;
-    const BETA_D: f32 = 0.94;
-    const LAMBDA_J: f32 = 6.0;
+    // Faster debt decay (0.88 -> 8.33x gain, half-life ~5.4 tok) + normal-entropy leaky-bucket
+    // deadband (0.06/tok when j_ema <= j0) prevent non-looping long turns from suppressing PSR/mu_nvme
+    // while preserving full 100% debt integration & fast (<9 tok) escape whenever j_ema > j0!
+    const BETA_D: f32 = 0.88;
+    const LAMBDA_J: f32 = 6.5;
     const LAMBDA_D: f32 = 2.5;
+    const NORMAL_DEBT_DEADBAND: f32 = 0.06;
     const ALPHA_DROP: f32 = 0.35;
     const ALPHA_FETCH: f32 = 0.15;
     const SUB_LIMIT: u8 = 6;
@@ -502,7 +506,7 @@ impl LayerPiDampener {
 
     /// Update Jaccard EMA against the true Top-10 router set and compute dampened gain `alpha_t`.
     #[inline]
-    fn step_and_alpha(&mut self, top10_ids: &[i32; 32]) -> f32 {
+    fn step_and_alpha(&mut self, top10_ids: &[i32; 32], j0: f32) -> f32 {
         self.step = self.step.wrapping_add(1);
         let mut cur_mask = [0u64; 8];
         for i in 0..10 {
@@ -522,9 +526,10 @@ impl LayerPiDampener {
             self.j_ema = (1.0 - Self::BETA_J) * self.j_ema + Self::BETA_J * j;
         } else {
             self.has_prev = true;
+            self.j_ema = j0;
         }
         self.prev_mask = cur_mask;
-        let excess_j = (self.j_ema - Self::J0).max(0.0);
+        let excess_j = (self.j_ema - j0).max(0.0);
         let alpha = (-(Self::LAMBDA_J * excess_j + Self::LAMBDA_D * self.debt)).exp().clamp(0.0, 1.0);
         self.last_alpha = alpha;
         alpha
@@ -549,8 +554,17 @@ impl LayerPiDampener {
 
     /// Commit substituted mass and update the 32-step sliding refractory window.
     #[inline]
-    fn commit(&mut self, sub_mass: f32, subs: &[u16], n_subs: usize) {
-        self.debt = Self::BETA_D * self.debt + sub_mass;
+    fn commit(&mut self, sub_mass: f32, subs: &[u16], n_subs: usize, j0: f32) {
+        // When routing diversity is healthy (j_ema <= j0), normal orthogonal tail substitutions
+        // (~0.05-0.06 mass/tok) do not accumulate directional attractor energy; apply leaky-bucket
+        // deadband so alpha_t stays ~0.85-1.0 on long normal turns. Whenever j_ema > j0, integrate
+        // 100% of sub_mass with zero deadband so true repetition loops escape within 5-9 tokens!
+        let in_debt = if self.j_ema > j0 {
+            sub_mass
+        } else {
+            (sub_mass - Self::NORMAL_DEBT_DEADBAND).max(0.0)
+        };
+        self.debt = Self::BETA_D * self.debt + in_debt;
         let slot = self.sub_cursor & 31;
         let old_len = self.sub_ring_len[slot] as usize;
         for i in 0..old_len {
@@ -2910,8 +2924,11 @@ impl TieredExpertCache {
         } else {
             28
         };
+        // Deep Regime II layers (L45-L66, li >= 18) have ~100-175 hot experts vs ~460 in early layers,
+        // so their normal non-looping consecutive-token Jaccard overlap is higher (~0.40-0.48 vs ~0.25).
+        let j0_layer = if li >= 18 { 0.50f32 } else { LayerPiDampener::J0 };
         let alpha_t = if is_decode && self.pi_dampener_enabled && li < self.pi_layers.len() {
-            self.pi_layers[li].step_and_alpha(ids32)
+            self.pi_layers[li].step_and_alpha(ids32, j0_layer)
         } else {
             1.0f32
         };
@@ -3278,9 +3295,12 @@ impl TieredExpertCache {
                         dropped += 1;
                     }
                 }
-                if miss_dropped_mass > 0.0 {
-                    // Feed miss-drop bias into per-layer PI debt so sustained attractors trigger alpha_t -> 0!
-                    sub_mass_this_step += miss_dropped_mass * 0.50;
+                // Only feed miss-drop debt into the PI integrator when actual routing repetition
+                // (`j_ema > j0_layer`) is elevated! Unconditionally adding 0.50 * miss_dropped_mass
+                // on normal non-looping turns pumped `debt` via 16.7x EMA gain past 0.76, driving
+                // `alpha_t < 0.15` (`pi_exact_escape`) and killing BOTH PSR and dynamic-k on long turns!
+                if miss_dropped_mass > 0.0 && li < self.pi_layers.len() && self.pi_layers[li].j_ema > j0_layer {
+                    sub_mass_this_step += miss_dropped_mass * 0.25;
                 }
             } else if li < 8 && early_miss_k < 10 {
                 for (rank_i, &idx) in order.iter().enumerate() {
@@ -3307,8 +3327,14 @@ impl TieredExpertCache {
                 }
             }
 
-            if pi_drop_only && dropped_mass > 0.0 {
-                // Guardrail A: light debt for dropped mass (zero directional pull toward C_t)
+            // Guardrail A: light debt for dropped mass ONLY when routing repetition is still elevated,
+            // preventing a self-sustaining `pi_drop_only` latch (`debt -> 0.50 -> alpha = 0.287 < 0.35`)
+            // after a transient boilerplate/table spike!
+            if pi_drop_only
+                && dropped_mass > 0.0
+                && li < self.pi_layers.len()
+                && self.pi_layers[li].j_ema > j0_layer
+            {
                 sub_mass_this_step += dropped_mass * 0.25;
             }
             let kept_count = 10u64.saturating_sub(dropped);
@@ -3344,7 +3370,7 @@ impl TieredExpertCache {
 
         // Commit PI dampener debt & sliding refractory window
         if is_decode && self.pi_dampener_enabled && li < self.pi_layers.len() {
-            self.pi_layers[li].commit(sub_mass_this_step, &subs_used, n_subs_used);
+            self.pi_layers[li].commit(sub_mass_this_step, &subs_used, n_subs_used, j0_layer);
         }
 
         let kept_ratio = (kept_sum / sum_all).clamp(1e-4, 1.0);
