@@ -12,13 +12,16 @@ use crate::kv_cache::{HotSlotSnap, MqaLayerSnapshot, RamPageSnap};
 use crate::mtp::MtpSnapshot;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Cursor, Read, Write};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 4] = b"NCKV";
 const VERSION: u32 = 3;
+const SHARD_MAGIC: &[u8; 4] = b"NCSH";
+const SHARD_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionHeader {
@@ -615,6 +618,752 @@ fn read_snapshot_file(path: &Path) -> Result<FullSessionSnapshot> {
     })
 }
 
+// ===========================================================================
+// Content-Addressed Incremental KV + Status-Matrix (S) Sharding (`NCSH` v1)
+//
+// Each shard covers a token delta `[start_pos .. end_pos)` chained off `parent_id`:
+//   [System prompt] (KV+S) -> [Sys+Tools] (KV+S) -> [10K #1] (KV+S) -> [10K #2] (KV+S) -> ...
+//
+// Two-frame Zstd-1 layout on disk (`.kv_backups/shards/sh_<hash>.ncsh`):
+//   [12B: "NCSH" + ver=1 + hdr_len] + [uncompressed JSON ShardHeader]
+//   + [4B: state_zst_len] + [Zstd Frame 1: 32 GDP (state_s, conv_buf) + optional MTP at end_pos]
+//   + [4B: kv_zst_len]    + [Zstd Frame 2: 10 MQA layers' delta KV pages + delta k_idx]
+//
+// Why two separate frames?
+// - In-VRAM history reversal: rewind MQA KV in-place (0.1 ms) and read ONLY Frame 1 (S, ~30 ms)!
+// - Cold / cross-session chain restore `[S0, S1, ..., Sk]`: `seek()` past Frame 1 on intermediate
+//   shards `0..k-1` (load only KV delta Frame 2), and load BOTH Frame 1 (S) + Frame 2 on final `Sk`!
+// ===========================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShardHeader {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub kind: String, // "sys" | "sys_tools" | "chunk10k" | "tail"
+    pub start_pos: usize,
+    pub end_pos: usize,
+    pub created_unix: u64,
+    pub updated_unix: u64,
+    pub delta_tokens: Vec<u32>,
+    pub delta_img_sigs: Vec<(usize, u64)>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ShardInfo {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub kind: String,
+    pub start_pos: usize,
+    pub end_pos: usize,
+    pub updated_unix: u64,
+    pub file_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShardChainMatch {
+    pub chain: Vec<String>,
+    pub end_pos: usize,
+}
+
+pub struct ShardStatePayload {
+    pub gdp_states: Vec<(Vec<u8>, Vec<u8>)>,
+    pub mtp: Option<MtpSnapshot>,
+}
+
+struct CachedShard {
+    header: ShardHeader,
+    path: PathBuf,
+    file_bytes: u64,
+    hdr_end_offset: u64,
+}
+
+pub struct KvShardStore {
+    pub dir: PathBuf,
+    pub max_total_bytes: u64,
+    pub max_age_secs: u64,
+    shards: HashMap<String, CachedShard>,
+    children_by_parent: HashMap<Option<String>, Vec<String>>,
+}
+
+fn compute_shard_id(
+    parent_id: Option<&str>,
+    start_pos: usize,
+    end_pos: usize,
+    delta_tokens: &[u32],
+    delta_img_sigs: &[(usize, u64)],
+) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 ^= (b as u64).wrapping_add(0x9e3779b97f4a7c15);
+            h2 = h2.wrapping_mul(0x00000100000001b3).rotate_left(7);
+        }
+    };
+    if let Some(pid) = parent_id {
+        mix(pid.as_bytes());
+    }
+    mix(&[0xFF]);
+    mix(&(start_pos as u64).to_le_bytes());
+    mix(&(end_pos as u64).to_le_bytes());
+    for &t in delta_tokens {
+        mix(&t.to_le_bytes());
+    }
+    mix(&[0xFE]);
+    for &(pos, sig) in delta_img_sigs {
+        mix(&(pos as u64).to_le_bytes());
+        mix(&sig.to_le_bytes());
+    }
+    format!("sh_{:016x}{:08x}", h1, (h2 >> 32) as u32)
+}
+
+fn img_sigs_match_range(
+    shard_sigs: &[(usize, u64)],
+    incoming: &[(usize, u64)],
+    start_pos: usize,
+    end_pos: usize,
+) -> bool {
+    let mut s_iter = shard_sigs.iter();
+    let mut i_iter = incoming
+        .iter()
+        .filter(|(pos, _)| *pos >= start_pos && *pos < end_pos);
+    loop {
+        match (s_iter.next(), i_iter.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => continue,
+            _ => return false,
+        }
+    }
+}
+
+fn read_shard_header_only(path: &Path) -> Result<(ShardHeader, u64)> {
+    let mut f = File::open(path)?;
+    let mut prefix = [0u8; 12];
+    f.read_exact(&mut prefix)?;
+    if &prefix[0..4] != SHARD_MAGIC {
+        bail!("Invalid NCSH magic in {}", path.display());
+    }
+    let ver = u32::from_le_bytes(prefix[4..8].try_into()?);
+    if ver != SHARD_VERSION {
+        bail!("Unsupported NCSH version {} in {}", ver, path.display());
+    }
+    let hlen = u32::from_le_bytes(prefix[8..12].try_into()?) as usize;
+    let mut hdr_buf = vec![0u8; hlen];
+    f.read_exact(&mut hdr_buf)?;
+    let hdr: ShardHeader = serde_json::from_slice(&hdr_buf)?;
+    Ok((hdr, 12u64 + hlen as u64))
+}
+
+fn write_shard_two_frame_streaming<FS, FK>(
+    path: &Path,
+    header: &ShardHeader,
+    write_state: FS,
+    write_kv: FK,
+) -> Result<(u64, u64)>
+where
+    FS: FnOnce(&mut dyn Write) -> Result<()>,
+    FK: FnOnce(&mut dyn Write) -> Result<()>,
+{
+    let hdr_json = serde_json::to_vec(header)?;
+    let mut f = File::create(path)?;
+    f.write_all(SHARD_MAGIC)?;
+    f.write_all(&SHARD_VERSION.to_le_bytes())?;
+    f.write_all(&(hdr_json.len() as u32).to_le_bytes())?;
+    f.write_all(&hdr_json)?;
+    let hdr_end_offset = 12u64 + hdr_json.len() as u64;
+
+    // Frame 1: GDP recurrent state (S + conv_buf) + optional MTP
+    let pos_state_len = f.stream_position()?;
+    f.write_all(&0u32.to_le_bytes())?;
+    let pos_state_start = f.stream_position()?;
+    {
+        let mut enc = zstd::stream::write::Encoder::new(&mut f, 1)?;
+        {
+            let mut bw = BufWriter::with_capacity(256 * 1024, &mut enc);
+            write_state(&mut bw)?;
+            bw.flush()?;
+        }
+        let _ = enc.finish()?;
+    }
+    let pos_state_end = f.stream_position()?;
+    let state_zst_len = (pos_state_end - pos_state_start) as u32;
+
+    // Frame 2: MQA delta KV pages + delta DSA k_idx
+    let pos_kv_len = f.stream_position()?;
+    f.write_all(&0u32.to_le_bytes())?;
+    let pos_kv_start = f.stream_position()?;
+    {
+        let mut enc = zstd::stream::write::Encoder::new(&mut f, 1)?;
+        {
+            let mut bw = BufWriter::with_capacity(256 * 1024, &mut enc);
+            write_kv(&mut bw)?;
+            bw.flush()?;
+        }
+        let _ = enc.finish()?;
+    }
+    let pos_kv_end = f.stream_position()?;
+    let kv_zst_len = (pos_kv_end - pos_kv_start) as u32;
+
+    // Patch both frame lengths cleanly in-place
+    f.seek(SeekFrom::Start(pos_state_len))?;
+    f.write_all(&state_zst_len.to_le_bytes())?;
+    f.seek(SeekFrom::Start(pos_kv_len))?;
+    f.write_all(&kv_zst_len.to_le_bytes())?;
+    f.flush()?;
+
+    Ok((pos_kv_end, hdr_end_offset))
+}
+
+impl KvShardStore {
+    pub fn open(dir: PathBuf, max_total_mb: usize, max_age_hours: u64) -> Self {
+        let mut store = Self {
+            dir,
+            max_total_bytes: (max_total_mb.max(512) as u64) * 1024 * 1024,
+            max_age_secs: max_age_hours.max(1) * 3600,
+            shards: HashMap::new(),
+            children_by_parent: HashMap::new(),
+        };
+        store.reload_index();
+        store.prune();
+        store
+    }
+
+    pub fn reload_index(&mut self) {
+        self.shards.clear();
+        self.children_by_parent.clear();
+        let Ok(rd) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("ncsh") {
+                continue;
+            }
+            if let Ok(file_bytes) = entry.metadata().map(|m| m.len()) {
+                if let Ok((header, hdr_end_offset)) = read_shard_header_only(&path) {
+                    let id = header.id.clone();
+                    self.shards.insert(
+                        id,
+                        CachedShard {
+                            header,
+                            path,
+                            file_bytes,
+                            hdr_end_offset,
+                        },
+                    );
+                }
+            }
+        }
+        // Garbage-collect any orphaned shards whose parent is missing on disk
+        loop {
+            let orphans: Vec<String> = self
+                .shards
+                .iter()
+                .filter_map(|(id, sh)| {
+                    if let Some(ref pid) = sh.header.parent_id {
+                        if !self.shards.contains_key(pid) {
+                            return Some(id.clone());
+                        }
+                    }
+                    None
+                })
+                .collect();
+            if orphans.is_empty() {
+                break;
+            }
+            for oid in orphans {
+                if let Some(sh) = self.shards.remove(&oid) {
+                    let _ = fs::remove_file(&sh.path);
+                }
+            }
+        }
+        self.rebuild_children_index();
+    }
+
+    fn rebuild_children_index(&mut self) {
+        self.children_by_parent.clear();
+        for (id, sh) in &self.shards {
+            self.children_by_parent
+                .entry(sh.header.parent_id.clone())
+                .or_default()
+                .push(id.clone());
+        }
+    }
+
+    pub fn shard_id_for(
+        parent_id: Option<&str>,
+        start_pos: usize,
+        end_pos: usize,
+        delta_tokens: &[u32],
+        delta_img_sigs: &[(usize, u64)],
+    ) -> String {
+        compute_shard_id(parent_id, start_pos, end_pos, delta_tokens, delta_img_sigs)
+    }
+
+    pub fn has_shard(&self, id: &str) -> bool {
+        self.shards.contains_key(id)
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.shards.values().map(|s| s.file_bytes).sum()
+    }
+
+    pub fn get_header(&self, id: &str) -> Option<&ShardHeader> {
+        self.shards.get(id).map(|s| &s.header)
+    }
+
+    pub fn get_file_bytes(&self, id: &str) -> Option<u64> {
+        self.shards.get(id).map(|s| s.file_bytes)
+    }
+
+    /// Reconstruct the root-to-leaf shard chain `[root, ..., id]` for a given shard ID.
+    pub fn chain_to(&self, id: &str) -> Option<Vec<String>> {
+        let mut rev = Vec::new();
+        let mut cur = Some(id.to_string());
+        let mut seen = HashSet::new();
+        while let Some(cid) = cur {
+            if !seen.insert(cid.clone()) {
+                return None;
+            }
+            let sh = self.shards.get(&cid)?;
+            rev.push(cid);
+            cur = sh.header.parent_id.clone();
+        }
+        rev.reverse();
+        Some(rev)
+    }
+
+    /// Return the shard chain ending at the most recently updated shard.
+    pub fn latest_chain(&self) -> Option<(Vec<String>, u64)> {
+        let (best_id, ts) = self
+            .shards
+            .values()
+            .max_by_key(|s| (s.header.updated_unix, s.header.end_pos))
+            .map(|s| (s.header.id.clone(), s.header.updated_unix))?;
+        let chain = self.chain_to(&best_id)?;
+        Some((chain, ts))
+    }
+
+    pub fn list_shards(&self) -> Vec<ShardInfo> {
+        let mut out: Vec<ShardInfo> = self
+            .shards
+            .values()
+            .map(|s| ShardInfo {
+                id: s.header.id.clone(),
+                parent_id: s.header.parent_id.clone(),
+                kind: s.header.kind.clone(),
+                start_pos: s.header.start_pos,
+                end_pos: s.header.end_pos,
+                updated_unix: s.header.updated_unix,
+                file_bytes: s.file_bytes,
+            })
+            .collect();
+        out.sort_by(|a, b| b.updated_unix.cmp(&a.updated_unix).then_with(|| a.start_pos.cmp(&b.start_pos)));
+        out
+    }
+
+    /// Touch `updated_unix` in memory for an entire chain so active root/intermediate shards
+    /// never get evicted by LRU pruning.
+    pub fn touch_chain(&mut self, chain: &[String]) {
+        let now = now_unix();
+        for id in chain {
+            if let Some(sh) = self.shards.get_mut(id) {
+                sh.header.updated_unix = now;
+            }
+        }
+    }
+
+    /// Touch a shard and all its ancestors up to the root.
+    pub fn touch_ancestors(&mut self, id: &str) {
+        let now = now_unix();
+        let mut cur = Some(id.to_string());
+        while let Some(cid) = cur {
+            if let Some(sh) = self.shards.get_mut(&cid) {
+                sh.header.updated_unix = now;
+                cur = sh.header.parent_id.clone();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Walk the in-memory Merkle shard tree (<20 us, 0 disk I/O) to find the strictly longest
+    /// matching shard chain `[root, ..., leaf]` whose tokens + image signatures are a strict
+    /// prefix of `prompt_ids` (`end_pos < prompt_ids.len()`).
+    /// When `max_end_pos` is `Some(cap)`, only chains with `end_pos <= cap` are considered
+    /// (used to find the longest shard eligible for instant in-VRAM S-only rewind!).
+    pub fn find_longest_chain(
+        &self,
+        prompt_ids: &[u32],
+        img_sigs: &[(usize, u64)],
+        max_end_pos: Option<usize>,
+    ) -> Option<ShardChainMatch> {
+        let limit = match max_end_pos {
+            Some(cap) => cap.min(prompt_ids.len().saturating_sub(1)),
+            None => prompt_ids.len().saturating_sub(1),
+        };
+        self.find_longest_chain_with_limit(prompt_ids, img_sigs, limit)
+    }
+
+    /// Same as `find_longest_chain`, but allows an exact match (`end_pos == tokens.len()`)
+    /// so the engine can re-anchor `last_shard_id / last_shard_pos` after a checkpoint or snapshot restore.
+    pub fn find_exact_or_prefix_chain(
+        &self,
+        tokens: &[u32],
+        img_sigs: &[(usize, u64)],
+    ) -> Option<ShardChainMatch> {
+        self.find_longest_chain_with_limit(tokens, img_sigs, tokens.len())
+    }
+
+    fn find_longest_chain_with_limit(
+        &self,
+        prompt_ids: &[u32],
+        img_sigs: &[(usize, u64)],
+        limit: usize,
+    ) -> Option<ShardChainMatch> {
+        if limit < 16 {
+            return None;
+        }
+        let mut best: Option<ShardChainMatch> = None;
+        let mut cur_chain: Vec<String> = Vec::with_capacity(32);
+
+        fn dfs(
+            store: &KvShardStore,
+            parent_key: Option<String>,
+            expected_pos: usize,
+            prompt_ids: &[u32],
+            img_sigs: &[(usize, u64)],
+            limit: usize,
+            cur_chain: &mut Vec<String>,
+            best: &mut Option<ShardChainMatch>,
+        ) {
+            let Some(children) = store.children_by_parent.get(&parent_key) else {
+                return;
+            };
+            for cid in children {
+                let Some(sh) = store.shards.get(cid) else {
+                    continue;
+                };
+                let h = &sh.header;
+                if h.start_pos != expected_pos || h.end_pos <= h.start_pos || h.end_pos > limit {
+                    continue;
+                }
+                if h.delta_tokens.len() != h.end_pos - h.start_pos {
+                    continue;
+                }
+                if &prompt_ids[h.start_pos..h.end_pos] != h.delta_tokens.as_slice() {
+                    continue;
+                }
+                if !img_sigs_match_range(&h.delta_img_sigs, img_sigs, h.start_pos, h.end_pos) {
+                    continue;
+                }
+                cur_chain.push(cid.clone());
+                if best.as_ref().map_or(true, |b| h.end_pos > b.end_pos) {
+                    *best = Some(ShardChainMatch {
+                        chain: cur_chain.clone(),
+                        end_pos: h.end_pos,
+                    });
+                }
+                dfs(
+                    store,
+                    Some(cid.clone()),
+                    h.end_pos,
+                    prompt_ids,
+                    img_sigs,
+                    limit,
+                    cur_chain,
+                    best,
+                );
+                cur_chain.pop();
+            }
+        }
+
+        dfs(self, None, 0, prompt_ids, img_sigs, limit, &mut cur_chain, &mut best);
+        best
+    }
+
+    /// Reconstruct the full `(tokens, img_sigs)` vector represented by a matched shard chain.
+    pub fn reconstruct_chain_meta(&self, chain: &[String]) -> Result<(Vec<u32>, Vec<(usize, u64)>)> {
+        let mut tokens = Vec::new();
+        let mut img_sigs = Vec::new();
+        for id in chain {
+            let sh = self
+                .shards
+                .get(id)
+                .ok_or_else(|| anyhow!("Shard '{}' missing from index", id))?;
+            tokens.extend_from_slice(&sh.header.delta_tokens);
+            img_sigs.extend_from_slice(&sh.header.delta_img_sigs);
+        }
+        Ok((tokens, img_sigs))
+    }
+
+    /// Atomically save a two-frame `NCSH` v1 shard if not already present (O(1) deduplication!).
+    pub fn save_shard_streaming<FS, FK>(
+        &mut self,
+        parent_id: Option<String>,
+        kind: &str,
+        start_pos: usize,
+        end_pos: usize,
+        delta_tokens: Vec<u32>,
+        delta_img_sigs: Vec<(usize, u64)>,
+        write_state: FS,
+        write_kv: FK,
+    ) -> Result<(ShardInfo, bool)>
+    where
+        FS: FnOnce(&mut dyn Write) -> Result<()>,
+        FK: FnOnce(&mut dyn Write) -> Result<()>,
+    {
+        if end_pos <= start_pos || delta_tokens.len() != end_pos - start_pos {
+            bail!(
+                "Invalid shard token delta range {}..{} (len {})",
+                start_pos,
+                end_pos,
+                delta_tokens.len()
+            );
+        }
+        let id = compute_shard_id(
+            parent_id.as_deref(),
+            start_pos,
+            end_pos,
+            &delta_tokens,
+            &delta_img_sigs,
+        );
+        if self.shards.contains_key(&id) {
+            self.touch_ancestors(&id);
+            let sh = &self.shards[&id];
+            return Ok((
+                ShardInfo {
+                    id: sh.header.id.clone(),
+                    parent_id: sh.header.parent_id.clone(),
+                    kind: sh.header.kind.clone(),
+                    start_pos: sh.header.start_pos,
+                    end_pos: sh.header.end_pos,
+                    updated_unix: sh.header.updated_unix,
+                    file_bytes: sh.file_bytes,
+                },
+                false,
+            ));
+        }
+
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("Failed to create KV shard dir {}", self.dir.display()))?;
+        let now = now_unix();
+        let header = ShardHeader {
+            id: id.clone(),
+            parent_id: parent_id.clone(),
+            kind: kind.to_string(),
+            start_pos,
+            end_pos,
+            created_unix: now,
+            updated_unix: now,
+            delta_tokens,
+            delta_img_sigs,
+        };
+
+        let path = self.dir.join(format!("{}.ncsh", id));
+        let tmp_path = self.dir.join(format!("{}.ncsh.tmp", id));
+        let (file_bytes, hdr_end_offset) =
+            write_shard_two_frame_streaming(&tmp_path, &header, write_state, write_kv)?;
+        fs::rename(&tmp_path, &path)
+            .with_context(|| format!("Failed to commit KV shard {}", path.display()))?;
+
+        let info = ShardInfo {
+            id: id.clone(),
+            parent_id: parent_id.clone(),
+            kind: header.kind.clone(),
+            start_pos,
+            end_pos,
+            updated_unix: now,
+            file_bytes,
+        };
+        self.shards.insert(
+            id.clone(),
+            CachedShard {
+                header,
+                path,
+                file_bytes,
+                hdr_end_offset,
+            },
+        );
+        self.children_by_parent
+            .entry(parent_id)
+            .or_default()
+            .push(id.clone());
+        self.touch_ancestors(&id);
+        self.prune_protecting(Some(&id));
+        Ok((info, true))
+    }
+
+    /// Load ONLY Frame 1 (32 GDP `state_s` + `conv_buf` + optional MTP) from a shard (~25-35 ms).
+    /// Frame 2 (KV delta) is never read or decompressed!
+    pub fn load_shard_state_only(&self, id: &str) -> Result<ShardStatePayload> {
+        let sh = self
+            .shards
+            .get(id)
+            .ok_or_else(|| anyhow!("KV shard '{}' not found", id))?;
+        let mut f = File::open(&sh.path)?;
+        f.seek(SeekFrom::Start(sh.hdr_end_offset))?;
+        let mut len_buf = [0u8; 4];
+        f.read_exact(&mut len_buf)?;
+        let state_zst_len = u32::from_le_bytes(len_buf) as u64;
+
+        let limited = f.take(state_zst_len);
+        let mut dec = zstd::stream::read::Decoder::new(limited)?;
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw)?;
+        let mut cur = Cursor::new(raw.as_slice());
+
+        let n_gdp = get_u32(&mut cur)? as usize;
+        let mut gdp_states = Vec::with_capacity(n_gdp);
+        for _ in 0..n_gdp {
+            let s = get_bytes(&mut cur)?;
+            let c = get_bytes(&mut cur)?;
+            gdp_states.push((s, c));
+        }
+        let has_mtp = get_u8(&mut cur)? != 0;
+        let mtp = if has_mtp {
+            let mtp_pos = get_u64(&mut cur)? as usize;
+            let h_prev = get_bytes(&mut cur)?;
+            let k_bytes = get_bytes(&mut cur)?;
+            let v_bytes = get_bytes(&mut cur)?;
+            Some(MtpSnapshot {
+                mtp_pos,
+                h_prev,
+                k_bytes,
+                v_bytes,
+            })
+        } else {
+            None
+        };
+        Ok(ShardStatePayload { gdp_states, mtp })
+    }
+
+    /// Stream ONLY Frame 2 (MQA delta KV pages + delta DSA `k_idx`) directly into `import_fn`,
+    /// seeking right past Frame 1 (`state_zst_len` bytes) with zero decompression of GDP state!
+    pub fn stream_shard_kv_delta<F>(&self, id: &str, import_fn: F) -> Result<()>
+    where
+        F: FnOnce(&mut dyn Read) -> Result<()>,
+    {
+        let sh = self
+            .shards
+            .get(id)
+            .ok_or_else(|| anyhow!("KV shard '{}' not found", id))?;
+        let mut f = File::open(&sh.path)?;
+        f.seek(SeekFrom::Start(sh.hdr_end_offset))?;
+        let mut len_buf = [0u8; 4];
+        f.read_exact(&mut len_buf)?;
+        let state_zst_len = u32::from_le_bytes(len_buf) as i64;
+        f.seek(SeekFrom::Current(state_zst_len))?;
+        f.read_exact(&mut len_buf)?;
+        let kv_zst_len = u32::from_le_bytes(len_buf) as u64;
+
+        let limited = f.take(kv_zst_len);
+        let mut dec = zstd::stream::read::Decoder::new(limited)?;
+        import_fn(&mut dec)
+    }
+
+    pub fn clear_all(&mut self) -> usize {
+        let n = self.shards.len();
+        for (_, sh) in self.shards.drain() {
+            let _ = fs::remove_file(&sh.path);
+        }
+        self.children_by_parent.clear();
+        n
+    }
+
+    pub fn prune(&mut self) {
+        self.prune_protecting(None);
+    }
+
+    /// Leaf-safe bottom-up LRU + TTL pruning: NEVER deletes a parent while any child still references it,
+    /// and never deletes the actively protected chain!
+    fn prune_protecting(&mut self, protect_leaf: Option<&str>) {
+        let mut protected: HashSet<String> = HashSet::new();
+        if let Some(leaf) = protect_leaf {
+            let mut cur = Some(leaf.to_string());
+            while let Some(cid) = cur {
+                if let Some(sh) = self.shards.get(&cid) {
+                    protected.insert(cid);
+                    cur = sh.header.parent_id.clone();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let now = now_unix();
+        let mut removed_any = false;
+
+        // 1. Bottom-up TTL expiry of expired leaf shards
+        loop {
+            let mut child_counts: HashMap<String, usize> = HashMap::new();
+            for sh in self.shards.values() {
+                if let Some(ref pid) = sh.header.parent_id {
+                    *child_counts.entry(pid.clone()).or_insert(0) += 1;
+                }
+            }
+            let expired_leaves: Vec<String> = self
+                .shards
+                .iter()
+                .filter_map(|(id, sh)| {
+                    if !protected.contains(id)
+                        && child_counts.get(id).copied().unwrap_or(0) == 0
+                        && now.saturating_sub(sh.header.updated_unix) > self.max_age_secs
+                    {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if expired_leaves.is_empty() {
+                break;
+            }
+            for id in expired_leaves {
+                if let Some(sh) = self.shards.remove(&id) {
+                    let _ = fs::remove_file(&sh.path);
+                    removed_any = true;
+                }
+            }
+        }
+
+        // 2. Bottom-up LRU size cap enforcement
+        while self.total_bytes() > self.max_total_bytes && self.shards.len() > 1 {
+            let mut child_counts: HashMap<String, usize> = HashMap::new();
+            for sh in self.shards.values() {
+                if let Some(ref pid) = sh.header.parent_id {
+                    *child_counts.entry(pid.clone()).or_insert(0) += 1;
+                }
+            }
+            let victim = self
+                .shards
+                .iter()
+                .filter(|(id, _)| {
+                    !protected.contains(*id) && child_counts.get(*id).copied().unwrap_or(0) == 0
+                })
+                .min_by_key(|(_, sh)| (sh.header.updated_unix, sh.header.end_pos))
+                .map(|(id, _)| id.clone());
+            let Some(vid) = victim else {
+                break;
+            };
+            if let Some(sh) = self.shards.remove(&vid) {
+                let _ = fs::remove_file(&sh.path);
+                removed_any = true;
+            }
+        }
+
+        if removed_any {
+            self.rebuild_children_index();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,6 +1459,169 @@ mod tests {
         assert_eq!(reloaded.rewind_ckpt.as_ref().unwrap().gdp_states[0].0, vec![9, 8, 7, 6]);
         assert_eq!(reloaded.mqa_layers[0].hot_slots[0].k_bf16, vec![7; 16]);
         assert_eq!(reloaded.mtp.as_ref().unwrap().h_prev, vec![42; 16]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_shard_two_frame_chain_rollback_and_leaf_safe_prune() {
+        let dir = std::env::temp_dir().join(format!("nemochonk_kv_shard_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = KvShardStore::open(dir.clone(), 512, 72);
+
+        let write_dummy_state = |tag: u8, pos: usize| {
+            move |w: &mut dyn Write| -> Result<()> {
+                write_u32(w, 2)?; // 2 GDP layers
+                write_bytes(w, &[tag; 16])?;
+                write_bytes(w, &[tag.wrapping_add(1); 8])?;
+                write_bytes(w, &[tag.wrapping_add(2); 16])?;
+                write_bytes(w, &[tag.wrapping_add(3); 8])?;
+                write_u8(w, 1)?; // has MTP
+                write_u64(w, pos as u64)?;
+                write_bytes(w, &[tag; 12])?;
+                write_bytes(w, &[tag; 10])?;
+                write_bytes(w, &[tag; 10])?;
+                Ok(())
+            }
+        };
+        let write_dummy_kv = |payload: Vec<u8>| {
+            move |w: &mut dyn Write| -> Result<()> {
+                w.write_all(&payload)?;
+                Ok(())
+            }
+        };
+
+        // 1. Save [Sys] root shard (0..300)
+        let sys_toks: Vec<u32> = (1..301).collect();
+        let (sh_sys, created0) = store
+            .save_shard_streaming(
+                None,
+                "sys",
+                0,
+                300,
+                sys_toks.clone(),
+                vec![],
+                write_dummy_state(0x10, 300),
+                write_dummy_kv(b"KV_DELTA_SYS".to_vec()),
+            )
+            .unwrap();
+        assert!(created0);
+
+        // Deduplication check: identical [Sys] skips disk write!
+        let (sh_sys_dup, created_dup) = store
+            .save_shard_streaming(
+                None,
+                "sys",
+                0,
+                300,
+                sys_toks.clone(),
+                vec![],
+                write_dummy_state(0xFF, 300),
+                write_dummy_kv(b"SHOULD_NOT_OVERWRITE".to_vec()),
+            )
+            .unwrap();
+        assert!(!created_dup);
+        assert_eq!(sh_sys.id, sh_sys_dup.id);
+
+        // 2. Save [Chunk 1] (300..1300) with an image signature at pos 500
+        let c1_toks: Vec<u32> = (1000..2000).collect();
+        let (sh_c1, _) = store
+            .save_shard_streaming(
+                Some(sh_sys.id.clone()),
+                "chunk10k",
+                300,
+                1300,
+                c1_toks.clone(),
+                vec![(500, 0xCAFE_BABE)],
+                write_dummy_state(0x20, 1300),
+                write_dummy_kv(b"KV_DELTA_C1".to_vec()),
+            )
+            .unwrap();
+
+        // 3. Save [Chunk 2] (1300..2300)
+        let c2_toks: Vec<u32> = (2000..3000).collect();
+        let (sh_c2, _) = store
+            .save_shard_streaming(
+                Some(sh_c1.id.clone()),
+                "chunk10k",
+                1300,
+                2300,
+                c2_toks.clone(),
+                vec![],
+                write_dummy_state(0x30, 2300),
+                write_dummy_kv(b"KV_DELTA_C2".to_vec()),
+            )
+            .unwrap();
+        assert_eq!(store.shard_count(), 3);
+
+        // Reload index from disk to verify header-only scanning & Merkle tree rebuild!
+        let store2 = KvShardStore::open(dir.clone(), 512, 72);
+        assert_eq!(store2.shard_count(), 3);
+
+        // A. Full session continuation (2500 tok) -> matches [Sys, C1, C2] (end_pos = 2300)
+        let mut p_full = Vec::new();
+        p_full.extend_from_slice(&sys_toks);
+        p_full.extend_from_slice(&c1_toks);
+        p_full.extend_from_slice(&c2_toks);
+        p_full.extend(9000..9200);
+        let m_full = store2
+            .find_longest_chain(&p_full, &[(500, 0xCAFE_BABE)], None)
+            .unwrap();
+        assert_eq!(m_full.end_pos, 2300);
+        assert_eq!(m_full.chain, vec![sh_sys.id.clone(), sh_c1.id.clone(), sh_c2.id.clone()]);
+
+        // B. History reversal (edited at pos 1500, inside C2!) -> rolls back cleanly to [Sys, C1] (1300)!
+        let mut p_rev = Vec::new();
+        p_rev.extend_from_slice(&sys_toks);
+        p_rev.extend_from_slice(&c1_toks);
+        p_rev.extend(7000..7300);
+        let m_rev = store2
+            .find_longest_chain(&p_rev, &[(500, 0xCAFE_BABE)], None)
+            .unwrap();
+        assert_eq!(m_rev.end_pos, 1300);
+        assert_eq!(m_rev.chain, vec![sh_sys.id.clone(), sh_c1.id.clone()]);
+
+        // C. max_end_pos cap (e.g. VRAM only has up to 1400) -> matches [Sys, C1] (1300)!
+        let m_cap = store2
+            .find_longest_chain(&p_full, &[(500, 0xCAFE_BABE)], Some(1400))
+            .unwrap();
+        assert_eq!(m_cap.end_pos, 1300);
+
+        // D. Different user prompt sharing ONLY the same [System prompt] -> reuses [Sys] (300)!
+        let mut p_sub = sys_toks.clone();
+        p_sub.extend(8000..8200);
+        let m_sub = store2.find_longest_chain(&p_sub, &[], None).unwrap();
+        assert_eq!(m_sub.end_pos, 300);
+        assert_eq!(m_sub.chain, vec![sh_sys.id.clone()]);
+
+        // E. Image signature mismatch at pos 500 -> rolls back to [Sys] instead of broken C1!
+        let m_img_miss = store2
+            .find_longest_chain(&p_full, &[(500, 0xDEAD_BEEF)], None)
+            .unwrap();
+        assert_eq!(m_img_miss.end_pos, 300);
+
+        // F. Two-frame independent reads: Frame 1 (S only) & Frame 2 (KV delta only, skipping Frame 1!)
+        let st_c1 = store2.load_shard_state_only(&sh_c1.id).unwrap();
+        assert_eq!(st_c1.gdp_states.len(), 2);
+        assert_eq!(st_c1.gdp_states[0].0, vec![0x20; 16]);
+        assert_eq!(st_c1.mtp.as_ref().unwrap().mtp_pos, 1300);
+
+        let mut kv_buf = Vec::new();
+        store2
+            .stream_shard_kv_delta(&sh_c2.id, |r| {
+                r.read_to_end(&mut kv_buf)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(kv_buf, b"KV_DELTA_C2");
+
+        // G. Leaf-safe LRU prune: shrink budget to 1 byte while protecting sh_c1 -> deletes leaf sh_c2 ONLY, never sh_sys!
+        let mut store3 = store2;
+        store3.max_total_bytes = 1;
+        store3.prune_protecting(Some(&sh_c1.id));
+        assert!(store3.has_shard(&sh_sys.id));
+        assert!(store3.has_shard(&sh_c1.id));
+        assert!(!store3.has_shard(&sh_c2.id));
 
         let _ = fs::remove_dir_all(&dir);
     }

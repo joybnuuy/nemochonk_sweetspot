@@ -7,7 +7,8 @@ use crate::control_vector::{parse_layer_range, RuntimeControlVector, SteerMode};
 use crate::cuda::{CUdeviceptr, CudaContext, CudaGraphExec, DeviceBuf, PinnedBuf};
 use crate::expert_cache::{E8pPolicy, GcMode, TieredExpertCache};
 use crate::kv_backup::{
-    write_bytes, write_u32, write_u64, write_u8, KvBackupStore, SessionHeader, StashSlotInfo,
+    write_bytes, write_u32, write_u64, write_u8, KvBackupStore, KvShardStore, SessionHeader,
+    StashSlotInfo,
 };
 use crate::kv_cache::{
     KvSwapPool, MqaLayerKv, SeedKvPages, DSA_COARSE_ALPHA, DSA_COARSE_BLK, DSA_COARSE_MAX_CAND_BLOCKS,
@@ -1815,6 +1816,9 @@ pub struct NemoChonkEngine {
     probe_sink: Option<ProbeSink>,                 // Ephemeral telemetry capture sink during /v1/probe only
     pub vision_spec: Option<VisionSpec>,           // On-demand streaming vision encoder handle (0 MB idle VRAM!)
     pub kv_backup: KvBackupStore,                  // Multi-slot NVMe KV+GDP stash (subagent + 10m + pre-unload!)
+    pub kv_shards: KvShardStore,                   // Content-addressed incremental KV+S shard tree ([Sys] + 10K chunks!)
+    last_shard_id: Option<String>,
+    last_shard_pos: usize,
     pub kv_dirty: bool,
     pub last_kv_backup_unix: u64,
     pub active_preset: String,
@@ -2366,6 +2370,7 @@ impl NemoChonkEngine {
         }
 
         let kv_backup = KvBackupStore::open(PathBuf::from(".kv_backups"), 6, 4096, 24);
+        let kv_shards = KvShardStore::open(PathBuf::from(".kv_backups").join("shards"), 8192, 72);
         let active_preset = if cfg.evict_q3_ratio == 0.0 && !cfg.psr_enabled {
             "bit_exact"
         } else if cfg.evict_q3_ratio == 0.0 {
@@ -2380,6 +2385,14 @@ impl NemoChonkEngine {
                 kv_backup.slot_count(),
                 kv_backup.total_bytes() as f64 / 1_048_576.0,
                 kv_backup.dir.display()
+            );
+        }
+        if verbose && kv_shards.shard_count() > 0 {
+            println!(
+                "[nemochonk-rs] KV Shards: {} incremental KV+S shard(s) ({:.1} MB) indexed in {}",
+                kv_shards.shard_count(),
+                kv_shards.total_bytes() as f64 / 1_048_576.0,
+                kv_shards.dir.display()
             );
         }
 
@@ -2418,6 +2431,9 @@ impl NemoChonkEngine {
             probe_sink: None,
             vision_spec,
             kv_backup,
+            kv_shards,
+            last_shard_id: None,
+            last_shard_pos: 0,
             kv_dirty: false,
             last_kv_backup_unix: 0,
             active_preset,
@@ -2918,6 +2934,8 @@ impl NemoChonkEngine {
         self.kv_tokens.clear();
         self.kv_img_sigs.clear();
         self.prefill_ckpts.clear();
+        self.last_shard_id = None;
+        self.last_shard_pos = 0;
         self.kv_dirty = false;
         self.expert_cache.reset_pi_state();
         Ok(())
@@ -3359,6 +3377,11 @@ impl NemoChonkEngine {
             t0.elapsed().as_secs_f64() * 1000.0,
             reason
         );
+        // Also flush any unsharded tail into the incremental shard tree so restarts / partial rollbacks
+        // have the exact latest KV+S state chained onto [Sys] + [10K #1] + ...
+        if self.cur_pos > self.last_shard_pos {
+            let _ = self.save_incremental_shard("tail");
+        }
         Ok(Some(info))
     }
 
@@ -3373,11 +3396,22 @@ impl NemoChonkEngine {
     pub fn restore_kv_session_at(&mut self, id: Option<&str>, use_rewind: bool) -> Result<usize> {
         let _hud_guard = HudPhaseGuard::enter(&self.hud, HUD_PHASE_CHANGING);
         let target_id = match id {
-            Some(s) if !s.is_empty() => s.to_string(),
-            _ => self
-                .kv_backup
-                .latest_id()
-                .ok_or_else(|| anyhow!("No non-expired KV snapshots available"))?,
+            Some(s) if !s.is_empty() => {
+                if s.starts_with("sh_") {
+                    if let Some(chain) = self.kv_shards.chain_to(s) {
+                        return self.restore_shard_chain(&chain, false);
+                    }
+                }
+                s.to_string()
+            }
+            _ => {
+                if let Some((chain, _)) = self.kv_shards.latest_chain() {
+                    return self.restore_shard_chain(&chain, false);
+                }
+                self.kv_backup
+                    .latest_id()
+                    .ok_or_else(|| anyhow!("No non-expired KV snapshots available"))?
+            }
         };
         let t0 = Instant::now();
         let snap = self.kv_backup.load(&target_id)?;
@@ -3457,6 +3491,7 @@ impl NemoChonkEngine {
             }
         }
         self.kv_dirty = false;
+        self.sync_last_shard_anchor();
         self.ctx.sync_compute()?;
         println!(
             "[KV Backup] Restored {} ({} tok{}) in {:.0}ms!",
@@ -3466,6 +3501,410 @@ impl NemoChonkEngine {
             t0.elapsed().as_secs_f64() * 1000.0
         );
         Ok(self.cur_pos)
+    }
+
+    // =========================================================================
+    // Content-Addressed Incremental KV + Status-Matrix (S) Sharding
+    //   [System prompt] (KV+S) + [10K #1] (KV+S) + [10K #2] (KV+S) + ...
+    // =========================================================================
+
+    const SHARD_STEP_TOKENS: usize = 10_240;    // 40 exact 256-tok KV pages (~30s prefill cadence)
+    const SHARD_MIN_SYS_TOKENS: usize = 256;    // Dedicated [sys] / [sys_tools] root shard threshold
+    const SHARD_MIN_TAIL_TOKENS: usize = 2_048; // Context-switch unsharded tail save threshold (skips tiny subagents!)
+
+    fn longest_matching_prefix_len(
+        a_toks: &[u32],
+        a_sigs: &[(usize, u64)],
+        b_toks: &[u32],
+        b_sigs: &[(usize, u64)],
+    ) -> usize {
+        let mut n = a_toks
+            .iter()
+            .zip(b_toks.iter())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let mut a_it = a_sigs.iter().filter(|(p, _)| *p < n);
+        let mut b_it = b_sigs.iter().filter(|(p, _)| *p < n);
+        loop {
+            match (a_it.next(), b_it.next()) {
+                (None, None) => break,
+                (Some(x), Some(y)) if x == y => continue,
+                (Some(&(pa, _)), Some(&(pb, _))) => {
+                    n = n.min(pa.min(pb));
+                    break;
+                }
+                (Some(&(pa, _)), None) => {
+                    n = n.min(pa);
+                    break;
+                }
+                (None, Some(&(pb, _))) => {
+                    n = n.min(pb);
+                    break;
+                }
+            }
+        }
+        n
+    }
+
+    fn sync_last_shard_anchor(&mut self) {
+        if let Some(m) = self
+            .kv_shards
+            .find_exact_or_prefix_chain(&self.kv_tokens, &self.kv_img_sigs)
+        {
+            self.last_shard_id = m.chain.last().cloned();
+            self.last_shard_pos = m.end_pos;
+        } else {
+            self.last_shard_id = None;
+            self.last_shard_pos = 0;
+        }
+    }
+
+    /// Compute incremental shard split boundaries inside `[start_pos .. head_end_pos]`:
+    /// 1. `[System prompt]` right after `SYS_END_ID` (`18`) if `>= 256` tokens
+    /// 2. `[System + Tools]` right before first `INST_START_ID` (`3`) if `>= 256` tokens past previous
+    /// 3. Every `SHARD_STEP_TOKENS` (`10,240` = 40 KV pages) thereafter!
+    fn compute_shard_boundaries(
+        prompt_ids: &[u32],
+        start_pos: usize,
+        head_end_pos: usize,
+        last_shard_pos: usize,
+    ) -> Vec<(usize, &'static str)> {
+        let mut out: Vec<(usize, &'static str)> = Vec::new();
+        if head_end_pos <= start_pos {
+            return out;
+        }
+
+        if let Some(idx) = prompt_ids.iter().position(|&t| t == TekkenTokenizer::SYS_END_ID) {
+            let b_sys = idx + 1;
+            if b_sys > start_pos
+                && b_sys <= head_end_pos
+                && b_sys >= Self::SHARD_MIN_SYS_TOKENS
+                && b_sys > last_shard_pos
+            {
+                out.push((b_sys, "sys"));
+            }
+        }
+
+        if let Some(b_inst) = prompt_ids.iter().position(|&t| t == TekkenTokenizer::INST_START_ID) {
+            let prev = out.last().map_or(last_shard_pos, |x| x.0);
+            if b_inst > start_pos
+                && b_inst <= head_end_pos
+                && b_inst >= Self::SHARD_MIN_SYS_TOKENS
+                && b_inst >= prev + Self::SHARD_MIN_SYS_TOKENS
+            {
+                out.push((b_inst, "sys_tools"));
+            }
+        }
+
+        let mut anchor = out.last().map_or(last_shard_pos, |x| x.0);
+        while anchor + Self::SHARD_STEP_TOKENS <= head_end_pos {
+            anchor += Self::SHARD_STEP_TOKENS;
+            if anchor > start_pos {
+                out.push((anchor, "chunk10k"));
+            }
+        }
+        out
+    }
+
+    /// Save ONLY the incremental KV+S delta `[self.last_shard_pos .. self.cur_pos)` chained off
+    /// `self.last_shard_id`. O(1) no-op if an identical content-addressed shard already exists!
+    pub fn save_incremental_shard(&mut self, kind: &str) -> Result<bool> {
+        let start_pos = self.last_shard_pos;
+        let end_pos = self.cur_pos;
+        if end_pos <= start_pos || self.kv_tokens.len() < end_pos {
+            return Ok(false);
+        }
+        for b in &self.blocks {
+            if let MixerKind::Mqa(m) = &b.mixer {
+                if m.kv.has_swap_pages() {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let delta_tokens = self.kv_tokens[start_pos..end_pos].to_vec();
+        let delta_img_sigs: Vec<(usize, u64)> = self
+            .kv_img_sigs
+            .iter()
+            .copied()
+            .filter(|&(p, _)| p >= start_pos && p < end_pos)
+            .collect();
+
+        let expected_id = KvShardStore::shard_id_for(
+            self.last_shard_id.as_deref(),
+            start_pos,
+            end_pos,
+            &delta_tokens,
+            &delta_img_sigs,
+        );
+        if self.kv_shards.has_shard(&expected_id) {
+            self.kv_shards.touch_ancestors(&expected_id);
+            self.last_shard_id = Some(expected_id);
+            self.last_shard_pos = end_pos;
+            return Ok(false);
+        }
+
+        let prev_phase = self.hud.phase.swap(HUD_PHASE_BACKUP, Ordering::Relaxed);
+        let t0 = Instant::now();
+        let res = (|| -> Result<(crate::kv_backup::ShardInfo, bool)> {
+            self.ctx.sync_compute()?;
+            let blocks = &self.blocks;
+            let mtp = &self.mtp;
+            let parent_id = self.last_shard_id.clone();
+
+            self.kv_shards.save_shard_streaming(
+                parent_id,
+                kind,
+                start_pos,
+                end_pos,
+                delta_tokens,
+                delta_img_sigs,
+                |w_state| {
+                    let n_gdp = blocks
+                        .iter()
+                        .filter(|b| matches!(b.mixer, MixerKind::Gdp(_)))
+                        .count();
+                    write_u32(w_state, n_gdp as u32)?;
+                    let mut s_buf: Vec<u8> = Vec::new();
+                    let mut c_buf: Vec<u8> = Vec::new();
+                    for b in blocks {
+                        if let MixerKind::Gdp(g) = &b.mixer {
+                            s_buf.resize(g.state_s.len, 0);
+                            g.state_s.copy_to_host(&mut s_buf)?;
+                            c_buf.resize(g.conv_buf.len, 0);
+                            g.conv_buf.copy_to_host(&mut c_buf)?;
+                            write_bytes(w_state, &s_buf)?;
+                            write_bytes(w_state, &c_buf)?;
+                        }
+                    }
+                    if let Some(m) = mtp {
+                        let ms = m.snapshot_export()?;
+                        write_u8(w_state, 1)?;
+                        write_u64(w_state, ms.mtp_pos as u64)?;
+                        write_bytes(w_state, &ms.h_prev)?;
+                        write_bytes(w_state, &ms.k_bytes)?;
+                        write_bytes(w_state, &ms.v_bytes)?;
+                    } else {
+                        write_u8(w_state, 0)?;
+                    }
+                    Ok(())
+                },
+                |w_kv| {
+                    let n_mqa = blocks
+                        .iter()
+                        .filter(|b| matches!(b.mixer, MixerKind::Mqa(_)))
+                        .count();
+                    write_u32(w_kv, n_mqa as u32)?;
+                    for b in blocks {
+                        if let MixerKind::Mqa(m) = &b.mixer {
+                            m.kv.stream_shard_delta_to(start_pos, end_pos, w_kv)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        })();
+        self.hud.phase.store(prev_phase, Ordering::Relaxed);
+
+        let (info, created) = res?;
+        self.last_shard_id = Some(info.id.clone());
+        self.last_shard_pos = end_pos;
+        if created {
+            println!(
+                "[KV Shard] Saved {} [{}] ({}..{}, +{} tok, {:.1} MB) in {:.0}ms",
+                info.id,
+                info.kind,
+                start_pos,
+                end_pos,
+                end_pos - start_pos,
+                info.file_bytes as f64 / 1_048_576.0,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(created)
+    }
+
+    /// Flush ONLY the unsharded incremental tail `[last_shard_pos .. cur_pos)` (used for idle
+    /// autosave, pre-shutdown, and manual "Save KV" — writes ~20-50 MB in ~50ms instead of
+    /// rewriting a 1.4 GB monolithic `.nckv`!).
+    pub fn flush_kv_shard_tail(&mut self, reason: &str) -> Result<Option<StashSlotInfo>> {
+        if self.kv_tokens.len() < 16 {
+            return Ok(None);
+        }
+        for b in &self.blocks {
+            if let MixerKind::Mqa(m) = &b.mixer {
+                if m.kv.has_swap_pages() {
+                    return Ok(None);
+                }
+            }
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let saved_new = if self.cur_pos > self.last_shard_pos {
+            self.save_incremental_shard("tail")?
+        } else {
+            false
+        };
+        let leaf_id = self
+            .last_shard_id
+            .clone()
+            .unwrap_or_else(|| "sh_clean".to_string());
+        let file_bytes = self
+            .kv_shards
+            .get_file_bytes(&leaf_id)
+            .unwrap_or(0);
+        self.kv_dirty = false;
+        self.last_kv_backup_unix = now;
+        if saved_new {
+            println!(
+                "[KV Shard] Flushed tail {} (total {} tok, delta {:.1} MB) [reason={}]",
+                leaf_id,
+                self.cur_pos,
+                file_bytes as f64 / 1_048_576.0,
+                reason
+            );
+        }
+        Ok(Some(StashSlotInfo {
+            id: leaf_id,
+            created_unix: now,
+            updated_unix: now,
+            tokens: self.cur_pos,
+            file_bytes,
+            preview: format!("incremental shard tail ({})", reason),
+            num_images: self.kv_img_sigs.len(),
+        }))
+    }
+
+    /// Restore a matched shard chain `[root, ..., leaf]`.
+    /// - When `fast_vram_rewind == true` (VRAM already holds matching KV up to `leaf.end_pos`):
+    ///   rewinds MQA KV in-place (`~0.1 ms`) and reads ONLY Frame 1 (GDP `S` + MTP, `~30 ms`)!
+    /// - When `fast_vram_rewind == false` (cold / cross-session restore):
+    ///   streams KV delta Frame 2 across `0..=k` (seeking right past Frame 1 on intermediate shards)
+    ///   and loads Frame 1 (`S` + MTP) ONLY from the final shard `k`!
+    pub fn restore_shard_chain(
+        &mut self,
+        chain: &[String],
+        fast_vram_rewind: bool,
+    ) -> Result<usize> {
+        let final_id = chain
+            .last()
+            .ok_or_else(|| anyhow!("Empty shard chain"))?
+            .clone();
+        let final_end_pos = self
+            .kv_shards
+            .get_header(&final_id)
+            .ok_or_else(|| anyhow!("Shard '{}' not found", final_id))?
+            .end_pos;
+
+        let t0 = Instant::now();
+        let state = self.kv_shards.load_shard_state_only(&final_id)?;
+
+        if fast_vram_rewind {
+            let mut gi = 0usize;
+            for b in &mut self.blocks {
+                match &mut b.mixer {
+                    MixerKind::Gdp(g) => {
+                        if gi < state.gdp_states.len() {
+                            g.state_s.copy_from_host(&state.gdp_states[gi].0)?;
+                            g.conv_buf.copy_from_host(&state.gdp_states[gi].1)?;
+                        }
+                        gi += 1;
+                    }
+                    MixerKind::Mqa(m) => {
+                        m.kv.rewind_to(final_end_pos)?;
+                    }
+                    MixerKind::None => {}
+                }
+            }
+            if let Some(m) = self.mtp.as_mut() {
+                if let Some(ref ms) = state.mtp {
+                    m.snapshot_import(ms)?;
+                } else {
+                    m.reset_state();
+                }
+            }
+            self.cur_pos = final_end_pos;
+            self.kv_tokens.truncate(final_end_pos);
+            self.kv_img_sigs.retain(|(p, _)| *p < final_end_pos);
+            self.prefill_ckpts.retain(|ck| ck.tokens.len() <= final_end_pos);
+            self.last_shard_id = Some(final_id.clone());
+            self.last_shard_pos = final_end_pos;
+            self.kv_shards.touch_chain(chain);
+            self.kv_dirty = false;
+            self.ctx.sync_compute()?;
+            println!(
+                "[KV Shard] Fast VRAM rewind to {} ({} tok, S-only) in {:.0}ms!",
+                final_id,
+                final_end_pos,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            return Ok(final_end_pos);
+        }
+
+        let (tokens, img_sigs) = self.kv_shards.reconstruct_chain_meta(chain)?;
+        self.reset_state()?;
+
+        let mut gi = 0usize;
+        for b in &mut self.blocks {
+            if let MixerKind::Gdp(g) = &mut b.mixer {
+                if gi < state.gdp_states.len() {
+                    g.state_s.copy_from_host(&state.gdp_states[gi].0)?;
+                    g.conv_buf.copy_from_host(&state.gdp_states[gi].1)?;
+                }
+                gi += 1;
+            }
+        }
+
+        // Stream Frame 2 (KV delta) for each shard in ascending order (Frame 1 skipped via seek!)
+        {
+            let kv_shards = &self.kv_shards;
+            let blocks = &mut self.blocks;
+            for (idx, sid) in chain.iter().enumerate() {
+                let is_last = idx + 1 == chain.len();
+                kv_shards.stream_shard_kv_delta(sid, |r| {
+                    let mut b4 = [0u8; 4];
+                    r.read_exact(&mut b4)?;
+                    let n_mqa = u32::from_le_bytes(b4) as usize;
+                    let mut mi = 0usize;
+                    for b in blocks.iter_mut() {
+                        if let MixerKind::Mqa(m) = &mut b.mixer {
+                            if mi < n_mqa {
+                                m.kv.import_shard_delta(r, final_end_pos, is_last)?;
+                            }
+                            mi += 1;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+
+        if let Some(m) = self.mtp.as_mut() {
+            if let Some(ref ms) = state.mtp {
+                m.snapshot_import(ms)?;
+            } else {
+                m.reset_state();
+            }
+        }
+
+        self.cur_pos = final_end_pos;
+        self.kv_tokens = tokens;
+        self.kv_img_sigs = img_sigs;
+        self.last_shard_id = Some(final_id.clone());
+        self.last_shard_pos = final_end_pos;
+        self.kv_shards.touch_chain(chain);
+        self.kv_dirty = false;
+        self.ctx.sync_compute()?;
+        println!(
+            "[KV Shard] Restored chain of {} shard(s) ({} tok, leaf={}) in {:.0}ms!",
+            chain.len(),
+            final_end_pos,
+            final_id,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(final_end_pos)
     }
 
     pub fn encode_images_on_demand(&mut self, imgs: &[PreprocessedImage]) -> Result<Vec<EncodedImage>> {
@@ -3581,12 +4020,22 @@ impl NemoChonkEngine {
             return self.kv_tokens.len();
         }
         if let Some(idx) = self.find_best_checkpoint(prompt_ids, img_sigs) {
-            return self.prefill_ckpts[idx].tokens.len();
+            let ck_len = self.prefill_ckpts[idx].tokens.len();
+            let sh_len = self
+                .kv_shards
+                .find_longest_chain(prompt_ids, img_sigs, None)
+                .map_or(0, |m| m.end_pos);
+            return ck_len.max(sh_len);
         }
-        if let Some((_, n, _)) = self.kv_backup.find_best_prefix_match(prompt_ids, img_sigs) {
-            return n;
-        }
-        0
+        let sh_len = self
+            .kv_shards
+            .find_longest_chain(prompt_ids, img_sigs, None)
+            .map_or(0, |m| m.end_pos);
+        let nckv_len = self
+            .kv_backup
+            .find_best_prefix_match(prompt_ids, img_sigs)
+            .map_or(0, |(_, n, _)| n);
+        sh_len.max(nckv_len)
     }
 
     fn save_prefix_checkpoint(&mut self) -> Result<()> {
@@ -3660,6 +4109,7 @@ impl NemoChonkEngine {
                 m.kv.rewind_to(ckpt_len)?;
             }
         }
+        self.sync_last_shard_anchor();
         Ok(ckpt_len)
     }
 
@@ -8295,30 +8745,108 @@ impl NemoChonkEngine {
             }
             PrefixMode::AppendDelta => (self.cur_pos, prompt_ids),
             PrefixMode::AutoReuse => {
+                let lcp_vram = Self::longest_matching_prefix_len(
+                    &self.kv_tokens,
+                    &self.kv_img_sigs,
+                    prompt_ids,
+                    img_sigs,
+                )
+                .min(prompt_ids.len().saturating_sub(1));
+
                 if !self.kv_tokens.is_empty()
+                    && lcp_vram == self.kv_tokens.len()
                     && prompt_ids.len() > self.kv_tokens.len()
-                    && prompt_ids.starts_with(&self.kv_tokens)
-                    && Self::img_sigs_match_prefix(&self.kv_img_sigs, img_sigs, self.kv_tokens.len())
                 {
                     let c = self.kv_tokens.len();
                     (c, &prompt_ids[c..])
-                } else if let Some(ck_idx) = self.find_best_checkpoint(prompt_ids, img_sigs) {
-                    let c = self.restore_prefix_checkpoint(ck_idx)?;
-                    (c, &prompt_ids[c..])
                 } else {
-                    // Never stall context switches (/compact, subagent exit) with synchronous NVMe backups:
-                    // idle_autosave (>=45s idle) and pre_shutdown handle persistence cleanly!
-                    if let Some((hit_id, _, use_rewind)) = self.kv_backup.find_best_prefix_match(prompt_ids, img_sigs) {
-                        match self.restore_kv_session_at(Some(&hit_id), use_rewind) {
-                            Ok(c) => (c, &prompt_ids[c..]),
-                            Err(_) => {
-                                self.reset_state()?;
-                                (0, prompt_ids)
-                            }
-                        }
+                    // Evaluate ALL rollback / restore candidates and pick the strictly longest prefix:
+                    //   A. In-RAM PrefixCheckpoint (~4 ms)
+                    //   B. In-VRAM S-only shard rewind (~30 ms, reuses KV already in VRAM!)
+                    //   C. Cold / cross-session NVMe shard chain ([Sys] + [10K #1] + ...)
+                    //   D. Legacy monolithic .nckv stash
+                    let ck_cand = self.find_best_checkpoint(prompt_ids, img_sigs);
+                    let ck_len = ck_cand.map_or(0, |idx| self.prefill_ckpts[idx].tokens.len());
+
+                    let vram_sh_cand = self.kv_shards.find_longest_chain(
+                        prompt_ids,
+                        img_sigs,
+                        Some(lcp_vram),
+                    );
+                    let vram_sh_len = vram_sh_cand.as_ref().map_or(0, |m| m.end_pos);
+
+                    let cold_sh_cand = self.kv_shards.find_longest_chain(
+                        prompt_ids,
+                        img_sigs,
+                        None,
+                    );
+                    let cold_sh_len = cold_sh_cand.as_ref().map_or(0, |m| m.end_pos);
+
+                    let nckv_cand = self.kv_backup.find_best_prefix_match(prompt_ids, img_sigs);
+                    let nckv_len = nckv_cand.as_ref().map_or(0, |(_, n, _)| *n);
+
+                    let best_len = ck_len.max(vram_sh_len).max(cold_sh_len).max(nckv_len);
+
+                    // Preference order on ties: In-RAM ckpt > In-VRAM S-only rewind > Cold shard chain > Legacy .nckv
+                    if ck_len > 0 && ck_len == best_len {
+                        let c = self.restore_prefix_checkpoint(ck_cand.unwrap())?;
+                        (c, &prompt_ids[c..])
                     } else {
-                        self.reset_state()?;
-                        (0, prompt_ids)
+                        // Smart context-switch / deep-rollback tail save:
+                        // If >= 2048 unsharded tokens are about to be discarded from VRAM, save ONE
+                        // small delta shard `[last_shard_pos .. cur_pos]` (~60-100ms) so returning
+                        // to the previous session revives 100% of it! Tiny <2048 subagents write 0 bytes.
+                        if self.cur_pos >= self.last_shard_pos + Self::SHARD_MIN_TAIL_TOKENS
+                            && self.cur_pos.saturating_sub(best_len) >= Self::SHARD_MIN_TAIL_TOKENS
+                        {
+                            // Prefer saving the context-switch tail at the latest pre-[THINK] turn
+                            // boundary (when >= 2048 tok past last_shard_pos and >= best_len) so
+                            // OpenCode follow-up turns that strip [THINK]...[/THINK] revive 100% of
+                            // the tail on return!
+                            if let Some(last_ck_idx) = self.prefill_ckpts.len().checked_sub(1) {
+                                let ck_len = self.prefill_ckpts[last_ck_idx].tokens.len();
+                                if ck_len >= self.last_shard_pos + Self::SHARD_MIN_TAIL_TOKENS
+                                    && ck_len >= best_len
+                                    && ck_len < self.cur_pos
+                                {
+                                    let _ = self.restore_prefix_checkpoint(last_ck_idx);
+                                }
+                            }
+                            let _ = self.save_incremental_shard("tail");
+                        }
+
+                        if vram_sh_len > 0 && vram_sh_len == best_len {
+                            let chain = vram_sh_cand.unwrap().chain;
+                            match self.restore_shard_chain(&chain, true) {
+                                Ok(c) => (c, &prompt_ids[c..]),
+                                Err(e) => {
+                                    eprintln!("[KV Shard] Fast VRAM rewind failed ({}), resetting", e);
+                                    self.reset_state()?;
+                                    (0, prompt_ids)
+                                }
+                            }
+                        } else if cold_sh_len > 0 && cold_sh_len >= nckv_len {
+                            let chain = cold_sh_cand.unwrap().chain;
+                            match self.restore_shard_chain(&chain, false) {
+                                Ok(c) => (c, &prompt_ids[c..]),
+                                Err(e) => {
+                                    eprintln!("[KV Shard] Cold chain restore failed ({}), resetting", e);
+                                    self.reset_state()?;
+                                    (0, prompt_ids)
+                                }
+                            }
+                        } else if let Some((hit_id, _, use_rewind)) = nckv_cand {
+                            match self.restore_kv_session_at(Some(&hit_id), use_rewind) {
+                                Ok(c) => (c, &prompt_ids[c..]),
+                                Err(_) => {
+                                    self.reset_state()?;
+                                    (0, prompt_ids)
+                                }
+                            }
+                        } else {
+                            self.reset_state()?;
+                            (0, prompt_ids)
+                        }
                     }
                 }
             }
@@ -8366,32 +8894,70 @@ impl NemoChonkEngine {
         let mut prefill_aborted = false;
         let mut prefilled_now = 0usize;
         if split_trailing_ckpt {
-            let head = &prefill_slice[..prefill_slice.len() - 1];
+            let head_end = cached_tokens + prefill_slice.len() - 1;
             let tail_last = &prefill_slice[prefill_slice.len() - 1..];
-            let done_head = self.prefill_prompt_with_keepalive(
-                head,
-                true,
+            let boundaries = Self::compute_shard_boundaries(
+                prompt_ids,
                 cached_tokens,
-                img_embeds,
-                &mut on_keepalive,
-            )?;
-            self.ctx.sync_compute()?;
-            self.kv_tokens.extend_from_slice(&head[..done_head]);
-            prefilled_now += done_head;
-            for &(pos, h) in img_sigs {
-                if pos >= cached_tokens && pos < cached_tokens + done_head {
-                    self.kv_img_sigs.push((pos, h));
+                head_end,
+                self.last_shard_pos,
+            );
+            let mut segments: Vec<(usize, Option<&'static str>)> = Vec::with_capacity(boundaries.len() + 1);
+            for (b_pos, kind) in boundaries {
+                segments.push((b_pos, Some(kind)));
+            }
+            if segments.last().map_or(true, |&(p, _)| p < head_end) {
+                segments.push((head_end, None));
+            }
+
+            let mut cur_abs = cached_tokens;
+            for (seg_end, shard_kind) in segments {
+                if seg_end <= cur_abs {
+                    continue;
+                }
+                let seg = &prompt_ids[cur_abs..seg_end];
+                self.hud_prefill_base = prefilled_now;
+                let done_seg = self.prefill_prompt_with_keepalive(
+                    seg,
+                    true,
+                    cur_abs,
+                    img_embeds,
+                    &mut on_keepalive,
+                )?;
+                self.ctx.sync_compute()?;
+                self.kv_tokens.extend_from_slice(&seg[..done_seg]);
+                for &(pos, h) in img_sigs {
+                    if pos >= cur_abs && pos < cur_abs + done_seg {
+                        self.kv_img_sigs.push((pos, h));
+                    }
+                }
+                prefilled_now += done_seg;
+                cur_abs += done_seg;
+                if done_seg < seg.len() || !on_keepalive() {
+                    prefill_aborted = true;
+                    break;
+                }
+                if let Some(kind) = shard_kind {
+                    if let Err(e) = self.save_incremental_shard(kind) {
+                        eprintln!("[KV Shard] Incremental save [{}] skipped: {}", kind, e);
+                    }
+                    self.sync_hud_mem();
                 }
             }
-            if done_head < head.len() || !on_keepalive() {
-                prefill_aborted = true;
-            } else {
+
+            if !prefill_aborted {
                 if self.kv_tokens.len() >= 16 {
                     let _ = self.save_prefix_checkpoint();
                 }
-                self.prefill_prompt_with_imgs(tail_last, true, cached_tokens + head.len(), img_embeds)?;
+                self.hud_prefill_base = prefilled_now;
+                self.prefill_prompt_with_imgs(tail_last, true, head_end, img_embeds)?;
                 self.ctx.sync_compute()?;
                 self.kv_tokens.extend_from_slice(tail_last);
+                for &(pos, h) in img_sigs {
+                    if pos >= head_end && pos < head_end + tail_last.len() {
+                        self.kv_img_sigs.push((pos, h));
+                    }
+                }
                 prefilled_now += tail_last.len();
             }
         } else {
@@ -8969,6 +9535,14 @@ impl NemoChonkEngine {
         self.set_cv_temp_mult(1.0);
         self.ctx.sync_compute()?;
         let decode_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+
+        // If generation pushed context >= 10K past the last saved shard, checkpoint a new 10K shard!
+        if mode == PrefixMode::AutoReuse
+            && !aborted
+            && self.cur_pos >= self.last_shard_pos + Self::SHARD_STEP_TOKENS
+        {
+            let _ = self.save_incremental_shard("chunk10k");
+        }
 
         let tail = decoder.flush();
         if !tail.is_empty() && !aborted {

@@ -1053,15 +1053,15 @@ pub fn run_server(
                 if engine.kv_dirty && engine.cached_prefix_len() >= 256 {
                     let backoff_ok = last_kv_backup_err.map_or(true, |t| t.elapsed().as_secs() >= 60);
                     if backoff_ok && last_activity.elapsed().as_secs() >= KV_AUTO_BACKUP_IDLE_SECS {
-                        if let Err(e) = engine.backup_kv_session("idle_autosave") {
+                        if let Err(e) = engine.flush_kv_shard_tail("idle_autosave") {
                             if crate::cuda::is_fatal_cuda_error(&e) {
                                 eprintln!(
-                                    "[nemochonk-rs] FATAL GPU error during idle KV backup ({}). Exiting immediately for watchdog restart!",
+                                    "[nemochonk-rs] FATAL GPU error during idle KV shard flush ({}). Exiting immediately for watchdog restart!",
                                     e
                                 );
                                 return Err(e);
                             }
-                            eprintln!("[KV Backup] Auto-backup skipped/error (backing off 60s): {}", e);
+                            eprintln!("[KV Shard] Idle flush skipped/error (backing off 60s): {}", e);
                             last_kv_backup_err = Some(Instant::now());
                         } else {
                             last_kv_backup_err = None;
@@ -1140,6 +1140,8 @@ pub fn run_server(
                 "kv_dirty": engine.kv_dirty,
                 "kv_stash_slots": engine.kv_backup.slot_count(),
                 "kv_stash_mb": (engine.kv_backup.total_bytes() as f64 / 1_048_576.0),
+                "kv_shard_count": engine.kv_shards.shard_count(),
+                "kv_shard_mb": (engine.kv_shards.total_bytes() as f64 / 1_048_576.0),
                 "control_vector": control_vector_json(engine),
                 "caet": caet_json(engine),
                 "vision_ready": engine.vision_spec.is_some(),
@@ -1203,6 +1205,9 @@ pub fn run_server(
                 "total_mb": (engine.kv_backup.total_bytes() as f64 / 1_048_576.0),
                 "max_slots": engine.kv_backup.max_slots,
                 "slots": engine.kv_backup.list_slots(),
+                "shard_count": engine.kv_shards.shard_count(),
+                "shard_mb": (engine.kv_shards.total_bytes() as f64 / 1_048_576.0),
+                "shards": engine.kv_shards.list_shards(),
             })
             .to_string();
             let _ = req.respond(make_json_response(body, 200));
@@ -1210,9 +1215,15 @@ pub fn run_server(
         }
 
         if method == Method::Post && (path == "/v1/kv/backup" || path == "/kv/backup") {
-            match engine.backup_kv_session("manual_api") {
+            match engine.flush_kv_shard_tail("manual_api") {
                 Ok(Some(slot)) => {
-                    let body = json!({"saved": true, "slot": slot}).to_string();
+                    let body = json!({
+                        "saved": true,
+                        "slot": slot,
+                        "shard_count": engine.kv_shards.shard_count(),
+                        "shard_mb": (engine.kv_shards.total_bytes() as f64 / 1_048_576.0),
+                    })
+                    .to_string();
                     let _ = req.respond(make_json_response(body, 200));
                 }
                 Ok(None) => {
@@ -1250,7 +1261,8 @@ pub fn run_server(
 
         if method == Method::Delete && (path == "/v1/kv/stash" || path == "/kv/stash") {
             let removed = engine.kv_backup.clear_all();
-            let body = json!({"removed": removed}).to_string();
+            let removed_shards = engine.kv_shards.clear_all();
+            let body = json!({"removed": removed, "removed_shards": removed_shards}).to_string();
             let _ = req.respond(make_json_response(body, 200));
             continue;
         }
@@ -1258,7 +1270,7 @@ pub fn run_server(
         if method == Method::Post && (path == "/v1/shutdown" || path == "/shutdown") {
             let mut saved_toks = 0usize;
             if engine.kv_dirty && engine.cached_prefix_len() >= 16 {
-                if let Ok(Some(slot)) = engine.backup_kv_session("pre_shutdown") {
+                if let Ok(Some(slot)) = engine.flush_kv_shard_tail("pre_shutdown") {
                     saved_toks = slot.tokens;
                 }
             }
